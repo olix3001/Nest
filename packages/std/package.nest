@@ -28,5 +28,10 @@
 @public mem         :: import "mem.nest"
 @public serialize   :: import "serialize/serialize.nest"
 
+// The runtime: `std`'s answers to the hooks `core` declares. Not re-exported —
+// nothing in it is called by name — and imported so that it is part of `std`
+// wherever `std` is.
+rt :: import "rt/rt.nest"
+
 // `os/sys.nest` gets **no re-export**, and that is what makes it internal (see
 // `os/os.nest`).

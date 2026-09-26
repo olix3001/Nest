@@ -9948,11 +9948,20 @@ fn analyze_no_std(name: &str, src: &str) -> Session {
     session
 }
 
+/// The panic handler a `--no-std` program has to write, since `core` only
+/// declares it.
+const HALT: &str = "{ Location } :: import <core/loc>\n\
+     { trap } :: import <core/fail>\n\
+     halt :: #lang(\"panic_handler\") func (msg: str, loc: Location) -> never { trap() }\n";
+
 /// `--no-std` is a promise that nothing imports `std`, and an import of it is
 /// the one thing it refuses.
 #[test]
 fn no_std_refuses_std() {
-    let session = analyze_no_std("refused", "io :: import <std/io>\nmain :: func () { }\n");
+    let session = analyze_no_std(
+        "refused",
+        &format!("io :: import <std/io>\n{HALT}main :: func () {{ }}\n"),
+    );
     assert!(
         session
             .diagnostics
@@ -9969,8 +9978,10 @@ fn no_std_refuses_std() {
 fn core_builds_without_std() {
     let session = analyze_no_std(
         "core",
-        "fmt :: import <core/fmt>\niter :: import <core/iter>\nmem :: import <core/mem>\n\
-         main :: func () -> i32 { return 0 }\n",
+        &format!(
+            "fmt :: import <core/fmt>\niter :: import <core/iter>\nmem :: import <core/mem>\n\
+             {HALT}main :: func () -> i32 {{ return 0 }}\n"
+        ),
     );
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
     // And with nothing of `std` read on the way.
@@ -11145,4 +11156,61 @@ fn a_cast_literal_takes_the_target_type() {
     analyze_clean("f :: func () -> u64 { return cast.<u64>(9223372036854775808) }\n");
     let ir = ir_text("X: u64 :: cast.<u64>(18446744073709551615)\nmain :: func () {}\n");
     assert!(ir.contains("// = 18446744073709551615"), "{ir}");
+}
+
+/// `core` declares the panic handler and does not write one, so a program
+/// built without `std` that does not write one either does not build.
+#[test]
+fn a_no_std_program_needs_its_own_panic_handler() {
+    let session = analyze_no_std("no-handler", "main :: func () { }\n");
+    assert!(
+        session.diagnostics.iter().any(|d| d
+            .message
+            .contains("nothing implements `#lang(\"panic_handler\")`, which `core` declares")),
+        "{:#?}",
+        session.diagnostics
+    );
+    let session = analyze_no_std("handler", &format!("{HALT}main :: func () {{ }}\n"));
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+}
+
+/// A claim of a hook has the hook's signature: it is what every call to the hook
+/// ends up calling.
+#[test]
+fn a_hook_is_claimed_with_its_own_signature() {
+    let session = analyze_no_std(
+        "wrong-handler",
+        "{ trap } :: import <core/fail>\n\
+         halt :: #lang(\"panic_handler\") func (msg: str) -> never { trap() }\n\
+         main :: func () { }\n",
+    );
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("`#lang(\"panic_handler\")` is declared")),
+        "{:#?}",
+        session.diagnostics
+    );
+}
+
+/// A program answers a hook `std` already answered, and its claim wins: `std`'s
+/// are defaults one tier above `core`'s (§9).
+#[test]
+fn a_program_s_claim_beats_std_s() {
+    let mut session = Session::with_loader(Box::new(MemLoader::new().with(
+        "main",
+        &format!("{HALT}main :: func () {{ }}\n"),
+    )));
+    session.options.std_runtime = true;
+    let file = session.load_entry("main").unwrap();
+    analyze(&mut session, file);
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let def = session.lang_items.get("panic_handler").expect("claimed");
+    assert_eq!(session.defs.get(def).name.as_str(), "halt");
+    // And `std`'s runtime was loaded, or there would have been nothing to beat.
+    assert!(session.lang_items.get("test_runner").is_some_and(|d| session
+        .sources
+        .file(session.defs.get(d).file.unwrap())
+        .is_some_and(|f| f.name.contains("std/rt/test.nest"))));
 }

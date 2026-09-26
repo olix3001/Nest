@@ -206,7 +206,11 @@ fn internalize(whole: &mut Unit, groups: &[Group]) {
         let i = i as u32;
         // A declaration names a definition in another object, which is exactly
         // what internal linkage would hide.
-        if f.blocks.is_empty() || f.extern_abi.is_some() || f.attrs.offset.is_some() {
+        if f.blocks.is_empty()
+            || f.extern_abi.is_some()
+            || f.attrs.offset.is_some()
+            || f.attrs.exported
+        {
             continue;
         }
         let Some(&mine) = home.get(&i) else { continue };

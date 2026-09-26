@@ -96,6 +96,7 @@ extern("c") {
   @public execvp  :: func (file: c.cstr, argv: c.ptr.<c.cstr>) -> c.int
   @public waitpid :: func (pid: c.int, status: c.ptr.<c.int>, options: c.int) -> c.int
   @public _exit   :: func (status: c.int) -> never
+  @public abort   :: func () -> never
   @public exit    :: func (status: c.int) -> never
 }
 

@@ -22,11 +22,8 @@ unit mem:main {
 
   declare func shapes.scale(p_0: shapes.Point, k_1: i32) -> shapes.Point @public  // _NC6shapes5scale
 
-  declare extern("c") func nest_init() -> void @public  // nest_init
-
   extern("c") func entry(_0: i32, _1: u64) -> i32 @public  // main
   bb0:                    // entry point
-    call nest_init()
     call main()
     return 0
 }

@@ -318,6 +318,18 @@ pub fn analyze(session: &mut Session, entry: FileId) {
         core_files.sort_unstable();
     }
 
+    // `std`'s runtime, for a program that did not say `--no-std`: what answers
+    // the hooks `core` declares (`def::LangItems`). Not for `core` itself, and
+    // not when `std` arrived as a library, whose claims came with it.
+    let entry_pkg = session.pkg_of.get(&entry).cloned();
+    if session.options.std_runtime
+        && entry_pkg.as_deref() != Some("core")
+        && !session.libraries.iter().any(|l| l.name == "std")
+        && let Some(rt) = session.load_std_runtime()
+    {
+        collect_reachable(session, vec![rt]);
+    }
+
     // Collect the entry file and its transitive imports.
     collect_reachable(session, vec![entry]);
 
@@ -533,6 +545,7 @@ pub fn analyze(session: &mut Session, entry: FileId) {
         crate::ir::check::run(&session.defs, &session.ir_meta, &session.linked, &layouts)
     };
     session.diagnostics.extend(diags);
+    check_lang_hooks(session);
 
     // The backstop, and it runs **only when nothing else spoke**: an error type
     // that reached here with no diagnostic behind it is a defect in this
@@ -752,7 +765,7 @@ fn collect_reachable(session: &mut Session, mut queue: Vec<FileId>) {
         }
 
         // Collect definitions (disjoint field borrows while reading the ast).
-        let in_core = session.pkg_of.get(&file).map(String::as_str) == Some("core");
+        let tier = def::LangTier::of(session.pkg_of.get(&file).map(String::as_str));
         let raw_imports = {
             let Session {
                 asts,
@@ -762,7 +775,7 @@ fn collect_reachable(session: &mut Session, mut queue: Vec<FileId>) {
                 ..
             } = &mut *session;
             let ast = &asts[&file];
-            collect::collect_file(defs, lang_items, diagnostics, ast, file, ns, in_core)
+            collect::collect_file(defs, lang_items, diagnostics, ast, file, ns, tier)
         };
 
         // Load each import target and enqueue it for collection.
@@ -1421,4 +1434,69 @@ fn desugar_one(session: &mut Session, file: FileId) {
     } = &mut *session;
     let ast = asts.get_mut(&file).unwrap();
     desugar::desugar_file(ast, defs, lang_items, diagnostics, file, ns);
+}
+
+/// Every `#lang` hook a program's libraries declare has a claim, with the
+/// hook's signature (`def::LangItems`).
+///
+/// Only for a program: a library leaves its hooks to whatever program links
+/// it. And only for one whose build decided where they come from — `std`'s
+/// runtime, or `--no-std` and the program's own — since a session with neither
+/// is analyzing code, not building a program.
+fn check_lang_hooks(session: &mut Session) {
+    let decls = decl::Decls::new(&session.defs, &session.asts, &session.decls);
+    let mut found: Vec<(Option<(FileId, crate::common::span::Span)>, String)> = Vec::new();
+    let mut hooks: Vec<(Symbol, def::DefId)> =
+        session.lang_items.hooks().map(|(t, d)| (t.clone(), d)).collect();
+    hooks.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    let building = !session.options.library
+        && (session.options.no_std || session.options.std_runtime);
+    for (tag, hook) in hooks {
+        let at = |d: def::DefId| {
+            let def = session.defs.get(d);
+            def.file.zip(def.span)
+        };
+        let Some(claim) = session.lang_items.get(tag.as_str()) else {
+            if building {
+                let owner = session
+                    .defs
+                    .get(hook)
+                    .file
+                    .and_then(|f| session.pkg_of.get(&f).cloned())
+                    .unwrap_or_else(|| "a library".to_string());
+                let why = if session.options.no_std {
+                    "write a function claiming it, since this is built with `--no-std`"
+                } else {
+                    "write a function claiming it, or build with `std`"
+                };
+                found.push((
+                    None,
+                    format!("nothing implements `#lang(\"{tag}\")`, which `{owner}` declares: {why}"),
+                ));
+            }
+            continue;
+        };
+        let claim = session.defs.resolve_alias(claim);
+        let (want, got) = (decls.signature(hook), decls.signature(claim));
+        if let (Some(want), Some(got)) = (want, got)
+            && want != got
+        {
+            found.push((
+                at(claim),
+                format!(
+                    "`#lang(\"{tag}\")` is declared `{}`, and this claims it as `{}`",
+                    want.display(&session.defs),
+                    got.display(&session.defs)
+                ),
+            ));
+        }
+    }
+    for (at, msg) in found {
+        match at {
+            Some((file, span)) => session.error(file, span, msg),
+            None => session
+                .diagnostics
+                .push(crate::common::diagnostic::Diagnostic::error(msg)),
+        }
+    }
 }

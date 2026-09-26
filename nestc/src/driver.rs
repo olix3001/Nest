@@ -515,6 +515,9 @@ impl Invocation {
         options.no_std = self.no_std;
         // A library's linkage is not a whole program's: see `Options::library`.
         options.library = self.emit.as_ref().is_some_and(|e| e.nlib);
+        // A program gets `std`'s runtime unless it said it is built without
+        // `std`; a library is not a program, and gets it where it is used.
+        options.std_runtime = !self.no_std && !options.library;
         backend.configure(&options);
         Ok((backend, options))
     }

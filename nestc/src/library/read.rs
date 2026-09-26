@@ -134,8 +134,11 @@ pub fn load(
     }
     session.decls.extend(body.decls);
     session.impls.impls.extend(body.impls);
-    for (tag, def, from_core) in body.lang_items {
-        session.lang_items.set(tag, def, from_core);
+    for (tag, def, tier) in body.lang_items {
+        session.lang_items.set(tag, def, tier);
+    }
+    for (tag, def) in body.lang_hooks {
+        session.lang_items.declare_hook(tag, def);
     }
     for (file, program) in ir.programs {
         session.ir.insert(file, program);

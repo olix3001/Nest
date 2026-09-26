@@ -4,8 +4,13 @@
 //! them knows anything about this language: `main :: func ()` (§5.6) is an
 //! ordinary Nest function with a mangled symbol, and something has to stand
 //! between the two. That something is this — a second function, named `main`
-//! and *symbolled* `main`, which calls the runtime's initializer and then the
-//! program's.
+//! and *symbolled* `main`, which calls `#lang("start")` — or, with nothing
+//! claiming it, the program's `main` directly.
+//!
+//! **A program that claims `#lang("start")` itself gets no entry at all.** Its
+//! claim is the process's entry, under whatever symbol it is linked as — a
+//! `no-std` program on bare metal names its own `_start` — and this compiler has
+//! nothing to put in front of it.
 //!
 //! **It is built here rather than in a backend**, because it is not a fact about
 //! any machine: it is two calls and a return, which LIR can already say. A
@@ -62,10 +67,6 @@ const SYMBOL: &str = "main";
 /// what it is.
 const NAME: &str = "entry";
 
-/// The runtime's initializer (`runtime/nest_runtime.c`). Called once, first,
-/// and given nothing: what it prepares is the collector, and what the process
-/// was started with belongs to whoever claims `#lang("start")`.
-const INIT: &str = "nest_init";
 
 /// The wrapper that turns the program's `main` into the `func () -> i32` a
 /// `#lang("start")` takes a pointer to. Named, like `entry`, for a dump.
@@ -120,25 +121,16 @@ pub fn synthesize(unit: &mut Unit, entry: FuncId, start: Option<FuncId>, target:
     let span = called.span;
     let ret = called.ret.clone();
 
-    let init = declare_init(unit);
-
     // The parameters come first, because LIR's parameters *are* the leading
     // locals (§7). The two are C's own, in C's own order.
     let mut locals: Vec<Local> = Vec::new();
     let argc = push_local(&mut locals, argc_ty(), span);
     let argv = push_local(&mut locals, argv_ty(target), span);
 
-    // The collector first, and before any of the program's code: `GC_INIT()` has
-    // to happen on the main thread before the first allocation, and the call to
-    // `#lang("start")` below is already the program's code.
-    let mut stmts = vec![Stmt::new(
-        StmtKind::Call {
-            dest: None,
-            callee: Callee::Static(init),
-            args: Vec::new(),
-        },
-        span,
-    )];
+    // Nothing is prepared here: the runtime's initializer is `std`'s to call,
+    // first thing in its `#lang("start")`, because a program built without
+    // `std` has no runtime to initialize.
+    let mut stmts = Vec::new();
 
     // A program that claims `#lang("start")` starts itself: everything from here
     // is one call, with the program's `main` as a function pointer and the two
@@ -361,35 +353,6 @@ fn status_fn(unit: &mut Unit, entry: FuncId, span: Option<FileSpan>) -> FuncId {
         extern_abi: None,
         span,
         attrs: FunctionAttrs::default(),
-    });
-    id
-}
-
-/// The declaration of `nest_init`, reusing one the program already has.
-///
-/// A program is free to declare `extern("c") nest_init :: func (...)` itself —
-/// it is an ordinary C function — and two declarations of one symbol is a thing
-/// a backend would have to resolve or reject. A program that declares it with a
-/// *different* signature has declared a different function under one symbol,
-/// which is the ordinary C hazard and not one this can see.
-fn declare_init(unit: &mut Unit) -> FuncId {
-    if let Some(i) = unit.funcs.iter().position(|f| f.symbol.as_str() == INIT) {
-        return FuncId(i as u32);
-    }
-    let id = FuncId(unit.funcs.len() as u32);
-    unit.funcs.push(Function {
-        name: INIT.to_string(),
-        symbol: Symbol::new(INIT),
-        locals: Vec::new(),
-        params: 0,
-        ret: Ty::Void,
-        blocks: Vec::new(),
-        extern_abi: Some(Symbol::new("c")),
-        span: None,
-        attrs: FunctionAttrs {
-            public: true,
-            ..FunctionAttrs::default()
-        },
     });
     id
 }
@@ -817,4 +780,72 @@ fn push_local(locals: &mut Vec<Local>, ty: Ty, span: Option<FileSpan>) -> LocalI
         span,
     });
     id
+}
+
+// ===< `#lang` hooks >===
+
+/// Give each hook's slot a body: a call to the claim of its tag, and a return of
+/// what that call returned.
+///
+/// The slot is the hook's own declaration, already reserved under the slot's
+/// symbol (`_NElang_<tag>`) with the hook's parameters, so the forward only
+/// fills it in — and makes it visible to the linker, which is the point: the
+/// libraries calling it are other objects.
+pub fn forward_hooks(unit: &mut Unit, forwards: &[(FuncId, FuncId)]) {
+    for &(from, to) in forwards {
+        let f = &unit.funcs[from.0 as usize];
+        let span = f.span;
+        let ret = f.ret.clone();
+        let mut locals = f.locals.clone();
+        let args: Vec<Operand> = (0..f.params)
+            .map(|i| Operand::Copy(Place::local(LocalId(i as u32))))
+            .collect();
+        let mut stmts = Vec::new();
+        let term = match &ret {
+            Ty::Never => {
+                stmts.push(Stmt::new(
+                    StmtKind::Call {
+                        dest: None,
+                        callee: Callee::Static(to),
+                        args,
+                    },
+                    span,
+                ));
+                Terminator::new(TermKind::Unreachable, span)
+            }
+            Ty::Void => {
+                stmts.push(Stmt::new(
+                    StmtKind::Call {
+                        dest: None,
+                        callee: Callee::Static(to),
+                        args,
+                    },
+                    span,
+                ));
+                Terminator::new(TermKind::Return(None), span)
+            }
+            _ => {
+                let out = push_local(&mut locals, ret.clone(), span);
+                stmts.push(Stmt::new(
+                    StmtKind::Call {
+                        dest: Some(Place::local(out)),
+                        callee: Callee::Static(to),
+                        args,
+                    },
+                    span,
+                ));
+                Terminator::new(TermKind::Return(Some(Operand::Copy(Place::local(out)))), span)
+            }
+        };
+        let f = &mut unit.funcs[from.0 as usize];
+        f.locals = locals;
+        f.blocks = vec![Block {
+            id: BlockId(0),
+            stmts,
+            term,
+            label: Some("hook".to_string()),
+        }];
+        f.attrs.public = true;
+        f.attrs.exported = true;
+    }
 }

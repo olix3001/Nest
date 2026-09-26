@@ -1142,6 +1142,7 @@ fn a_program_links_and_runs() {
         ),
     ] {
         let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+        session.options.std_runtime = true;
         let file = session.load_entry("main").expect("entry loads");
         analyze(&mut session, file);
         assert!(!session.has_errors(), "{:#?}", session.diagnostics);
@@ -1198,6 +1199,7 @@ fn many_units_make_one_object() {
     let src = "add :: func (a: i32, b: i32) -> i32 { return a + b }\nmain :: func () -> i32 { return add(2, 3) }\n";
 
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    session.options.std_runtime = true;
     session.options.codegen_units = 4;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
@@ -1357,6 +1359,7 @@ main :: func () -> i32 {{
     let mut probe = LlvmBackend::default();
     let info = probe.target_info(None).expect("the host resolves");
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", &src)));
+    session.options.std_runtime = true;
     session.options.target = info.target();
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
@@ -1496,6 +1499,8 @@ fn run_on_host_in_mode(
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
     session.options.target = info.target();
     session.options.test = test;
+    // A program, built the way `nestc` builds one: with `std`'s runtime.
+    session.options.std_runtime = true;
     for (key, value) in settings {
         session.options.set(key, value).expect("a valid setting");
     }
@@ -2979,6 +2984,7 @@ crowded :: extern("c") func (a: i64, b: i64, c: i64, d: i64, e: i64, v: P16) -> 
 fn run_status(src: &str) -> Option<i32> {
     crate::codegen::link::built_runtime()?;
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    session.options.std_runtime = true;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);

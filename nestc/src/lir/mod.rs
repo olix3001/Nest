@@ -362,6 +362,10 @@ pub struct FunctionAttrs {
     /// Everything else may be given internal linkage, which is the whole reason
     /// a backend is told: a symbol only one unit uses can be made local to it.
     pub public: bool,
+    /// Called from objects this compilation did not write — a `#lang` hook's
+    /// slot, which the libraries a program links call — so never internal,
+    /// whatever calls it here.
+    pub exported: bool,
     /// An instantiation of a generic: any compilation that calls it at the same
     /// arguments emits the same function under the same symbol, so several
     /// objects linked into one program may each define it. A backend has the

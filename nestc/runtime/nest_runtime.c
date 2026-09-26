@@ -245,24 +245,6 @@ static void nest_stack_init(void) {
     nest_stack_floor = sp - (uintptr_t)rl.rlim_cur + NEST_STACK_MARGIN;
 }
 
-/* Bytes to stderr, and nothing else.
- *
- * This is the whole of what the runtime does for a failing program. `core` has
- * no I/O of its own — it does not know whether a target has a console — so it
- * needs *a* way to emit bytes; it does not need the runtime to decide what a
- * panic looks like. The shape of the report ("nest: panic: ", the `at
- * file:line:column` line) is assembled in `core/fail.nest`, where it can be
- * changed without touching C.
- *
- * The text is a pointer and a length because that is what a Nest `str` is
- * (`design/lir.md` §7b) and it is not NUL terminated. A zero length is normal
- * and reads nothing. */
-void nest_write_err(const unsigned char *buf, size_t len) {
-    if (buf != NULL && len > 0) {
-        fwrite(buf, 1, len, stderr);
-    }
-}
-
 /* The prologue check failed: this frame would run past the end of the stack. */
 void nest_stack_overflow(void) {
     fputs("nest: stack overflow\n", stderr);
@@ -329,20 +311,6 @@ int nest_errno(void) {
  * that is what it gets. */
 void nest_trap(void) {
     abort();
-}
-
-/* Whether what is written to stderr should carry colour.
- *
- * A terminal on the other end, and `NO_COLOR` unset: the two halves of the
- * convention every tool follows. Both are C's to answer — `isatty` is a
- * syscall and the environment is the process's — which is why the decision is
- * here and only the *escapes* are in Nest. */
-int nest_color_stderr(void) {
-    const char *no = getenv("NO_COLOR");
-    if (no != NULL && no[0] != '\0') {
-        return 0;
-    }
-    return isatty(2) ? 1 : 0;
 }
 
 /* ===< Guarding one call against a panic >===

@@ -7,7 +7,6 @@
 // things. `str.nest` is left unexported for the same reason.
 
 { Location } :: import "loc.nest"
-{ put, put_usize } :: import "../fmt/write.nest"
 
 // Abort the program with a message (§8). The `loc` default is what makes the
 // report name the line that called `panic`, rather than this declaration: a
@@ -27,62 +26,17 @@
   panic_handler(msg, loc)
 }
 
-// What a panic actually *does*, and the one piece of it a program may replace.
+// What a panic actually *does* — declared here and written elsewhere.
 //
-// `core` has no I/O — it does not know whether this target has a console, a
-// serial port or nothing at all — so the default is the only thing that is
-// correct everywhere: stop. A program that wants a message printed, a backtrace
-// walked, or a reset vector jumped to declares its own:
+// `core` has no I/O: it does not know whether this target has a console, a
+// serial port or nothing at all, so what a failure looks like is not its to
+// decide. This is a **hook** (§9): a `#lang` function with no body, which the
+// program supplies. `std` writes the report to stderr; a program built with
+// `--no-std` writes its own, and does not build without one:
 //
 //     #lang("panic_handler")
-//     my_handler :: func (msg: str, loc: Location) -> never { ... }
-//
-// A `#lang` tag claimed outside `core` wins over `core`'s claim of the same tag
-// (§9), which is what makes this a **default** rather than a fixed answer; two
-// claims in the same package are still the duplicate error they always were.
-// Set while a panic is being reported, so that a panic *inside* the report does
-// not start another one.
-//
-// The cycle is real and not hypothetical: writing the digits below indexes an
-// array, an index is bounds-checked, and a failed bounds check panics — which
-// would arrive back here. One flag turns what would be unbounded recursion into
-// a second line and a stop.
-#static reporting: bool := false
-
-@public panic_handler :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
-  if reporting {
-    put("nest: panic while panicking\n")
-    trap()
-  }
-  reporting = true
-  put("nest: panic: ")
-  put(msg)
-  put("\n  at ")
-  put(loc.file)
-  put(":")
-  put_usize(cast.<usize>(loc.line))
-  put(":")
-  put_usize(cast.<usize>(loc.column))
-  put("\n")
-  // The report is finished, so the flag that stopped a panic *inside* it has
-  // nothing left to guard. It is cleared rather than left set because this is
-  // not always the end: a guarded call returns below, and the next panic is a
-  // first panic again.
-  reporting = false
-  nest_guard_fail()
-  trap()
-}
-
-// Leave the guarded call, if a caller set one up — what lets a test binary
-// report a failing test and run the next one (`nestc/src/lir/entry.rs`).
-//
-// It **returns** when nothing is guarding, which is every ordinary program: the
-// `trap()` above is then reached exactly as it was before. A panic still does
-// not unwind, so nothing between here and the guard runs on the way out.
-//
-// The name is the runtime's own symbol: an `extern("c")` declaration links by
-// the name it is written with.
-nest_guard_fail :: extern("c") func () -> void
+//     halt :: func (msg: str, loc: Location) -> never { ... }
+@public panic_handler :: #lang("panic_handler") func (msg: str, loc: Location) -> never
 
 // Stop the process, immediately and without unwinding — the one part of failing
 // that no library can write, because it is a machine instruction (§6.4). Every

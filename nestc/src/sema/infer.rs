@@ -898,6 +898,17 @@ pub fn infer_file(
     // definition. Those are typed on demand by `func_def_ty` when a call selects
     // them, which is the only way an abstract `Self.Output` in the signature
     // ever gets a concrete answer.
+    //
+    // A `#lang` hook is typed the same way, and for the same reason: it is a
+    // declaration calls are made against, with the body somewhere else.
+    let hooks: HashSet<NodeId> = lang
+        .hooks()
+        .filter(|(_, d)| defs.get(*d).file == Some(file))
+        .filter_map(|(_, d)| match &ast.node(defs.get(d).node?).kind {
+            NodeKind::ConstBind { rhs, .. } => Some(*rhs),
+            _ => None,
+        })
+        .collect();
     let fns: Vec<NodeId> = ast
         .ids()
         .filter(|&id| {
@@ -909,7 +920,7 @@ pub fn infer_file(
                         extern_abi: Some(_),
                         ..
                     }
-            )
+            ) || hooks.contains(&id)
         })
         .collect();
     // Which `distinct` types stand over a numeric representation (§2.4).

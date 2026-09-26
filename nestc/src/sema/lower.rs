@@ -120,7 +120,9 @@ pub fn lower_file(
             // own. It is reachable as a `Dispatch::Virtual` slot through its
             // def; emitting it here would put a body-less stub in the program
             // that nothing links.
-            if f.body.is_some() || f.extern_abi.is_some() {
+            // A `#lang` hook is kept for the same reason an `extern` is: it is
+            // what a call links against.
+            if f.body.is_some() || f.extern_abi.is_some() || lo.defs.get(def.id).lang.is_some() {
                 funcs.push(f);
             }
         }

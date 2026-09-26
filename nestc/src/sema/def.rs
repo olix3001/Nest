@@ -594,22 +594,58 @@ impl DefTable {
 /// The registry mapping each `#lang("tag")` to the def that carries it (§9.3).
 /// Populated during collection; consumed by desugaring.
 ///
-/// A tag may be claimed twice, once by `core` and once by the program: the
-/// program's claim wins and `core`'s is the **default**. That rule is what makes
-/// `#lang("panic_handler")` replaceable without any of the machinery being
-/// special to panicking — `core` is by definition the fallback library, so
-/// "found by tag, never by name" only holds up if a tag can be re-answered. Two
-/// claims from the same side stay the duplicate error they were.
+/// A tag may be claimed more than once, by packages of different
+/// [`LangTier`]s: the higher tier's claim wins, and a lower one's is the
+/// **default**. That rule is what makes `#lang("panic_handler")` replaceable
+/// without any of the machinery being special to panicking — `core` is by
+/// definition the fallback library, so "found by tag, never by name" only holds
+/// up if a tag can be re-answered. `std` sits between: it answers what `core`
+/// cannot without an operating system (a panic's report, the allocator, the
+/// start sequence), and a program built on it may still answer over it. Two
+/// claims of the same tier stay the duplicate error they were.
+///
+/// A `#lang` function **with no body** is not a claim but a **hook**: a
+/// declaration, in a package compiled before the program exists, of a function
+/// the program must supply — `core`'s `panic_handler`, which `std` or a
+/// `no-std` program writes. A call to it links to a slot (`_NElang_<tag>`)
+/// that the program's own build defines, as a forward to the claim of the same
+/// tag ([`crate::lir::lower`]).
 #[derive(Debug, Default)]
 pub struct LangItems {
     map: HashMap<Symbol, Claim>,
+    hooks: HashMap<Symbol, DefId>,
 }
 
-/// One `#lang` claim: which def, and whether it came from `core`.
+/// Whose a `#lang` claim is, lowest first: a claim overrides every claim of a
+/// lower tier.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum LangTier {
+    /// `core`: the defaults that need nothing of the machine.
+    Core,
+    /// `std`: the defaults for a program with an operating system.
+    Std,
+    /// Everything else — the program, and the libraries it depends on.
+    Program,
+}
+
+impl LangTier {
+    /// The tier of a claim made in package `pkg` (`None` outside every package).
+    pub fn of(pkg: Option<&str>) -> Self {
+        match pkg {
+            Some("core") => LangTier::Core,
+            Some("std") => LangTier::Std,
+            _ => LangTier::Program,
+        }
+    }
+}
+
+/// One `#lang` claim: which def, and whose.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Claim {
     def: DefId,
-    from_core: bool,
+    tier: LangTier,
 }
 
 impl LangItems {
@@ -617,18 +653,17 @@ impl LangItems {
         Self::default()
     }
 
-    /// Register `tag → def`. `from_core` says whether the declaration lives in
-    /// the `core` package. Returns the previous def only when the two claims
-    /// genuinely collide — a duplicate-`#lang` error the caller reports; a
-    /// program overriding one of `core`'s defaults returns `None`.
-    pub fn set(&mut self, tag: Symbol, def: DefId, from_core: bool) -> Option<DefId> {
-        let claim = Claim { def, from_core };
+    /// Register `tag → def`, claimed by a package of `tier`. Returns the
+    /// previous def only when the two claims genuinely collide — a
+    /// duplicate-`#lang` error the caller reports; a claim overriding a lower
+    /// tier's default returns `None`.
+    pub fn set(&mut self, tag: Symbol, def: DefId, tier: LangTier) -> Option<DefId> {
+        let claim = Claim { def, tier };
         match self.map.get(&tag).copied() {
-            // `core` supplies a default for a tag the program already answered:
-            // keep the program's.
-            Some(prev) if from_core && !prev.from_core => None,
-            // The program answers a tag `core` had a default for: take over.
-            Some(prev) if !from_core && prev.from_core => {
+            // A default for a tag a higher tier already answered: keep that.
+            Some(prev) if tier < prev.tier => None,
+            // A higher tier answers a tag that had a default: take over.
+            Some(prev) if tier > prev.tier => {
                 self.map.insert(tag, claim);
                 None
             }
@@ -643,6 +678,30 @@ impl LangItems {
         }
     }
 
+    /// Declare the hook `tag` (see [`LangItems`]). Returns the previous
+    /// declaration when there already was a different one.
+    pub fn declare_hook(&mut self, tag: Symbol, def: DefId) -> Option<DefId> {
+        match self.hooks.insert(tag, def) {
+            Some(prev) if prev != def => Some(prev),
+            _ => None,
+        }
+    }
+
+    /// Every hook, by tag.
+    pub fn hooks(&self) -> impl Iterator<Item = (&Symbol, DefId)> {
+        self.hooks.iter().map(|(t, d)| (t, *d))
+    }
+
+    /// The tag `def` is the hook for, if it is one.
+    pub fn hook_tag(&self, def: DefId) -> Option<&Symbol> {
+        self.hooks.iter().find(|(_, d)| **d == def).map(|(t, _)| t)
+    }
+
+    /// Whose claim of `tag` won.
+    pub fn tier(&self, tag: &str) -> Option<LangTier> {
+        self.map.get(&Symbol::new(tag)).map(|c| c.tier)
+    }
+
     pub fn get(&self, tag: &str) -> Option<DefId> {
         self.map.get(&Symbol::new(tag)).map(|c| c.def)
     }
@@ -651,9 +710,9 @@ impl LangItems {
         self.map.iter().map(|(t, c)| (t, c.def))
     }
 
-    /// Every claim with whether `core` made it, which is what setting it again
-    /// in another session needs (`crate::library`).
-    pub fn claims(&self) -> impl Iterator<Item = (&Symbol, DefId, bool)> {
-        self.map.iter().map(|(t, c)| (t, c.def, c.from_core))
+    /// Every claim with its tier, which is what setting it again in another
+    /// session needs (`crate::library`).
+    pub fn claims(&self) -> impl Iterator<Item = (&Symbol, DefId, LangTier)> {
+        self.map.iter().map(|(t, c)| (t, c.def, c.tier))
     }
 }

@@ -1,0 +1,45 @@
+// What a panic does in a program with `std`: a report on stderr, and a stop.
+//
+// `core`'s `panic` calls the `#lang("panic_handler")` hook, and this is its
+// answer. A program may answer it again — its claim beats `std`'s (§9).
+
+{ Location } :: import <core/loc>
+libc :: import "../os/libc.nest"
+{ put, put_usize } :: import "write.nest"
+
+// Set while a panic is being reported, so that a panic *inside* the report does
+// not start another one.
+//
+// The cycle is real and not hypothetical: writing the report could fail a
+// check, and a failed check panics — which would arrive back here. One flag
+// turns what would be unbounded recursion into a second line and a stop.
+#static reporting: bool := false
+
+@public report :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
+    if reporting {
+        put("nest: panic while panicking\n")
+        libc.abort()
+    }
+    reporting = true
+    put("nest: panic: ")
+    put(msg)
+    put("\n  at ")
+    put(loc.file)
+    put(":")
+    put_usize(cast.<usize>(loc.line))
+    put(":")
+    put_usize(cast.<usize>(loc.column))
+    put("\n")
+    // The report is finished, so the flag that stopped a panic *inside* it has
+    // nothing left to guard. It is cleared rather than left set because this is
+    // not always the end: a guarded call returns below, and the next panic is a
+    // first panic again.
+    reporting = false
+    nest_guard_fail()
+    libc.abort()
+}
+
+// Leave the guarded call, if a test runner set one up (`test.nest`), and return
+// when nothing is guarding — which is every ordinary program. A panic still
+// does not unwind, so nothing between here and the guard runs on the way out.
+nest_guard_fail :: extern("c") func () -> void

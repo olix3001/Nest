@@ -157,6 +157,11 @@ pub fn run(
     compiled_elsewhere: &dyn Fn(DefId) -> bool,
     asked: &[(DefId, Vec<GenericArg>)],
 ) -> (Vec<Diagnostic>, Vec<DefId>) {
+    let externs: HashMap<DefId, Symbol> = linked
+        .funcs()
+        .filter(|f| f.extern_abi.is_some() || f.body.is_none())
+        .map(|f| (f.def, fixed_symbol(defs, f)))
+        .collect();
     let mut mono = Mono {
         defs,
         decls,
@@ -164,11 +169,7 @@ pub fn run(
         impls,
         targets,
         out: Vec::new(),
-        externs: linked
-            .funcs()
-            .filter(|f| f.extern_abi.is_some())
-            .map(|f| f.def)
-            .collect(),
+        externs,
         queue: VecDeque::new(),
         emitted: HashMap::new(),
         done: HashSet::new(),
@@ -330,10 +331,11 @@ struct Mono<'a> {
     impls: &'a ImplTable,
     targets: &'a [ImplTarget],
     out: Vec<Diagnostic>,
-    /// Every function declared `extern("c")`. Its symbol is its bare name —
-    /// that is what C expects — so mangling has to know, and the [`Function`] is
-    /// not always in hand where a symbol is computed.
-    externs: HashSet<DefId>,
+    /// Every function declared with no body, and the symbol it links to: an
+    /// `extern("c")` one's bare name — that is what C expects — and a `#lang`
+    /// hook's slot (`_NElang_<tag>`). Mangling has to know, and the
+    /// [`Function`] is not always in hand where a symbol is computed.
+    externs: HashMap<DefId, Symbol>,
     queue: VecDeque<Job>,
     /// Instantiation key → the def emitted for it. The key is the **symbol**,
     /// which is exactly the right thing to deduplicate on: a mangled name's one
@@ -2084,7 +2086,7 @@ fn const_lit(k: &Const) -> Option<Lit> {
 /// type rather than as its `<impl []T>` label.
 fn mangle(
     defs: &DefTable,
-    externs: &HashSet<DefId>,
+    externs: &HashMap<DefId, Symbol>,
     origin: DefId,
     args: &[GenericArg],
     own: usize,
@@ -2105,8 +2107,10 @@ fn mangle(
     } else {
         d.canonical.clone()
     };
-    if args.is_empty() && externs.contains(&origin) {
-        return d.name.clone();
+    if args.is_empty()
+        && let Some(symbol) = externs.get(&origin)
+    {
+        return symbol.clone();
     }
 
     let own = own.min(args.len());
@@ -2166,6 +2170,22 @@ fn mangle(
 /// in that body, and two functions may each write `n`. Uniqueness is therefore
 /// the caller's, and `lir::lower` is where it happens, because that is the one
 /// place every global in the program passes through.
+/// The symbol a function with no body links to: an `extern("c")` one's own name,
+/// and a `#lang` hook's slot, which the program's build defines
+/// ([`crate::lir::lower`]).
+fn fixed_symbol(defs: &DefTable, f: &super::Function) -> Symbol {
+    let d = defs.get(f.def);
+    match (&f.extern_abi, &d.lang) {
+        (None, Some(tag)) => hook_symbol(tag),
+        _ => d.name.clone(),
+    }
+}
+
+/// The slot a call to the `#lang` hook `tag` links to.
+pub fn hook_symbol(tag: &Symbol) -> Symbol {
+    Symbol::new(&format!("_NElang_{tag}"))
+}
+
 pub fn global_symbol(defs: &DefTable, def: DefId) -> Symbol {
     let d = defs.get(def);
     if let Some(link) = d.directives.iter().find(|x| x.is("link_name"))

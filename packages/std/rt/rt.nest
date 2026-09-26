@@ -1,0 +1,16 @@
+// `std`'s runtime: what a program on an operating system is started with, and
+// how it fails.
+//
+// `core` declares the hooks a program has to answer — what a panic does, where
+// memory comes from — and has no answer of its own, because it does not know
+// the machine. This namespace is `std`'s answer. It is loaded into every program
+// that is not built with `--no-std`, whether or not the program imports anything
+// from `std`, and a program may still answer any of it over again (§9).
+//
+// It is not re-exported: nothing here is called by name.
+
+panic :: import "panic.nest"
+test :: import "test.nest"
+// The start sequence (`#lang("start")`), which `sys` keeps beside the arguments
+// it stores.
+sys :: import "../os/sys.nest"

@@ -633,26 +633,60 @@ total :: func (a: V, b: V) -> V { return a + b }
 /// A function with no body is a **declaration**: no blocks, no locals, and a
 /// call to it is an ordinary direct call. A backend emits the reference and
 /// lets the linker find it.
-/// A program that claims `#lang("start")` starts itself.
+/// `std` claims `#lang("start")`, and the entry calls it.
 ///
-/// The entry point becomes two calls and a return — the collector's
-/// initializer, then the claimant, with the program's `main` as a function
-/// pointer and the two arguments the operating system passed. Everything about
-/// starting a Nest program that is a *decision* rather than a fact about the
-/// machine has left the compiler at that point.
+/// The entry point becomes one call and a return: the claimant, with the
+/// program's `main` as a function pointer and the two arguments the operating
+/// system passed. Everything about starting a Nest program that is a *decision*
+/// rather than a fact about the machine has left the compiler at that point.
 ///
 /// `main` here returns nothing, which is the case that shows the wrapper:
 /// `#lang("start")` takes a `func () -> i32`, and "returned nothing" becoming
 /// "exited successfully" is the conversion the entry used to do inline.
+///
+/// The claim is in a package registered as `std`, because that is whose claim
+/// an entry calls: a **program's** own claim is the process's entry itself
+/// ([`a_program_s_own_start_gets_no_entry`]).
 #[test]
 fn lir_snapshot_a_start_lang_item_takes_over_the_entry_point() {
-    let src = "\
+    let std = "\
 start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i32 {
   return m()
 }
-main :: func () { }
 ";
-    insta::assert_snapshot!(lir_text(src));
+    let mut session = Session::with_loader(Box::new(
+        MemLoader::new()
+            .with("main", "std :: import <std>\nmain :: func () { }\n")
+            .with("fakestd", std),
+    ));
+    session.register_package("std", "fakestd");
+    session.options.codegen_units = usize::MAX;
+    let file = session.load_entry("main").expect("entry loads");
+    analyze(&mut session, file);
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let layouts = crate::ir::layout::Layouts::new(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        session.options.target,
+    );
+    let program = crate::lir::lower::lower_against_libraries(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        &layouts,
+        &session.options,
+        &session.lang_items,
+        &session.sources,
+        &[],
+        &|_| false,
+    );
+    let unit = program
+        .units
+        .iter()
+        .find(|u| u.name.ends_with("main"))
+        .expect("the entry file's unit");
+    insta::assert_snapshot!(crate::lir::pretty::unit_to_string(None, unit));
 }
 
 #[test]
@@ -1242,8 +1276,8 @@ fn a_trapped_overflow_calls_cores_panic() {
     assert!(!lir.contains("$panic"), "{lir}");
 }
 
-/// A program may answer a `#lang` tag `core` already answered: `core`'s claim is
-/// a **default**, which is what makes the panic handler replaceable (§9).
+/// A program may answer the panic handler `core` declares: the claim is what
+/// the hook links to (§9).
 #[test]
 fn a_program_may_replace_cores_panic_handler() {
     let src = "\
@@ -1966,7 +2000,7 @@ fn no_operation_has_an_aggregate_operand() {
     }
 }
 
-/// **An operand's constant is a scalar, an address, or `undef`** (§2.5).
+/// **An operand's constant is a scalar, an address, `undef` or zero** (§2.5).
 ///
 /// A string's bytes and a folded aggregate are *data*, and data has an address:
 /// they are globals by the time they get here, and what an instruction carries
@@ -2001,6 +2035,9 @@ fn is_scalar_constant(c: &crate::lir::Constant) -> bool {
             | Constant::Func(_)
             | Constant::Global(_)
             | Constant::Undef
+            // `zeroed`'s value: no bytes to put anywhere, so not data — every
+            // backend has an all-zero form of any type.
+            | Constant::Zero
     )
 }
 
@@ -3437,8 +3474,9 @@ fn entry_of(unit: &Unit) -> Option<&crate::lir::Function> {
     unit.funcs.iter().find(|f| f.symbol.as_str() == "main")
 }
 
-/// A program with a root `main` gets a C `main` that initializes the runtime and
-/// then calls it.
+/// A program with a root `main` gets a C `main` that calls it. Initializing the
+/// runtime is `std`'s start sequence's job, not the entry's: a program without
+/// `std` has no runtime.
 ///
 /// The two are separate functions on purpose: the program's `main` is mangled
 /// like every other Nest function, and the symbol the linker wants is not a name
@@ -3468,7 +3506,7 @@ fn a_program_gets_an_entry_point_that_calls_main() {
             _ => None,
         })
         .collect();
-    assert_eq!(called, vec!["nest_init", "_NC4main"], "in this order");
+    assert_eq!(called, vec!["_NC4main"]);
 }
 
 /// A `main` that returns nothing is a program that exited successfully, so the
@@ -3671,4 +3709,99 @@ fn only_an_escaping_address_is_promoted() {
     ] {
         assert!(allocates(&unit, f), "`{f}` lets an address escape");
     }
+}
+
+/// Every program-wide lowering of `src`, with `options`: every unit, not only
+/// the entry file's.
+fn lir_units(src: &str, options: crate::common::options::Options) -> Vec<crate::lir::Unit> {
+    let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    session.options = options;
+    let file = session.load_entry("main").expect("entry loads");
+    analyze(&mut session, file);
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let layouts = crate::ir::layout::Layouts::new(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        session.options.target,
+    );
+    crate::lir::lower::lower_against_libraries(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        &layouts,
+        &session.options,
+        &session.lang_items,
+        &session.sources,
+        &[],
+        &|_| false,
+    )
+    .units
+}
+
+const HALT: &str = "{ Location } :: import <core/loc>\n\
+     { trap } :: import <core/fail>\n\
+     halt :: #lang(\"panic_handler\") func (msg: str, loc: Location) -> never { trap() }\n";
+
+/// A program defines the slot of `core`'s panic-handler hook, as a call to the
+/// program's claim; a library leaves it for the program that links it.
+#[test]
+fn a_hook_s_slot_forwards_to_its_claim_in_a_program() {
+    let src = format!("{HALT}main :: func () {{ }}\n");
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let units = lir_units(&src, options.clone());
+    let slot = units
+        .iter()
+        .flat_map(|u| u.funcs.iter())
+        .find(|f| f.symbol.as_str() == "_NElang_panic_handler" && !f.blocks.is_empty())
+        .expect("the slot is defined");
+    assert!(
+        slot.attrs.exported && !slot.attrs.internal,
+        "the libraries calling it are other objects"
+    );
+
+    let library = crate::common::options::Options {
+        library: true,
+        ..options
+    };
+    let units = lir_units(&src, library);
+    assert!(
+        units
+            .iter()
+            .flat_map(|u| u.funcs.iter())
+            .filter(|f| f.symbol.as_str() == "_NElang_panic_handler")
+            .all(|f| f.blocks.is_empty()),
+        "a library defined the slot"
+    );
+}
+
+/// A program that claims `#lang("start")` is started by its own claim: there
+/// is no entry in front of it.
+#[test]
+fn a_program_s_own_start_gets_no_entry() {
+    let src = format!(
+        "{HALT}boot :: #lang(\"start\") extern(\"c\") func () -> i32 {{ return 0 }}\n\
+         main :: func () {{ }}\n"
+    );
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let units = lir_units(&src, options);
+    let funcs: Vec<&str> = units
+        .iter()
+        .flat_map(|u| u.funcs.iter())
+        .map(|f| f.name.as_str())
+        .collect();
+    assert!(!funcs.contains(&"entry"), "{funcs:?}");
+    assert!(
+        units
+            .iter()
+            .flat_map(|u| u.funcs.iter())
+            .any(|f| f.symbol.as_str() == "boot" && !f.blocks.is_empty()),
+        "{funcs:?}"
+    );
 }

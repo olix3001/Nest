@@ -1,0 +1,138 @@
+// The test runner of a program with `std`: it reports each test as it runs,
+// survives a failing one, and runs only the ones a filter selects.
+//
+// The compiler's test entry calls whatever claims `#lang("test_runner")` with
+// every test in the package (`nestc/src/lir/entry.rs`); this claim beats
+// `core`'s, which runs them silently (§9).
+//
+// **What a failing test prints is the panic's own report.** The runner writes
+// the test's name, the handler writes what went wrong, and the runner writes
+// the verdict, in that order.
+//
+// The filter is `NEST_TEST_FILTER`, which `twig test <filter>` sets. An
+// environment variable rather than an argument because the arguments are not
+// the runner's to read. A test runs when its name contains the filter, as
+// `cargo test`'s do.
+
+{ make } :: import <core/mem>
+{ Case } :: import <core/test>
+c :: import <core/c>
+libc :: import "../os/libc.nest"
+{ color, put, put_usize } :: import "write.nest"
+
+// Call `run`, coming back with `1` if it panicked and `0` if it returned.
+//
+// The catching is the runtime's because it is `setjmp`'s: a panic does not
+// unwind, so there is no landing pad to arrive at, and `setjmp` only works in
+// the frame that called it — a wrapper written here would return before the
+// jump could be taken. See `runtime/nest_runtime.c`.
+nest_guard_run :: extern("c") func (run: *func () -> void) -> i32
+
+// Whether `name` is selected by `filter`: it contains it, byte for byte.
+selected :: func (name: str, filter: str) -> bool {
+    let n: []u8 := name.as_bytes()
+    let f: []u8 := filter.as_bytes()
+    if f.len() > n.len() { return false }
+    for start in 0..=(n.len() - f.len()) {
+        let mut i: usize := 0
+        while i < f.len() && n[start + i] == f[i] {
+            i = i + 1
+        }
+        if i == f.len() { return true }
+    }
+    return false
+}
+
+// Run every test the filter selects, report as it goes, and answer with the
+// process's status.
+run :: #lang("test_runner") func (all: []Case) -> i32 {
+    colored = color()
+    let raw: c.cstr := libc.getenv(c"NEST_TEST_FILTER")
+    let filter: str := if raw.is_null() { "" } else { c.from_cstr(raw) }
+    let chosen: []mut Case := make.<[]Case>(all.len())
+    let mut kept: usize := 0
+    for i in 0..<all.len() {
+        if selected(all[i].name, filter) {
+            chosen[kept] = all[i]
+            kept = kept + 1
+        }
+    }
+    const cases: []Case := chosen[0..<kept]
+    const filtered: usize := all.len() - kept
+    let total: usize := cases.len()
+    // Which ones failed, so the summary can list them without running anything
+    // a second time. A test binary may allocate — it is the failing *report*
+    // that may not, and this is written before any test has run.
+    let failures: []mut bool := make.<[]bool>(total)
+    let mut failed: usize := 0
+
+    put("\nrunning ")
+    put_usize(total)
+    put(if total == 1 { " test\n\n" } else { " tests\n\n" })
+
+    for i in 0..<total {
+        put("test ")
+        put(cases[i].name)
+        put(" ... ")
+        if nest_guard_run(cases[i].run) == 0 {
+            green()
+            put("ok")
+            reset()
+            put("\n")
+        } else {
+            failures[i] = true
+            failed = failed + 1
+            red()
+            put("FAILED")
+            reset()
+            put("\n")
+        }
+    }
+
+    if failed > 0 {
+        put("\nfailures:\n")
+        for i in 0..<total {
+            if failures[i] {
+                put("    ")
+                put(cases[i].name)
+                put("\n")
+            }
+        }
+    }
+
+    put("\ntest result: ")
+    if failed == 0 {
+        green()
+        put("ok")
+    } else {
+        red()
+        put("FAILED")
+    }
+    reset()
+    put(". ")
+    put_usize(total - failed)
+    put(" passed; ")
+    put_usize(failed)
+    put(" failed")
+    if filtered > 0 {
+        put("; ")
+        put_usize(filtered)
+        put(" filtered out")
+    }
+    put("\n\n")
+
+    if failed == 0 { return 0 }
+    return 1
+}
+
+// ===< Colour >===
+//
+// Set once, at the top of a run, rather than asked per write: whether stderr is
+// a terminal cannot change under a program, and a syscall per escape would be
+// three per test.
+#static colored: bool := false
+
+green :: func () -> void { if colored { put("\u{1b}[32m") } }
+red :: func () -> void { if colored { put("\u{1b}[31m") } }
+bold :: func () -> void { if colored { put("\u{1b}[1m") } }
+reset :: func () -> void { if colored { put("\u{1b}[0m") } }

@@ -28,7 +28,8 @@ struct Meta<'a> {
     defs: Vec<&'a Def>,
     decls: Vec<(DefId, &'a Decl)>,
     impls: Vec<&'a ImplInfo>,
-    lang_items: Vec<(Symbol, DefId, bool)>,
+    lang_items: Vec<(Symbol, DefId, crate::sema::def::LangTier)>,
+    lang_hooks: Vec<(Symbol, DefId)>,
 }
 
 /// [`super::Ir`], borrowed.
@@ -162,7 +163,13 @@ pub fn members(
                 .lang_items
                 .claims()
                 .filter(|(_, def, _)| !session.is_foreign_def(*def))
-                .map(|(tag, def, core)| (tag.clone(), def, core))
+                .map(|(tag, def, tier)| (tag.clone(), def, tier))
+                .collect(),
+            lang_hooks: session
+                .lang_items
+                .hooks()
+                .filter(|(_, def)| !session.is_foreign_def(*def))
+                .map(|(tag, def)| (tag.clone(), def))
                 .collect(),
         };
         let ir = Ir {

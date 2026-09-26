@@ -34,7 +34,7 @@ pub fn collect_file(
     ast: &Ast,
     file: FileId,
     file_ns: DefId,
-    in_core: bool,
+    tier: super::def::LangTier,
 ) -> Vec<RawImport> {
     let mut cx = Collector {
         defs,
@@ -42,7 +42,7 @@ pub fn collect_file(
         diags,
         ast,
         file,
-        in_core,
+        tier,
         imports: Vec::new(),
         in_impl: false,
         pending: Vec::new(),
@@ -65,9 +65,9 @@ struct Collector<'a> {
     diags: &'a mut Vec<Diagnostic>,
     ast: &'a Ast,
     file: FileId,
-    /// Whether this file belongs to the `core` package. A `#lang` claim from
-    /// `core` is a **default** the program may answer over (see [`LangItems`]).
-    in_core: bool,
+    /// Whose this file's `#lang` claims are: `core`'s and `std`'s are
+    /// **defaults** a program may answer over (see [`LangItems`]).
+    tier: super::def::LangTier,
     imports: Vec<RawImport>,
     /// Whether collection is inside an `impl` body, where a name may repeat
     /// across impls that share a host namespace.
@@ -228,7 +228,17 @@ impl Collector<'_> {
         let rhs_kind = self.ast.node(rhs).kind.clone();
         let kind = def_kind_of(&rhs_kind);
         let lang = self.lang_tag(&rhs_kind);
-        let def = self.define(name, kind, vis.level(), scope, bind, lang);
+        // A bodyless `#lang` function is a hook the program implements, not a
+        // claim of the tag (see [`LangItems`]).
+        let hook = lang.clone().filter(|_| self.is_hook(&rhs_kind));
+        let claim = if hook.is_some() { None } else { lang };
+        let def = self.define(name, kind, vis.level(), scope, bind, claim);
+        if let Some(tag) = hook {
+            self.defs.get_mut(def).lang = Some(tag.clone());
+            if self.lang.declare_hook(tag.clone(), def).is_some() {
+                self.report(bind, format!("duplicate `#lang(\"{tag}\")` hook"));
+            }
+        }
         // §9: directives are carried, not acted on, by this stage. Recording
         // them on the def is what lets the IR reach them — every IR node names a
         // `DefId`, so a `#soa` on a struct or an `#inline` on a function is
@@ -443,10 +453,15 @@ impl Collector<'_> {
                 }
             }
         }
-        if body.is_none() && tag.is_none() && extern_abi.is_none() {
+        if body.is_none()
+            && tag.is_none()
+            && extern_abi.is_none()
+            && self.defs.get(def).lang.is_none()
+        {
             self.report(
                 rhs,
-                "a function with no body must be `#intrinsic`, `extern`, or a trait requirement",
+                "a function with no body must be `#intrinsic`, `extern`, a `#lang` hook, or a \
+                 trait requirement",
             );
         }
     }
@@ -802,7 +817,7 @@ impl Collector<'_> {
         self.defs.get_mut(scope).ns.members.insert(name, id);
         if let Some(tag) = lang {
             self.defs.get_mut(id).lang = Some(tag.clone());
-            if let Some(prev) = self.lang.set(tag.clone(), id, self.in_core) {
+            if let Some(prev) = self.lang.set(tag.clone(), id, self.tier) {
                 let _ = prev;
                 self.report(node, format!("duplicate `#lang(\"{tag}\")` item"));
             }
@@ -1074,6 +1089,23 @@ impl Collector<'_> {
             }
             _ => DirectiveArg::Other,
         }
+    }
+
+    /// Whether `rhs_kind` is a hook's shape: a function with no body that is
+    /// neither `extern` nor `#intrinsic`.
+    fn is_hook(&self, rhs_kind: &NodeKind) -> bool {
+        let NodeKind::FuncExpr {
+            body: None,
+            extern_abi: None,
+            directives,
+            ..
+        } = rhs_kind
+        else {
+            return false;
+        };
+        !directives.iter().any(|&d| {
+            matches!(&self.ast.node(d).kind, NodeKind::Directive { name, .. } if name.as_str() == "intrinsic")
+        })
     }
 
     /// Extract a `#lang("tag")` from a form that carries directives.

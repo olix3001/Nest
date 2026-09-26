@@ -280,6 +280,11 @@ pub struct Options {
     /// imports no `std` compiles to the same thing with or without it — so it
     /// is a promise the build checks rather than a setting that changes output.
     pub no_std: bool,
+    /// Whether this program is linked with `std`'s runtime — its panic
+    /// handler, its start sequence, its allocator — whether or not it imports
+    /// anything from `std`. What `nestc` does for a program unless `--no-std`
+    /// says otherwise; a test session leaves it off and gets `core` alone.
+    pub std_runtime: bool,
     /// How hard the backend optimizes; see [`OptLevel`].
     pub opt_level: OptLevel,
     /// The processor the code may assume, by the backend's name for it:
@@ -300,6 +305,7 @@ impl Default for Options {
             test: false,
             library: false,
             no_std: false,
+            std_runtime: false,
             opt_level: OptLevel::default(),
             target_cpu: "generic",
         }

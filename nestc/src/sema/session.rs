@@ -586,6 +586,19 @@ impl Session {
         file
     }
 
+    /// `std`'s runtime file (`std/rt`), loaded on its own: what answers the
+    /// `#lang` hooks `core` declares for a program that imports nothing from
+    /// `std`. Only the root is parsed besides it, for the package's directory,
+    /// and only what the runtime itself imports is read.
+    pub fn load_std_runtime(&mut self) -> Option<FileId> {
+        let root = self.load_package("std")?;
+        let name = self.sources.file(root)?.name.clone();
+        let at = FileSpan::new(root, Span::new(0, 0));
+        let file = self.load_file(&name, "rt/rt.nest", at)?;
+        self.pkg_of.entry(file).or_insert_with(|| "std".to_string());
+        Some(file)
+    }
+
     /// Load a package's root namespace, returning its file. Reports an error and
     /// returns `None` for an unregistered package.
     pub fn load_package(&mut self, name: &str) -> Option<FileId> {

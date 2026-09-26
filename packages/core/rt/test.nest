@@ -1,45 +1,29 @@
-// Running a package's tests. **Internal to `core`.**
+// Running a package's tests: what the compiler hands a test binary's runner,
+// and the runner a build without `std` gets.
 //
-// Nothing here is re-exported by the package root, and nothing here is
-// `@public`: a program cannot import this namespace, name `Case`, or call the
-// runner. Tests are run by `nestc --test` and by `twig test`, and by nothing a
-// program can write — which is the point. What reaches this file is the entry
-// point the compiler synthesizes for a test build (`nestc/src/lir/entry.rs`),
-// and it finds the two functions below by their `#lang` tags, never by name.
+// Tests are run by `nestc --test` and by `twig test`. The entry point the
+// compiler synthesizes for a test build (`nestc/src/lir/entry.rs`) calls
+// whatever claims `#lang("test_runner")` with every test in the package, and
+// finds the two functions below by their `#lang` tags, never by name.
 //
-// **Why the runner is in `core` and not in `std`.** `core` is the one package
-// every program has, `std` included; a runner in `std` would mean `core`'s own
-// tests could not run. The cost is that this file may only use what `core` has
-// — so its output goes through `write.nest`, the same path to stderr the panic
-// report takes, rather than through `std/io`.
-//
-// **What a failing test prints is the panic's own report.** The runner writes
-// the test's name, the handler writes what went wrong, and the runner writes
-// the verdict, in that order.
+// **The runner that reports is `std`'s** (`std/rt/test.nest`): writing a report,
+// reading the filter from the environment and surviving a failing test are all
+// things an operating system does. The one here is the default for a build
+// without `std`, and does what can be done with none of that: it runs every
+// test, in order, and a failing one ends the run through the program's own
+// panic handler.
 
-{ len } :: import "../iter/slice.nest"
-{ make } :: import "../mem/mem.nest"
 { Buf, Debug, end, start } :: import "../fmt/fmt.nest"
 { Location } :: import "loc.nest"
-{ color, put, put_usize } :: import "../fmt/write.nest"
-c :: import "../mem/c.nest"
 
 // One test: what it is called, and how to run it.
 //
 // The name is the function's canonical path (`path.tests.joining`), which is
 // what the compiler knows it by and what a filter would match against.
-Case :: struct {
+@public(fields: public) Case :: struct {
     name: str,
     run: *func () -> void,
 }
-
-// Call `run`, coming back with `1` if it panicked and `0` if it returned.
-//
-// The catching is the runtime's because it is `setjmp`'s: a panic does not
-// unwind, so there is no landing pad to arrive at, and `setjmp` only works in
-// the frame that called it — a wrapper written here would return before the
-// jump could be taken. See `runtime/nest_runtime.c`.
-nest_guard_run :: extern("c") func (run: *func () -> void) -> i32
 
 // A test that returns a `Result`, run — and what its `.err` said, if it said
 // one.
@@ -86,123 +70,26 @@ fail_err :: #lang("test_failed") func () -> void {
     panic("the test returned an error")
 }
 
-// The test filter: `NEST_TEST_FILTER`, which `twig test <filter>` sets. A test
-// runs when its name contains the filter, as `cargo test`'s do.
-//
-// An environment variable rather than an argument because the arguments are
-// not the runner's to read: a program built against `std` hands `argv` to
-// `std`'s `#lang("start")`, and one built against `core` alone keeps it
-// nowhere. The environment is where `getenv` finds it either way.
-
-extern("c") {
-    getenv :: func (name: c.cstr) -> c.cstr
-}
-
-// Whether `name` is selected by `filter`: it contains it, byte for byte.
-selected :: func (name: str, filter: str) -> bool {
-    let n: []u8 := name.as_bytes()
-    let f: []u8 := filter.as_bytes()
-    if f.len() > n.len() { return false }
-    for start in 0..=(n.len() - f.len()) {
-        let mut i: usize := 0
-        while i < f.len() && n[start + i] == f[i] {
-            i = i + 1
-        }
-        if i == f.len() { return true }
-    }
-    return false
-}
-
-// Run every test the filter selects, report as it goes, and answer with the
-// process's status.
+// Run every test, in order, and answer with the process's status. A test that
+// fails panics, and the program's panic handler decides what that does; one
+// that returns lets the next one run.
 run :: #lang("test_runner") func (all: []Case) -> i32 {
-    colored = color()
-    let raw: c.cstr := getenv(c"NEST_TEST_FILTER")
-    let filter: str := if raw.is_null() { "" } else { c.from_cstr(raw) }
-    let chosen: []mut Case := make.<[]Case>(all.len())
-    let mut kept: usize := 0
     for i in 0..<all.len() {
-        if selected(all[i].name, filter) {
-            chosen[kept] = all[i]
-            kept = kept + 1
-        }
+        const f: *func () -> void := all[i].run
+        f()
     }
-    const cases: []Case := chosen[0..<kept]
-    const filtered: usize := all.len() - kept
-    let total: usize := cases.len()
-    // Which ones failed, so the summary can list them without running anything
-    // a second time. A test binary may allocate — it is the failing *report*
-    // that may not, and this is written before any test has run.
-    let failures: []mut bool := make.<[]bool>(total)
-    let mut failed: usize := 0
-
-    put("\nrunning ")
-    put_usize(total)
-    put(if total == 1 { " test\n\n" } else { " tests\n\n" })
-
-    for i in 0..<total {
-        put("test ")
-        put(cases[i].name)
-        put(" ... ")
-        if nest_guard_run(cases[i].run) == 0 {
-            green()
-            put("ok")
-            reset()
-            put("\n")
-        } else {
-            failures[i] = true
-            failed = failed + 1
-            red()
-            put("FAILED")
-            reset()
-            put("\n")
-        }
-    }
-
-    if failed > 0 {
-        put("\nfailures:\n")
-        for i in 0..<total {
-            if failures[i] {
-                put("    ")
-                put(cases[i].name)
-                put("\n")
-            }
-        }
-    }
-
-    put("\ntest result: ")
-    if failed == 0 {
-        green()
-        put("ok")
-    } else {
-        red()
-        put("FAILED")
-    }
-    reset()
-    put(". ")
-    put_usize(total - failed)
-    put(" passed; ")
-    put_usize(failed)
-    put(" failed")
-    if filtered > 0 {
-        put("; ")
-        put_usize(filtered)
-        put(" filtered out")
-    }
-    put("\n\n")
-
-    if failed == 0 { return 0 }
-    return 1
+    return 0
 }
 
-// ===< Colour >===
-//
-// Set once, at the top of a run, rather than asked per write: whether stderr is
-// a terminal cannot change under a program, and a syscall per escape would be
-// three per test.
-#static colored: bool := false
+// A panic handler for a test build, and only for one: `core` declares the hook
+// and answers it nowhere else, but `core`'s own tests are a program built
+// without `std` like any other, and need one to build at all. It stops the
+// process, so a failing test is the run's exit status — which is all this
+// runner reports. Any other claim beats it (§9).
+testing :: #when(test) namespace {
+    { trap } :: import "fail.nest"
 
-green :: func () -> void { if colored { put("\u{1b}[32m") } }
-red :: func () -> void { if colored { put("\u{1b}[31m") } }
-bold :: func () -> void { if colored { put("\u{1b}[1m") } }
-reset :: func () -> void { if colored { put("\u{1b}[0m") } }
+    halt :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
+        trap()
+    }
+}

@@ -2749,8 +2749,14 @@ impl<'ctx> Cx<'ctx, '_> {
             .builder
             .build_int_compare(inkwell::IntPredicate::ULT, here, floor, "")
             .map_err(failed)?;
+        // A `switch`, like every other branch (§10): one form, so nothing reads
+        // a second.
         self.builder
-            .build_conditional_branch(low, overflow, body)
+            .build_switch(
+                low,
+                body,
+                &[(self.context.bool_type().const_int(1, false), overflow)],
+            )
             .map_err(failed)?;
 
         self.builder.position_at_end(overflow);

@@ -1,0 +1,59 @@
+// Bytes to stderr, without allocating and without anything that can fail.
+//
+// Shared by the two things that write while nothing else can be trusted to
+// work: the panic report (`panic.nest`) and the test runner (`test.nest`).
+//
+// **Nothing here may allocate and nothing here may panic.** A panic report is
+// written while the program is already failing — a failed allocation is one of
+// the things that gets there — and every check inside the report would call
+// `panic`, which is how a report becomes the thing that failed. So there is no
+// buffer, no index and no sub-slice below.
+
+c :: import <core/c>
+libc :: import "../os/libc.nest"
+
+STDERR: c.int :: 2
+
+// Whether stderr is a terminal that has not asked for plain text: the two
+// halves of the convention every tool follows.
+@public color :: func () -> bool {
+    const no: c.cstr := libc.getenv(c"NO_COLOR")
+    if no.is_null() == false && c.from_cstr(no).len() > 0 { return false }
+    return libc.isatty(STDERR) != 0
+}
+
+// One `str` out. A slice is a pointer and a length, which is exactly what the
+// call wants. An empty one writes nothing and never forms a pointer to read.
+@public put :: func (s: str) -> void {
+    let b: []u8 := cast.<[]u8>(s)
+    if b.len() == 0 { return }
+    libc.write(STDERR, c.from_ptr(b.ptr()), b.len())
+    return
+}
+
+// A `usize` as decimal, most-significant digit first.
+//
+// No buffer and no index, for the reason at the top of this file: the digits
+// are produced by dividing by a falling power of ten and each is written on its
+// own.
+@public put_usize :: #unsafe func (n: usize) -> void {
+    let mut div: usize := 1
+    while n / div >= 10 {
+        div = div * 10
+    }
+    let mut rest: usize := n
+    while div > 0 {
+        const digit: u8 := 48 + cast.<u8>(rest / div)
+        put_byte(digit)
+        rest = rest % div
+        div = div / 10
+    }
+}
+
+// One byte out. The address of a local is a pointer, which is what the call
+// takes; there is no sequence here to index and so nothing to check.
+put_byte :: #unsafe func (b: u8) -> void {
+    let x: u8 := b
+    libc.write(STDERR, c.from_ptr(&x), 1)
+    return
+}

@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 24;
+pub const FORMAT: u32 = 25;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,9 +96,10 @@ pub struct Meta {
     /// every package that reads this one, so it travels rather than being read
     /// out of syntax again.
     pub impls: Vec<ImplInfo>,
-    /// The `#lang` tags this package's definitions claim, and whether each was
-    /// `core`'s claim.
-    pub lang_items: Vec<(Symbol, DefId, bool)>,
+    /// The `#lang` tags this package's definitions claim, and whose each is.
+    pub lang_items: Vec<(Symbol, DefId, crate::sema::def::LangTier)>,
+    /// The `#lang` hooks this package declares for a program to implement.
+    pub lang_hooks: Vec<(Symbol, DefId)>,
 }
 
 /// The `nest.nir` member: each file's IR, before monomorphization, and the

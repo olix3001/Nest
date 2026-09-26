@@ -223,6 +223,10 @@ pub fn lower_against_libraries(
         .get("start")
         .map(|d| defs.resolve_alias(d))
         .and_then(|d| cx.func_of.get(&d).copied());
+    // A start sequence the **program** wrote is the process's entry itself, not
+    // something an entry calls (`super::entry`): there is no entry to add.
+    let own_start = lang.tier("start") == Some(crate::sema::def::LangTier::Program);
+    let start = if own_start { None } else { start };
 
     // Safepoints after everything, and they have to be: what is live at a call
     // is a property of the finished graph, and which types hold references is a
@@ -274,11 +278,36 @@ pub fn lower_against_libraries(
                 );
             }
             _ => {
-                if let Some(id) = main {
+                if let Some(id) = main
+                    && !own_start
+                {
                     super::entry::synthesize(&mut unit, id, start, options.target);
                 }
             }
         }
+    }
+    // A program defines the slot of every `#lang` hook as a forward to the claim
+    // of its tag: the libraries it links were compiled before any claim existed,
+    // and call the slot (`sema::def::LangItems`). A library leaves the slot
+    // undefined — it is not the program. A hook nothing claims is reported
+    // before lowering, and left undefined here.
+    if !options.library {
+        let mut forwards: Vec<(FuncId, FuncId)> = Vec::new();
+        for (tag, hook) in lang.hooks() {
+            let Some(&from) = cx.func_of.get(&hook) else {
+                continue;
+            };
+            let Some(to) = lang
+                .get(tag.as_str())
+                .map(|d| defs.resolve_alias(d))
+                .and_then(|d| cx.func_of.get(&d).copied())
+            else {
+                continue;
+            };
+            forwards.push((from, to));
+        }
+        forwards.sort_by_key(|(from, _)| from.0);
+        super::entry::forward_hooks(&mut unit, &forwards);
     }
     super::safepoint::annotate(&mut unit);
     // Which functions can reach themselves, and so need a stack check in their
