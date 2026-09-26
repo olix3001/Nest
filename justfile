@@ -70,11 +70,11 @@ bootstrap: tools build-nestc build-lsp
     @just _step "Building twig with itself ({{ profile }})"
     cd {{ root }}/twig && {{ root }}/twig/build/bootstrap/twig build {{ twig_profile }}
     @{{ twig }} --help >/dev/null || (echo "error: the built twig does not run" >&2; exit 1)
-    @just _where
+    @just profile={{ profile }} _where
 
 # Everything, incrementally. Falls back to a bootstrap if twig is not built yet.
 build: tools build-nestc build-lsp build-twig
-    @just _where
+    @just profile={{ profile }} _where
 
 # The compiler, with the LLVM backend.
 build-nestc: tools
