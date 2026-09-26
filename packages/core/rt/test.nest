@@ -81,15 +81,45 @@ run :: #lang("test_runner") func (all: []Case) -> i32 {
     return 0
 }
 
-// A panic handler for a test build, and only for one: `core` declares the hook
-// and answers it nowhere else, but `core`'s own tests are a program built
-// without `std` like any other, and need one to build at all. It stops the
-// process, so a failing test is the run's exit status — which is all this
-// runner reports. Any other claim beats it (§9).
+// A panic handler and an allocator for a test build, and only for one: `core`
+// declares both hooks and answers neither, but `core`'s own tests are a program
+// built without `std` like any other, and need both to build and run. Any other
+// claim beats these (§9).
 testing :: #when(test) namespace {
     { trap } :: import "fail.nest"
+    { Allocator, transmute } :: import "../mem/mem.nest"
 
+    // It stops the process, so a failing test is the run's exit status — which
+    // is all this runner reports.
     halt :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
         trap()
     }
+
+    // A bump allocator over a static arena: every test's allocations, never
+    // given back, which a test binary that runs once can afford.
+    SIZE: usize :: 16777216
+
+    #static ARENA: [SIZE]u8 := .{ 0; SIZE }
+
+    Bump :: struct {
+        next: usize,
+    }
+
+    impl Allocator for Bump {
+        alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+            const base: usize := transmute.<usize>(&ARENA[0])
+            if HEAP.next == 0 { HEAP.next = base }
+            const start: usize := (HEAP.next + align - 1) / align * align
+            if start + size > base + SIZE { trap() }
+            HEAP.next = start + size
+            return transmute.<*mut u8>(start)
+        }
+
+        free :: func (self: *Self, p: *mut u8) -> void {}
+        collect :: func (self: *Self) -> void {}
+        leak :: func (self: *Self, p: *mut u8) -> void {}
+    }
+
+    #lang("global_allocator")
+    #static HEAP: Bump := Bump { next: 0 }
 }

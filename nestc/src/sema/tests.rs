@@ -11359,3 +11359,17 @@ fn core_declares_nothing_from_a_c_library() {
         "{declared:?}"
     );
 }
+
+/// A static beside a struct may build it with its private fields, in a nested
+/// namespace as at file level: privacy is the namespace's, and the initializer
+/// is written inside it.
+#[test]
+fn a_static_in_a_namespace_builds_a_struct_beside_it() {
+    analyze_clean(
+        "inner :: namespace {\n\
+         \x20 Point :: struct { x: i32 }\n\
+         \x20 #static ORIGIN: Point := Point { x: 0 }\n\
+         }\n\
+         main :: func () { }\n",
+    );
+}

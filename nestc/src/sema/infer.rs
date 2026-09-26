@@ -7328,6 +7328,16 @@ impl Inferer<'_> {
     ///   way: it is storage, and storage cannot be `comptime_int`. Its
     ///   initializer may also be absent, the region being zeroed (§2.6).
     fn infer_global(&mut self, def: DefId) {
+        // Whose initializer this is, for privacy (§4.4), as a function's body
+        // is its function's: a static beside a struct in a nested namespace
+        // may build one, which the file around them may not.
+        let outer = self.ctx;
+        self.ctx = Some(def);
+        self.infer_global_in(def);
+        self.ctx = outer;
+    }
+
+    fn infer_global_in(&mut self, def: DefId) {
         let Some(node) = self.defs.get(def).node else {
             return;
         };

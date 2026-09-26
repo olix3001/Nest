@@ -549,7 +549,7 @@ pub fn analyze(session: &mut Session, entry: FileId) {
     };
     session.diagnostics.extend(diags);
     check_lang_hooks(session);
-    resolve_global_allocator(session);
+    resolve_global_allocator(session, entry_pkg.as_deref());
 
     // The backstop, and it runs **only when nothing else spoke**: an error type
     // that reached here with no diagnostic behind it is a defect in this
@@ -1534,12 +1534,12 @@ fn check_lang_hooks(session: &mut Session) {
 /// A program with none may still build: `core` allocates only where the program
 /// asks it to. What it may not do is allocate itself, and that is reported at
 /// the first place it does.
-fn resolve_global_allocator(session: &mut Session) {
+fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
     let building =
         !session.options.library && (session.options.no_std || session.options.std_runtime);
     let Some(claim) = session.lang_items.get("global_allocator") else {
         if building {
-            report_unallocatable(session);
+            report_unallocatable(session, entry_pkg);
         }
         return;
     };
@@ -1611,14 +1611,16 @@ fn resolve_global_allocator(session: &mut Session) {
 /// With no global allocator, the first place the program's own code
 /// allocates: a `new`, a `make`, or an address that outlives its frame and so
 /// is moved to the heap.
-fn report_unallocatable(session: &mut Session) {
+fn report_unallocatable(session: &mut Session, entry_pkg: Option<&str>) {
     // The program's own code: not a library's, and not `core`'s or `std`'s
     // even when those are compiled here from source — what they allocate, they
-    // allocate only when the program asks them to.
+    // allocate only when the program asks them to. Unless one of them *is* the
+    // program: `core`'s own test binary allocates as itself.
     let ours = |file: Option<FileId>| {
         file.is_some_and(|f| {
+            let pkg = session.pkg_of.get(&f).map(String::as_str);
             !session.is_foreign_file(f)
-                && !matches!(session.pkg_of.get(&f).map(String::as_str), Some("core" | "std"))
+                && (pkg == entry_pkg || !matches!(pkg, Some("core" | "std")))
         })
     };
     let own = |f: &&crate::ir::Function| ours(session.defs.get(f.def).file);
