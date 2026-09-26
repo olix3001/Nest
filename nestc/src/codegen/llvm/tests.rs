@@ -1558,8 +1558,7 @@ fn run_on_host_in_mode(
         entry: crate::driver::own_entry(&session),
         ..Default::default()
     };
-    crate::codegen::link::link(&objects, &exe, &link)
-    .unwrap_or_else(|e| panic!("linking:\n{e}"));
+    crate::codegen::link::link(&objects, &exe, &link).unwrap_or_else(|e| panic!("linking:\n{e}"));
     let mut command = match stack {
         None => std::process::Command::new(&exe),
         Some(bytes) => with_stack(&exe, bytes),

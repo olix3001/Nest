@@ -118,8 +118,9 @@ pub fn candidates(meta: &Metadata, file: &Path) -> Vec<Vec<String>> {
         if t.lib {
             return t.args.clone();
         }
-        libs.iter()
-            .fold(t.args.clone(), |args, lib| from_source(&args, &lib.name, &lib.entry))
+        libs.iter().fold(t.args.clone(), |args, lib| {
+            from_source(&args, &lib.name, &lib.entry)
+        })
     };
     // How deep the directory of `t` that holds `file` is: the library with the
     // deepest one is the likeliest owner, and one that does not hold it is last.
@@ -163,7 +164,11 @@ mod tests {
     }
 
     fn target(entry: &str, lib: bool, args: &[&str]) -> Target {
-        let name = if lib { "app" } else { entry.rsplit('/').next().unwrap() };
+        let name = if lib {
+            "app"
+        } else {
+            entry.rsplit('/').next().unwrap()
+        };
         named(name, entry, lib, args)
     }
 
@@ -241,7 +246,12 @@ mod tests {
                 name: "app".to_string(),
                 dir: PathBuf::from("/app"),
                 targets: vec![
-                    named("app", "/app/src/package.nest", true, &["/app/src/package.nest"]),
+                    named(
+                        "app",
+                        "/app/src/package.nest",
+                        true,
+                        &["/app/src/package.nest"],
+                    ),
                     named(
                         "app_extra",
                         "/app/src/extra/package.nest",

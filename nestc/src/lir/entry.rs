@@ -67,7 +67,6 @@ const SYMBOL: &str = "main";
 /// what it is.
 const NAME: &str = "entry";
 
-
 /// The wrapper that turns the program's `main` into the `func () -> i32` a
 /// `#lang("start")` takes a pointer to. Named, like `entry`, for a dump.
 const STATUS_NAME: &str = "entry.status";
@@ -834,7 +833,10 @@ pub fn forward_hooks(unit: &mut Unit, forwards: &[(FuncId, FuncId)]) {
                     },
                     span,
                 ));
-                Terminator::new(TermKind::Return(Some(Operand::Copy(Place::local(out)))), span)
+                Terminator::new(
+                    TermKind::Return(Some(Operand::Copy(Place::local(out)))),
+                    span,
+                )
             }
         };
         let f = &mut unit.funcs[from.0 as usize];
@@ -896,7 +898,9 @@ pub fn forward_allocator(
         let term = match allocator {
             Some((global, methods)) => {
                 let mut args = vec![Operand::Const(Constant::Global(global))];
-                args.extend((0..params.len()).map(|p| Operand::Copy(Place::local(LocalId(p as u32)))));
+                args.extend(
+                    (0..params.len()).map(|p| Operand::Copy(Place::local(LocalId(p as u32)))),
+                );
                 let dest = (ret != Ty::Void).then(|| push_local(&mut locals, ret.clone(), None));
                 stmts.push(Stmt::new(
                     StmtKind::Call {

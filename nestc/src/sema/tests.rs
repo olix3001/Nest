@@ -11211,10 +11211,9 @@ fn a_hook_is_claimed_with_its_own_signature() {
 /// are defaults one tier above `core`'s (§9).
 #[test]
 fn a_program_s_claim_beats_std_s() {
-    let mut session = Session::with_loader(Box::new(MemLoader::new().with(
-        "main",
-        &format!("{HALT}main :: func () {{ }}\n"),
-    )));
+    let mut session = Session::with_loader(Box::new(
+        MemLoader::new().with("main", &format!("{HALT}main :: func () {{ }}\n")),
+    ));
     session.options.std_runtime = true;
     let file = session.load_entry("main").unwrap();
     analyze(&mut session, file);
@@ -11222,10 +11221,12 @@ fn a_program_s_claim_beats_std_s() {
     let def = session.lang_items.get("panic_handler").expect("claimed");
     assert_eq!(session.defs.get(def).name.as_str(), "halt");
     // And `std`'s runtime was loaded, or there would have been nothing to beat.
-    assert!(session.lang_items.get("test_runner").is_some_and(|d| session
-        .sources
-        .file(session.defs.get(d).file.unwrap())
-        .is_some_and(|f| f.name.contains("std/rt/test.nest"))));
+    assert!(session.lang_items.get("test_runner").is_some_and(|d| {
+        session
+            .sources
+            .file(session.defs.get(d).file.unwrap())
+            .is_some_and(|f| f.name.contains("std/rt/test.nest"))
+    }));
 }
 
 /// A `Bump` allocator with nothing in it: what the allocator tests claim.
@@ -11244,13 +11245,14 @@ const BUMP: &str = "{ Allocator } :: import <core/mem>\n\
 fn a_no_std_program_that_allocates_needs_an_allocator() {
     let session = analyze_no_std(
         "no-allocator",
-        &format!("{HALT}{{ new }} :: import <core/mem>\nmain :: func () {{ const p := new.<i64>() }}\n"),
+        &format!(
+            "{HALT}{{ new }} :: import <core/mem>\nmain :: func () {{ const p := new.<i64>() }}\n"
+        ),
     );
     assert!(
-        session
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("this allocates, and the program has no global allocator")),
+        session.diagnostics.iter().any(|d| d
+            .message
+            .contains("this allocates, and the program has no global allocator")),
         "{:#?}",
         session.diagnostics
     );
@@ -11271,7 +11273,10 @@ fn a_static_claims_the_global_allocator() {
         ),
     );
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
-    let a = session.lang_items.allocator.expect("the allocator is resolved");
+    let a = session
+        .lang_items
+        .allocator
+        .expect("the allocator is resolved");
     assert_eq!(session.defs.get(a.global).name.as_str(), "HEAP");
     assert_eq!(session.defs.get(a.alloc).name.as_str(), "alloc");
 }
@@ -11282,7 +11287,9 @@ fn a_static_claims_the_global_allocator() {
 fn the_global_allocator_is_a_static_that_implements_allocator() {
     let session = analyze_no_std(
         "not-static",
-        &format!("{HALT}{BUMP}#lang(\"global_allocator\")\nHEAP :: Bump {{ next: 0 }}\nmain :: func () {{ }}\n"),
+        &format!(
+            "{HALT}{BUMP}#lang(\"global_allocator\")\nHEAP :: Bump {{ next: 0 }}\nmain :: func () {{ }}\n"
+        ),
     );
     assert!(
         session
@@ -11300,10 +11307,9 @@ fn the_global_allocator_is_a_static_that_implements_allocator() {
         ),
     );
     assert!(
-        session
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("does not implement `core.mem.Allocator`")),
+        session.diagnostics.iter().any(|d| d
+            .message
+            .contains("does not implement `core.mem.Allocator`")),
         "{:#?}",
         session.diagnostics
     );

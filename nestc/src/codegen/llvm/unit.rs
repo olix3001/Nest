@@ -2714,7 +2714,9 @@ impl<'ctx> Cx<'ctx, '_> {
         let floor_global = match self.module.get_global(crate::lir::entry::STACK_FLOOR) {
             Some(g) => g,
             None => {
-                let g = self.module.add_global(word, None, crate::lir::entry::STACK_FLOOR);
+                let g = self
+                    .module
+                    .add_global(word, None, crate::lir::entry::STACK_FLOOR);
                 g.set_linkage(LlvmLinkage::External);
                 g
             }

@@ -6399,8 +6399,7 @@ impl Inferer<'_> {
                     NodeKind::ConstBind { rhs, .. } => *rhs,
                     _ => node,
                 };
-                let NodeKind::DistinctType { inner, .. } = ast.node(rhs).kind.clone()
-                else {
+                let NodeKind::DistinctType { inner, .. } = ast.node(rhs).kind.clone() else {
                     return None;
                 };
                 self.ty_from_node_in(file, inner)
@@ -7911,8 +7910,7 @@ impl Inferer<'_> {
                     let arg_ty = self.node_ty(*arg);
                     let arg_ty = self.cx.shallow(&arg_ty);
                     let target = self.cx.shallow(&result);
-                    let integer =
-                        matches!(target, Ty::Int { .. }) || self.is_ptr_sized(&target);
+                    let integer = matches!(target, Ty::Int { .. }) || self.is_ptr_sized(&target);
                     // Only when it fits: a written cast may truncate, and one
                     // that does keeps the literal's own default and wraps.
                     // The value is on the literal, inside the argument node.
@@ -8088,8 +8086,7 @@ impl Inferer<'_> {
     fn has_no_fields(&self, def: DefId) -> bool {
         let d = self.defs.get(self.defs.resolve_alias(def));
         d.kind == DefKind::Struct
-            && d
-                .ns
+            && d.ns
                 .members
                 .values()
                 .all(|&m| self.defs.get(m).kind != DefKind::Field)

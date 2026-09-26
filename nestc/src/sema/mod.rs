@@ -1450,11 +1450,14 @@ fn desugar_one(session: &mut Session, file: FileId) {
 fn check_lang_hooks(session: &mut Session) {
     let decls = decl::Decls::new(&session.defs, &session.asts, &session.decls);
     let mut found: Vec<(Option<(FileId, crate::common::span::Span)>, String)> = Vec::new();
-    let mut hooks: Vec<(Symbol, def::DefId)> =
-        session.lang_items.hooks().map(|(t, d)| (t.clone(), d)).collect();
+    let mut hooks: Vec<(Symbol, def::DefId)> = session
+        .lang_items
+        .hooks()
+        .map(|(t, d)| (t.clone(), d))
+        .collect();
     hooks.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    let building = !session.options.library
-        && (session.options.no_std || session.options.std_runtime);
+    let building =
+        !session.options.library && (session.options.no_std || session.options.std_runtime);
     for (tag, hook) in hooks {
         let at = |d: def::DefId| {
             let def = session.defs.get(d);
@@ -1475,7 +1478,9 @@ fn check_lang_hooks(session: &mut Session) {
                 };
                 found.push((
                     None,
-                    format!("nothing implements `#lang(\"{tag}\")`, which `{owner}` declares: {why}"),
+                    format!(
+                        "nothing implements `#lang(\"{tag}\")`, which `{owner}` declares: {why}"
+                    ),
                 ));
             }
             continue;
@@ -1584,7 +1589,12 @@ fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
         })
     });
     let method = |n: &str| imp.and_then(|i| i.members.get(&Symbol::new(n)).copied());
-    match (method("alloc"), method("free"), method("collect"), method("leak")) {
+    match (
+        method("alloc"),
+        method("free"),
+        method("collect"),
+        method("leak"),
+    ) {
         (Some(alloc), Some(free), Some(collect), Some(leak)) => {
             session.lang_items.allocator = Some(def::GlobalAllocator {
                 global: claim,
@@ -1637,7 +1647,12 @@ fn report_unallocatable(session: &mut Session, entry_pkg: Option<&str>) {
         .filter(own)
         .find_map(crate::ir::check::first_allocation)
         .and_then(|id| session.ir_meta.span(id))
-        .map(|at| (at, format!("this allocates, and the program has no global allocator: {why}")));
+        .map(|at| {
+            (
+                at,
+                format!("this allocates, and the program has no global allocator: {why}"),
+            )
+        });
     let found = explicit.or_else(|| {
         let promoted = crate::lir::promote::analyze(session.linked.funcs());
         let base = session.own_ir_base;

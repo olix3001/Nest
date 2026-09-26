@@ -980,9 +980,9 @@ fn link_program(
     // A program with its own entry point starts there instead.
     if options.entry.is_none()
         && !program
-        .units
-        .iter()
-        .any(|u| u.funcs.iter().any(|f| f.symbol.as_str() == "main"))
+            .units
+            .iter()
+            .any(|u| u.funcs.iter().any(|f| f.symbol.as_str() == "main"))
     {
         return Err(format!(
             "nothing to link: {entry} has no `main` at file scope, so there is nowhere for a program to start (§5.6).\nCompile it with `--emit obj` if it is a library"

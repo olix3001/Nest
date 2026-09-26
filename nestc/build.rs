@@ -66,7 +66,13 @@ fn main() {
         panic!("`{cc}` failed to compile {}", source.display());
     }
     // Freestanding: no C library is assumed to be there when these are linked.
-    let freestanding = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-stack-protector"];
+    let freestanding = [
+        "-c",
+        "-O2",
+        "-fPIC",
+        "-ffreestanding",
+        "-fno-stack-protector",
+    ];
     let builtins_object = out.join("nest_builtins.o");
     if !run(&cc, &freestanding, &builtins, &builtins_object) {
         panic!("`{cc}` failed to compile {}", builtins.display());
@@ -86,7 +92,10 @@ fn main() {
         && archive_of(&mem_archive, &mem_object)
     {
         println!("cargo:rustc-env=NEST_RUNTIME_LIB={}", archive.display());
-        println!("cargo:rustc-env=NEST_BUILTINS_LIB={}", builtins_archive.display());
+        println!(
+            "cargo:rustc-env=NEST_BUILTINS_LIB={}",
+            builtins_archive.display()
+        );
         println!("cargo:rustc-env=NEST_MEM_LIB={}", mem_archive.display());
         println!("cargo:rustc-env=NEST_GC_LIB={}", gc.lib);
     }
