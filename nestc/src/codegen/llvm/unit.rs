@@ -3131,9 +3131,21 @@ impl<'ctx> Cx<'ctx, '_> {
                     failed(format!("{}: `transmute` with no destination", f.name))
                 })?;
                 let (ptr, ty) = self.place(fx, f, place)?;
-                let from = self
-                    .operand_ty(fx, f, &args[0])
-                    .unwrap_or_else(|| ty.clone());
+                // A constant carries no type — a slot gives it one — and the
+                // slot here is the *result's*. So the source is the constant's
+                // own kind at the result's width, which the size check below
+                // makes the only width it can be: `transmute.<f64>(1)` is the
+                // 64-bit integer 1, not a float in an integer's clothing.
+                let bits = (self.size_of(&ty) * 8) as u16;
+                let from = match &args[0] {
+                    Operand::Const(Constant::Int(_)) => Ty::Int {
+                        bits,
+                        signed: false,
+                    },
+                    Operand::Const(Constant::Float(_)) => Ty::Float { bits },
+                    Operand::Const(Constant::Bool(_)) => Ty::Bool,
+                    op => self.operand_ty(fx, f, op).unwrap_or_else(|| ty.clone()),
+                };
                 if self.size_of(&from) != self.size_of(&ty) {
                     return Err(failed(format!(
                         "{}: `transmute` between {} and {} bytes",

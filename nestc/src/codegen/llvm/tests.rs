@@ -2488,6 +2488,56 @@ main :: func () -> i32 {
     );
 }
 
+/// The digits are exact at the edges: the least subnormal and the greatest
+/// finite value of each width, a precision that ties and rounds half to even,
+/// and a fixed form hundreds of digits long.
+#[test]
+fn a_float_s_digits_are_exact_at_the_edges() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    let ran = run_on_host(
+        r#"
+io :: import <std/io>
+{ transmute } :: import <core/mem>
+
+main :: func () -> i32 {
+    let one: u64 := 1
+    let top: u64 := 9218868437227405311
+    let tiny: f64 := transmute.<f64>(one)
+    let max: f64 := transmute.<f64>(top)
+    io.println(f"{tiny} {max} {0.0 - tiny}")
+    let one32: u32 := 1
+    let top32: u32 := 2139095039
+    let one16: u16 := 1
+    let tiny32: f32 := transmute.<f32>(one32)
+    let max32: f32 := transmute.<f32>(top32)
+    let tiny16: f16 := transmute.<f16>(one16)
+    io.println(f"{tiny32} {max32} {tiny16}")
+    let eighth: f64 := 0.125
+    let three: f64 := 0.375
+    let nines: f64 := 9.995
+    io.println(f"{eighth:.2} {three:.2} {nines:.2} {0.0009:.2} {0.009:.2}")
+    let huge: f64 := 10000000000000000000000.0
+    io.println(f"{huge:.1} {123456.0} {0.3} {2.0 / 3.0}")
+    let sign: u64 := 9223372036854775808
+    let neg: f64 := transmute.<f64>(sign)
+    io.println(f"{neg} {neg:.1}")
+    return 0
+}
+"#,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "5e-324 1.7976931348623157e308 -5e-324\n\
+         1e-45 3.4028235e38 6e-8\n\
+         0.12 0.38 9.99 0.00 0.01\n\
+         10000000000000000000000.0 123456 0.3 0.6666666666666666\n\
+         -0 -0.0\n",
+        "{ran:?}"
+    );
+}
+
 /// A precision is digits after the point on a number and a maximum length on a
 /// text — and it counts characters there, as a width does.
 #[test]
