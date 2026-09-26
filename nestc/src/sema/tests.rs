@@ -17,6 +17,7 @@ pub(crate) fn analyze_mem(files: &[(&str, &str)], entry: &str) -> Session {
         loader = loader.with(name, src);
     }
     let mut session = Session::with_loader(Box::new(loader));
+    crate::testing::with_core(&mut session);
     let file = session.load_entry(entry).expect("entry loads");
     analyze(&mut session, file);
     session
@@ -5301,6 +5302,16 @@ fn analyze_clean(src: &str) -> Session {
     session
 }
 
+/// [`analyze_clean`], with `core` read from source rather than the cached
+/// library — for a test that looks inside `core`'s own IR.
+fn analyze_clean_from_source(src: &str) -> Session {
+    let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    let file = session.load_entry("main").expect("entry loads");
+    analyze(&mut session, file);
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    session
+}
+
 /// The first diagnostic message `src` produces.
 fn first_error(src: &str) -> String {
     let session = analyze_mem(&[("main", src)], "main");
@@ -5477,7 +5488,7 @@ fn only_core_may_declare_an_intrinsic_and_only_a_known_one() {
     // `func` used to parse and mean nothing.
     assert_eq!(
         first_error("f :: func (n: i32) -> u8\n"),
-        "a function with no body must be `#intrinsic`, `extern`, or a trait requirement"
+        "a function with no body must be `#intrinsic`, `extern`, a `#lang` hook, or a trait requirement"
     );
     // The three that are allowed. A trait requirement is bodyless by nature; an
     // `extern` one is implemented in another object file.
@@ -8641,7 +8652,9 @@ fn an_operator_on_a_generic_impl_instantiates_per_argument() {
 /// exists. `f` below is never called by anything.
 #[test]
 fn every_call_names_a_function_the_program_still_has() {
-    let session = analyze_clean(
+    // `core` from source: the walk is over the whole program, `core`'s calls
+    // included, and a library's were checked where it was compiled.
+    let session = analyze_clean_from_source(
         "@public\n\
          f :: func (s: str, xs: []i32, ys: []u8) -> usize {\n\
          \x20 return s.len() + xs.len() + ys.len()\n\

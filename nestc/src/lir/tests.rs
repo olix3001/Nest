@@ -45,6 +45,8 @@ fn lir_whole_program_with(
     src: &str,
     options: crate::common::options::Options,
 ) -> crate::lir::Program {
+    // `core` from source: the whole program is what these tests walk, and
+    // `core`'s bodies are part of it.
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
     session.options = options;
     let file = session.load_entry("main").expect("entry loads");
@@ -109,6 +111,7 @@ fn lir_program_rendered(
         // about `while` should not be a record of the standard library, and the
         // split is how that is arranged rather than a filter in the renderer.
         s.options.codegen_units = usize::MAX;
+        crate::testing::with_core(&mut s);
         s
     };
     let file = session.load_entry("main").expect("entry loads");
@@ -134,7 +137,7 @@ fn lir_program_rendered(
         &session.lang_items,
         &session.sources,
         &tests,
-        &|_| false,
+        &|d| session.is_foreign_def(d),
     );
     let _ = file;
     // The entry file's unit. `MemLoader` names it `mem:main`, and the split
@@ -661,6 +664,7 @@ start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i
     ));
     session.register_package("std", "fakestd");
     session.options.codegen_units = usize::MAX;
+    crate::testing::with_core(&mut session);
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
@@ -679,7 +683,7 @@ start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i
         &session.lang_items,
         &session.sources,
         &[],
-        &|_| false,
+        &|d| session.is_foreign_def(d),
     );
     let unit = program
         .units
@@ -967,6 +971,7 @@ main :: func () { let x := area(.circle(3)) }
         let mut loader = MemLoader::new();
         loader = loader.with("main", src);
         let mut s = Session::with_loader(Box::new(loader));
+        crate::testing::with_core(&mut s);
         let file = s.load_entry("main").expect("entry loads");
         analyze(&mut s, file);
         s
@@ -2567,6 +2572,7 @@ fn every_example_lowers_to_well_formed_units() {
         for units in [1usize, 2, 4, usize::MAX] {
             let mut session = Session::new();
             session.options.codegen_units = units;
+            crate::testing::with_core(&mut session);
             let file = session
                 .sources
                 .add(path.to_string_lossy().into_owned(), src.clone());
@@ -3716,6 +3722,7 @@ fn only_an_escaping_address_is_promoted() {
 fn lir_units(src: &str, options: crate::common::options::Options) -> Vec<crate::lir::Unit> {
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
     session.options = options;
+    crate::testing::with_core(&mut session);
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
@@ -3734,7 +3741,7 @@ fn lir_units(src: &str, options: crate::common::options::Options) -> Vec<crate::
         &session.lang_items,
         &session.sources,
         &[],
-        &|_| false,
+        &|d| session.is_foreign_def(d),
     )
     .units
 }

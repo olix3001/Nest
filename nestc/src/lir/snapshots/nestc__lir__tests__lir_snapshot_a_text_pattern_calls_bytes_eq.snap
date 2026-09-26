@@ -10,6 +10,10 @@ unit mem:main {
   private const const.str.0: [3]u8 = b"yes"  // _NK0
   private const const.str.1: [2]u8 = b"no"  // _NK1
 
+  declare func core.iter.slice.bytes_eq(a_0: []u8, b_1: []u8) -> bool @public  // _NC4core4iter5slice8bytes_eq
+
+  declare func core.types.str.<impl str>.<as core.cmp.Eq>.eq(self_0: []u8, rhs_1: []u8) -> bool  // _NC4core5types3strMN4core5types3str3strIEXN4core3cmp2EqIE2eq
+
   internal func kind(s_0: []u8) -> i32  // _NC4kind
     let _1: i32
     let _2: []u8
@@ -61,8 +65,4 @@ unit mem:main {
         b_1 := reloc b_1
       }
     return _2
-
-  declare func core.iter.slice.bytes_eq(a_0: []u8, b_1: []u8) -> bool @public  // _NC4core4iter5slice8bytes_eq
-
-  declare func core.types.str.<impl str>.<as core.cmp.Eq>.eq(self_0: []u8, rhs_1: []u8) -> bool  // _NC4core5types3strMN4core5types3str3strIEXN4core3cmp2EqIE2eq
 }

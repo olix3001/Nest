@@ -3,15 +3,6 @@ source: src/lir/tests.rs
 expression: lir_text(src)
 ---
 unit mem:main {
-  type Square = struct {           // was a struct; size 4, align 4
-    s: i32                    // +0
-  }
-  type Circle = struct {           // was a struct; size 4, align 4
-    r: i32                    // +0
-  }
-  type Box.<i32> = struct {           // was a struct; size 4, align 4
-    v: i32                    // +0
-  }
   type []u8 = struct {           // was a slice; size 16, align 8
     ptr: *u8                    // +0
     len: u64                    // +8
@@ -20,6 +11,15 @@ unit mem:main {
     file: []u8                    // +0
     line: u32                    // +16
     column: u32                    // +20
+  }
+  type Square = struct {           // was a struct; size 4, align 4
+    s: i32                    // +0
+  }
+  type Circle = struct {           // was a struct; size 4, align 4
+    r: i32                    // +0
+  }
+  type Box.<i32> = struct {           // was a struct; size 4, align 4
+    v: i32                    // +0
   }
   type vtable.Draw = struct {           // was a vtable for Draw; size 24, align 8
     area: func(*void) -> i32                    // +0
@@ -39,6 +39,8 @@ unit mem:main {
   private const vtable.Draw.for.Box.<i32>: vtable.Draw = { &Box.<as Draw>.area, &Box.<as Draw>.perimeter, &Box.<as Draw>.sides }  // _NVN4DrawIEN3BoxIi32E
   private const const.str.3: [16]u8 = b"integer overflow"  // _NK3
   private const const.str.4: [8]u8 = b"mem:main"  // _NK4
+
+  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 
   internal func total(sq_0: *Square, ci_1: *Circle, bx_2: *Box.<i32>) -> i32  // _NC5total
     let _3: *dyn Draw
@@ -273,6 +275,4 @@ unit mem:main {
   internal func Box.<as Draw>.sides(self_0: *Box.<i32>) -> i32  // _NC3BoxXN4DrawIE5sides
   bb0:                    // entry
     return 1
-
-  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 }

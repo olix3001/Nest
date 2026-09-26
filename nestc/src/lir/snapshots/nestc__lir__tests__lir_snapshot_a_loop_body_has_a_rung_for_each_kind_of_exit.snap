@@ -19,6 +19,8 @@ unit mem:main {
   private const const.str.0: [16]u8 = b"integer overflow"  // _NK0
   private const const.str.1: [8]u8 = b"mem:main"  // _NK1
 
+  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
+
   internal func cleanup() -> void  // _NC7cleanup
   bb0:                    // entry
     return
@@ -106,6 +108,4 @@ unit mem:main {
     call cleanup()
       @safepoint { live: [] }
     goto bb19
-
-  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 }

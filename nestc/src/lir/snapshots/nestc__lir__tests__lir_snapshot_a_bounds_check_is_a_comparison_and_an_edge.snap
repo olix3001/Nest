@@ -3,10 +3,6 @@ source: src/lir/tests.rs
 expression: lir_text(src)
 ---
 unit mem:main {
-  type []i32 = struct {           // was a slice; size 16, align 8
-    ptr: *i32                    // +0
-    len: u64                    // +8
-  }
   type []u8 = struct {           // was a slice; size 16, align 8
     ptr: *u8                    // +0
     len: u64                    // +8
@@ -16,8 +12,14 @@ unit mem:main {
     line: u32                    // +16
     column: u32                    // +20
   }
+  type []i32 = struct {           // was a slice; size 16, align 8
+    ptr: *i32                    // +0
+    len: u64                    // +8
+  }
   private const const.str.0: [19]u8 = b"index out of bounds"  // _NK0
   private const const.str.1: [8]u8 = b"mem:main"  // _NK1
+
+  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 
   internal func get(s_0: []i32, k_1: u64) -> i32  // _NC3get
     let _2: *[]i32
@@ -43,6 +45,4 @@ unit mem:main {
   bb2:
     _7 := _2.*.ptr + k_1 * 4
     return _7.*
-
-  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 }

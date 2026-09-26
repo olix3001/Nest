@@ -285,6 +285,9 @@ pub fn analyze_source(name: &str, src: &str, packages: &[(&str, &str)]) -> Sessi
     for (pkg, root) in packages {
         session.register_package(pkg, root);
     }
+    // The compiler's own tests read `core` compiled once, not from source.
+    #[cfg(test)]
+    crate::testing::with_core(&mut session);
     let file = session.sources.add(name.to_string(), src.to_string());
     // Mirror the parse-once cache and ast store the loader path would populate.
     let (ast, errors) = crate::parser::parse::Parser::parse_file(src, file);

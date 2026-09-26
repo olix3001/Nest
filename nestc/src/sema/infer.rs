@@ -6387,11 +6387,14 @@ impl Inferer<'_> {
             None => {
                 let d = self.defs.get(def);
                 let (file, node) = (d.file?, d.node?);
-                let rhs = match &self.asts[&file].node(node).kind {
+                // A library's type has no tree here, and the declaration table
+                // above is its whole answer.
+                let ast = self.asts.get(&file)?;
+                let rhs = match &ast.node(node).kind {
                     NodeKind::ConstBind { rhs, .. } => *rhs,
                     _ => node,
                 };
-                let NodeKind::DistinctType { inner, .. } = self.asts[&file].node(rhs).kind.clone()
+                let NodeKind::DistinctType { inner, .. } = ast.node(rhs).kind.clone()
                 else {
                     return None;
                 };
@@ -9444,7 +9447,10 @@ impl Inferer<'_> {
                             return Some(v);
                         }
                         let (cfile, cnode) = (d.file?, d.node?);
-                        let rhs = match self.asts[&cfile].node(cnode).kind.clone() {
+                        // A library's constant has no tree here: what it is
+                        // worth is the declaration table's answer, and without
+                        // one it is left to the IR's evaluator after inference.
+                        let rhs = match self.asts.get(&cfile)?.node(cnode).kind.clone() {
                             NodeKind::ConstBind { rhs, .. } => rhs,
                             NodeKind::AssocConst {
                                 default: Some(rhs), ..

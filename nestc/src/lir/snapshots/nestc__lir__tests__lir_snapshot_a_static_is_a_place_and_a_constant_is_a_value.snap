@@ -20,6 +20,8 @@ unit mem:main {
   private const const.str.1: [16]u8 = b"integer overflow"  // _NK1
   private const const.str.2: [8]u8 = b"mem:main"  // _NK2
 
+  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
+
   internal func bump() -> u32  // _NC4bump
     let _0: (u32, bool)
     let _1: []u8
@@ -47,6 +49,4 @@ unit mem:main {
   bb0:                    // entry
     _1 := eq.i32 n_0, 10
     return _1
-
-  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 }

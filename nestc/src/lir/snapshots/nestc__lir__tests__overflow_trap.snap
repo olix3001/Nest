@@ -19,6 +19,8 @@ unit mem:main {
   private const const.str.0: [16]u8 = b"integer overflow"  // _NK0
   private const const.str.1: [8]u8 = b"mem:main"  // _NK1
 
+  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
+
   internal func add(a_0: i32, b_1: i32) -> i32  // _NC3add
     let _2: (i32, bool)
     let _3: []u8
@@ -39,6 +41,4 @@ unit mem:main {
     unreachable
   bb2:
     return _2.0
-
-  declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 }

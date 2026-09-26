@@ -12,3 +12,5 @@ pub mod lir;
 pub mod metadata;
 pub mod parser;
 pub mod sema;
+#[cfg(test)]
+pub mod testing;
