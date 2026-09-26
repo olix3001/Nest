@@ -7877,6 +7877,31 @@ impl Inferer<'_> {
                 }
                 result
             }
+            Some(super::intrinsics::Special::LiteralTakesTarget) => {
+                if let [Some(arg)] = args {
+                    let arg_ty = self.node_ty(*arg);
+                    let arg_ty = self.cx.shallow(&arg_ty);
+                    let target = self.cx.shallow(&result);
+                    let integer =
+                        matches!(target, Ty::Int { .. }) || self.is_ptr_sized(&target);
+                    // Only when it fits: a written cast may truncate, and one
+                    // that does keeps the literal's own default and wraps.
+                    // The value is on the literal, inside the argument node.
+                    let value = match self.ast.node(*arg).kind {
+                        NodeKind::Arg { value, .. } => value,
+                        _ => *arg,
+                    };
+                    let fits = self.int_values.get(&value).is_some_and(|v| {
+                        self.numeric_repr(&target)
+                            .int_parts()
+                            .is_some_and(|(signed, bits)| super::ty::int_fits(v, signed, bits))
+                    });
+                    if is_var(&arg_ty) && integer && fits {
+                        let _ = self.cx.unify(&arg_ty, &target);
+                    }
+                }
+                result
+            }
             None => result,
         }
     }

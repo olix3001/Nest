@@ -47,6 +47,10 @@ pub enum Special {
     /// in the declaration because the language has no bound meaning "one of the
     /// two built-in sequences", so the check lives here.
     SequenceArg,
+    /// `cast.<u64>(9223372036854775808)`: an integer literal with nothing else
+    /// deciding its type takes the cast's target when it fits there, rather than
+    /// being defaulted to `isize` first — which it may not fit at all.
+    LiteralTakesTarget,
 }
 
 /// One intrinsic: the tag that identifies it, and the rule (if any) the compiler
@@ -76,7 +80,7 @@ pub const INTRINSICS: &[IntrinsicRow] = &[
     // supply it — `cast.<u8>(n)` — and leave the source to be inferred from the
     // argument. `cast(n)` with no turbofish takes the target from context, which
     // is ordinary return-position inference and needs no special case.
-    plain("cast"),
+    special("cast", Special::LiteralTakesTarget),
     plain("transmute"),
     // Layout queries (§12). Constants once the type argument is concrete.
     plain("size_of"),

@@ -11136,3 +11136,13 @@ run :: func <R: Show, F: Func(i32) -> R> (f: F) -> i32 { return f(1).show() }
         );
     }
 }
+
+/// A literal a `cast` converts takes the cast's target when it fits there and
+/// nothing else says what it is: past `isize` and inside `u64` is a `u64`,
+/// rather than an `isize` it does not fit.
+#[test]
+fn a_cast_literal_takes_the_target_type() {
+    analyze_clean("f :: func () -> u64 { return cast.<u64>(9223372036854775808) }\n");
+    let ir = ir_text("X: u64 :: cast.<u64>(18446744073709551615)\nmain :: func () {}\n");
+    assert!(ir.contains("// = 18446744073709551615"), "{ir}");
+}
