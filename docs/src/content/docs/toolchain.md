@@ -135,7 +135,8 @@ libraries in a build may share a name.
 
 ### `no-std`
 
-`no-std = true` builds the package without `std`: twig passes
+`no-std = true` builds the package without `std` — see
+[Programs without std](../no-std/) for what that asks of it. twig passes
 `nestc --no-std`, which refuses any `import <std/...>` in it, and does not hand
 it `std` at all. `core` is built this way, and `core` can never import `std`
 whatever the build says.

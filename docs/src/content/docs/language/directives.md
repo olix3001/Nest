@@ -225,13 +225,28 @@ Add :: #lang("add") trait <Rhs> {
 }
 ```
 
-A tag `core` claims is a default the program may answer over — claimed
-once inside `core` and once outside it, the outside claim wins with no
-diagnostic. This is what lets a program replace the panic handler:
+Claims are ranked **`core` < `std` < everything else**, and a higher claim
+replaces a lower one with no diagnostic: `core`'s and `std`'s claims are
+defaults a program may answer over. Two claims at the same rank are a
+duplicate. This is what lets a program replace `std`'s panic handler, allocator
+or start sequence:
 
 ```nest
 my_handler :: #lang("panic_handler") func (msg: str, loc: Location) -> never { ... }
 ```
+
+A `#lang` function **with no body** is a **hook**: a declaration of a function
+another package supplies, which calls link to. `core` declares the panic
+handler this way, and `std` — or a program built without it — answers it with
+a function of the same signature. A program build with a hook nobody answers is
+an error. On a `#static`, `#lang` goes before the binding:
+
+```nest
+#lang("global_allocator")
+#static HEAP: Bump := Bump { next: 0, end: 0 }
+```
+
+[Programs without std](../../no-std/) lists the hooks and what answers them.
 
 See [Operators](../operators/) for the full `#lang` registry.
 

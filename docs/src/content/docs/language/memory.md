@@ -7,8 +7,14 @@ Nest is garbage collected — pointers are always live while reachable, and a
 free is never *required*. Fresh memory comes from two intrinsics; std
 containers (`Vector`, `HashMap`, …) are built on top of them.
 
+Both allocate from **the global allocator**, the `#static` a program marks
+`#lang("global_allocator")`. With `std` that is the Boehm collector, which is
+what makes the language collected; a program built without `std` brings its own
+(see [The global allocator](../../no-std/allocator/)), and so does one that
+wants something other than the collector.
+
 ```nest
-new.<T>()               // one zeroed, GC-managed T          -> *mut T
+new.<T>()               // one zeroed T                      -> *mut T
 make.<[]T>(len)         // zeroed slice of `len` elements    -> []mut T
 make.<[]T>(len, cap)    // as above, with reserved capacity
 drop(p)                 // free `p`'s object now             -> void
@@ -66,6 +72,10 @@ None of these are needed by ordinary code — they exist because two things
 the collector can't see from outside are otherwise unsayable: a pointer
 that has escaped to C, and a pointer C will hold for longer than one call.
 All four return `void`.
+
+Two of them are the global allocator's to answer: `gc_collect()` calls its
+`collect`, and `gc_leak(p)` its `leak`. An allocator that is not a collector
+implements both as nothing.
 
 | Intrinsic | Meaning |
 |---|---|

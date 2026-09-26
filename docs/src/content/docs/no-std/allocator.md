@@ -1,0 +1,124 @@
+---
+title: The global allocator
+description: The Allocator trait, claiming a global allocator, and a bump allocator for a no-std program.
+---
+
+Every allocation in a Nest program — `new.<T>()`, `make.<[]T>(n)`, and an
+address the compiler moves to the heap because it outlives its frame — calls
+**the global allocator**: the one `#static` value a program marks
+`#lang("global_allocator")`. Its type implements `core.mem.Allocator`.
+
+## The trait
+
+```nest
+Allocator :: #lang("allocator") trait {
+    // `size` bytes aligned to `align`, zeroed.
+    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8
+    // Give back what `alloc` returned. A hint an allocator may ignore.
+    free :: func (self: *Self, p: *mut u8) -> void
+    // `gc_collect()`: reclaim what is unreachable, if this allocator can tell.
+    collect :: func (self: *Self) -> void
+    // `gc_leak(p)`: keep `p` alive until `free(p)`, whatever reaches it.
+    leak :: func (self: *Self, p: *mut u8) -> void
+}
+```
+
+All four are required. The memory `alloc` returns must be **zeroed**: `new` and
+`make` promise zeroed values and do not clear them again. `alloc` must not
+return without memory; an allocator that runs out fails the program itself
+(with `trap()`, or a panic).
+
+`free` is what the compiler's escape analysis calls when it can prove an
+allocation is no longer reachable, and what `drop(p)` calls. The collector
+intrinsics in `<core/gc>` call `collect` and `leak`. An allocator that does not
+reuse memory implements all three as nothing.
+
+## Claiming one
+
+`#lang("global_allocator")` goes on a `#static`: every allocation is handed its
+address as `self`.
+
+```nest
+#lang("global_allocator")
+#static HEAP: Bump := Bump { next: 0, end: 0 }
+```
+
+The compiler checks that the claim is a `#static` and that its type implements
+`Allocator`. Claims are ranked like every `#lang` item: `std`'s (the Boehm
+collector) is a default, and a program built with `std` may claim its own
+instead.
+
+## A bump allocator
+
+The simplest allocator hands out the next free bytes of a buffer and never takes
+any back. This one serves a program built with `--no-std` from a static buffer:
+
+```nest
+{ Allocator, make, transmute } :: import <core/mem>
+{ Location } :: import <core/loc>
+{ trap } :: import <core/fail>
+
+// Without `std`, the panic handler is the program's too.
+halt :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
+    trap()
+}
+
+SIZE: usize :: 4096
+
+// The memory handed out. Zero already, which is what `alloc` promises.
+#static ARENA: [SIZE]u8 := .{ 0; SIZE }
+
+Bump :: struct {
+    next: usize,
+    end: usize,
+}
+
+impl Allocator for Bump {
+    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+        const start: usize := (HEAP.next + align - 1) / align * align
+        if start + size > HEAP.end { trap() }
+        HEAP.next = start + size
+        return transmute.<*mut u8>(start)
+    }
+
+    free :: func (self: *Self, p: *mut u8) -> void {}
+    collect :: func (self: *Self) -> void {}
+    leak :: func (self: *Self, p: *mut u8) -> void {}
+}
+
+#lang("global_allocator")
+#static HEAP: Bump := Bump { next: 0, end: 0 }
+
+main :: func () -> i32 {
+    const base: usize := transmute.<usize>(&ARENA[0])
+    HEAP.next = base
+    HEAP.end = base + SIZE
+
+    let xs: []mut i32 := make.<[]i32>(10)   // from ARENA
+    xs[9] = 27
+    return xs[9] - 27
+}
+```
+
+`alloc` updates `HEAP` directly rather than through `self`: the trait takes
+`self: *Self`, and a program writes its own static by name.
+
+The buffer is a `#static`, not a local in `main`. Storing the address of a local
+in a static is an address that outlives its frame, so the compiler would move
+the local to the heap — through the allocator that is not set up yet.
+
+The compiler's own test of this is `nestc/src/testdata/no_std/bump.nest`.
+
+## Without an allocator
+
+A program built without `std` that claims no allocator may still build, as long
+as its own code never allocates. `core` allocates only where a program asks it
+to — formatting into a `Buf`, for example — and if such code runs anyway, the
+allocation stops the program with a trap. An allocation the program writes
+itself is a compile-time error instead:
+
+```
+error: this allocates, and the program has no global allocator: built with
+`--no-std`, so nothing is: claim one with `#lang("global_allocator")` on a
+`#static` whose type implements `core.mem.Allocator`
+```

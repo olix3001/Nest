@@ -78,6 +78,14 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Without std',
+					items: [
+						{ label: 'Programs without std', slug: 'no-std' },
+						{ label: 'The global allocator', slug: 'no-std/allocator' },
+						{ label: 'A bare-metal program', slug: 'no-std/bare-metal' },
+					],
+				},
+				{
 					label: 'Extensions',
 					items: [
 						{ label: 'Zed', slug: 'extensions/zed' },
