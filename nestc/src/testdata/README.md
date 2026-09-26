@@ -10,3 +10,5 @@ them changing too.
 - `gc/` — three programs about the collector, run by `codegen::llvm::tests`;
   each one's exit status is its answer.
 - `packages/` — a program importing two packages, analyzed by `sema::tests`.
+- `no_std/` — programs built with `--no-std`, bringing what `std` would have
+  supplied (`bump.nest`: its own global allocator), run by `codegen::llvm::tests`.

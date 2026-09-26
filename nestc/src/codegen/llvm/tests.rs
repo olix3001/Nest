@@ -1426,7 +1426,13 @@ fn run_on_host(src: &str) -> std::process::Output {
 
 /// [`run_on_host`], as a **test binary**: the `@test` functions are what runs.
 fn run_tests_on_host(src: &str) -> std::process::Output {
-    run_on_host_in_mode(src, &[], &[], true, None, &[])
+    run_on_host_in_mode(src, &[], &[], true, None, &[], false)
+}
+
+/// [`run_on_host`], built with `--no-std`: `core` alone, and whatever the
+/// program claims in place of `std`'s runtime.
+fn run_no_std_on_host(src: &str) -> std::process::Output {
+    run_on_host_in_mode(src, &[], &[], false, None, &[], true)
 }
 
 /// [`run_on_host`], with the program's own stack limited to `bytes`.
@@ -1440,7 +1446,7 @@ fn run_tests_on_host(src: &str) -> std::process::Output {
 /// makes the depth that overflows a property of the test rather than of the
 /// machine.
 fn run_on_host_with_stack(src: &str, bytes: u64) -> std::process::Output {
-    run_on_host_in_mode(src, &[], &[], false, Some(bytes), &[])
+    run_on_host_in_mode(src, &[], &[], false, Some(bytes), &[], false)
 }
 
 /// [`run_on_host`], with `-C` settings applied on top of the host's.
@@ -1454,7 +1460,7 @@ fn run_on_host_in(
     settings: &[(&str, &str)],
     env: &[(&str, &str)],
 ) -> std::process::Output {
-    run_on_host_in_mode(src, settings, env, false, None, &[])
+    run_on_host_in_mode(src, settings, env, false, None, &[], false)
 }
 
 /// [`run_on_host`], linked against a small C shim compiled from `c_src` —
@@ -1462,7 +1468,7 @@ fn run_on_host_in(
 /// rather than merely a self-consistent one (§ the ABI handoff).
 fn run_on_host_with_c_shim(src: &str, c_src: &str) -> std::process::Output {
     let shim = compile_c_shim(c_src);
-    run_on_host_in_mode(src, &[], &[], false, None, &[shim])
+    run_on_host_in_mode(src, &[], &[], false, None, &[shim], false)
 }
 
 /// Compile a C source file to an object with the host's `cc`, for
@@ -1493,14 +1499,17 @@ fn run_on_host_in_mode(
     test: bool,
     stack: Option<u64>,
     extra_objects: &[PathBuf],
+    no_std: bool,
 ) -> std::process::Output {
     let mut probe = LlvmBackend::default();
     let info = probe.target_info(None).expect("the host resolves");
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
     session.options.target = info.target();
     session.options.test = test;
-    // A program, built the way `nestc` builds one: with `std`'s runtime.
-    session.options.std_runtime = true;
+    // A program, built the way `nestc` builds one: with `std`'s runtime, or
+    // with `--no-std` and none.
+    session.options.std_runtime = !no_std;
+    session.options.no_std = no_std;
     for (key, value) in settings {
         session.options.set(key, value).expect("a valid setting");
     }
@@ -2491,6 +2500,18 @@ main :: func () -> i32 {
         "0.00001 1e-7 1e17\nNaN inf -inf\n",
         "{ran:?}"
     );
+}
+
+/// A program built with `--no-std` brings its own global allocator — a bump
+/// pointer over a static buffer — and `new`, `make` and a promoted address all
+/// allocate from it (`testdata/no_std/bump.nest`).
+#[test]
+fn a_no_std_program_allocates_from_its_own_allocator() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    let ran = run_no_std_on_host(include_str!("../../testdata/no_std/bump.nest"));
+    assert_eq!(ran.status.code(), Some(0), "{ran:?}");
 }
 
 /// The digits are exact at the edges: the least subnormal and the greatest

@@ -32,9 +32,13 @@
 @public size_of  :: #intrinsic("size_of") func <T> () -> usize
 @public align_of :: #intrinsic("align_of") func <T> () -> usize
 
+// Where `new` and `make` get their memory: the global allocator, and the
+// trait it implements (`alloc.nest`).
+@public { Allocator } :: import "alloc.nest"
+
 // Allocation (§6.9).
 //
-// `new.<T>()` yields one zeroed, GC-managed `T`.
+// `new.<T>()` yields one zeroed `T`, from the global allocator.
 @public new :: #intrinsic("new") func <T> () -> *mut T
 
 // `zeroed.<T>()` is a `T` whose every byte is zero, where it is written — a
@@ -43,7 +47,8 @@
 // closure's arguments this way).
 @public zeroed :: #intrinsic("zeroed") func <T> () -> T
 
-// `make.<[]T>(len)` yields a zeroed, GC-managed slice of `len` elements.
+// `make.<[]T>(len)` yields a zeroed slice of `len` elements, from the global
+// allocator.
 //
 // This is one of the two intrinsics whose result the signature cannot state: the
 // type argument is written `[]T` and the result is `[]mut T` — the *mutability*

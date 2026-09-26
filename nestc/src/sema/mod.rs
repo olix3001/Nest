@@ -549,6 +549,7 @@ pub fn analyze(session: &mut Session, entry: FileId) {
     };
     session.diagnostics.extend(diags);
     check_lang_hooks(session);
+    resolve_global_allocator(session);
 
     // The backstop, and it runs **only when nothing else spoke**: an error type
     // that reached here with no diagnostic behind it is a defect in this
@@ -1501,5 +1502,150 @@ fn check_lang_hooks(session: &mut Session) {
                 .diagnostics
                 .push(crate::common::diagnostic::Diagnostic::error(msg)),
         }
+    }
+}
+
+/// Find what `#lang("global_allocator")` claims — a `#static` whose type
+/// implements `#lang("allocator")` — and record its methods, which every
+/// allocation calls (`def::GlobalAllocator`).
+///
+/// A program with none may still build: `core` allocates only where the program
+/// asks it to. What it may not do is allocate itself, and that is reported at
+/// the first place it does.
+fn resolve_global_allocator(session: &mut Session) {
+    let building =
+        !session.options.library && (session.options.no_std || session.options.std_runtime);
+    let Some(claim) = session.lang_items.get("global_allocator") else {
+        if building {
+            report_unallocatable(session);
+        }
+        return;
+    };
+    let claim = session.defs.resolve_alias(claim);
+    let (file, span) = {
+        let d = session.defs.get(claim);
+        match d.file.zip(d.span) {
+            Some(at) => at,
+            None => return,
+        }
+    };
+    let name = session.defs.canonical_string(claim);
+    let global = session
+        .linked
+        .globals()
+        .find(|g| g.def == claim)
+        .filter(|_| session.defs.get(claim).mutable);
+    let Some(global) = global else {
+        session.error(
+            file,
+            span,
+            format!(
+                "`#lang(\"global_allocator\")` claims `{name}`, which is not a `#static`: the \
+                 allocator is a value every allocation is given the address of"
+            ),
+        );
+        return;
+    };
+    let ty = session.ir_meta.ty_or_error(global.id);
+    let head = match &ty {
+        ty::Ty::Nominal { def, .. } => Some(session.defs.resolve_alias(*def)),
+        _ => None,
+    };
+    let trait_def = session
+        .lang_items
+        .get("allocator")
+        .map(|d| session.defs.resolve_alias(d));
+    let imp = head.zip(trait_def).and_then(|(head, tr)| {
+        session.impls.impls.iter().find(|i| {
+            i.self_head.map(|d| session.defs.resolve_alias(d)) == Some(head)
+                && i.trait_def.map(|d| session.defs.resolve_alias(d)) == Some(tr)
+        })
+    });
+    let method = |n: &str| imp.and_then(|i| i.members.get(&Symbol::new(n)).copied());
+    match (method("alloc"), method("free"), method("collect"), method("leak")) {
+        (Some(alloc), Some(free), Some(collect), Some(leak)) => {
+            session.lang_items.allocator = Some(def::GlobalAllocator {
+                global: claim,
+                alloc,
+                free,
+                collect,
+                leak,
+            });
+        }
+        _ => {
+            let shown = ty.display(&session.defs);
+            session.error(
+                file,
+                span,
+                format!(
+                    "`#lang(\"global_allocator\")` claims `{name}`, of type `{shown}`, which does \
+                     not implement `core.mem.Allocator`"
+                ),
+            );
+        }
+    }
+}
+
+/// With no global allocator, the first place the program's own code
+/// allocates: a `new`, a `make`, or an address that outlives its frame and so
+/// is moved to the heap.
+fn report_unallocatable(session: &mut Session) {
+    // The program's own code: not a library's, and not `core`'s or `std`'s
+    // even when those are compiled here from source — what they allocate, they
+    // allocate only when the program asks them to.
+    let ours = |file: Option<FileId>| {
+        file.is_some_and(|f| {
+            !session.is_foreign_file(f)
+                && !matches!(session.pkg_of.get(&f).map(String::as_str), Some("core" | "std"))
+        })
+    };
+    let own = |f: &&crate::ir::Function| ours(session.defs.get(f.def).file);
+    let why = if session.options.no_std {
+        "built with `--no-std`, so nothing is: claim one with `#lang(\"global_allocator\")` \
+         on a `#static` whose type implements `core.mem.Allocator`"
+    } else {
+        "claim one with `#lang(\"global_allocator\")` on a `#static` whose type implements \
+         `core.mem.Allocator`, or build with `std`"
+    };
+    let explicit = session
+        .linked
+        .funcs()
+        .filter(own)
+        .find_map(crate::ir::check::first_allocation)
+        .and_then(|id| session.ir_meta.span(id))
+        .map(|at| (at, format!("this allocates, and the program has no global allocator: {why}")));
+    let found = explicit.or_else(|| {
+        let promoted = crate::lir::promote::analyze(session.linked.funcs());
+        let base = session.own_ir_base;
+        // A promoted local is reported at its function, and a promoted
+        // temporary where it is written; the ids at or above `base` are the
+        // program's own.
+        let local = session
+            .linked
+            .funcs()
+            .filter(own)
+            .find(|f| promoted.locals.get(&f.id).is_some_and(|l| !l.is_empty()))
+            .map(|f| f.id);
+        let temp = promoted
+            .temps
+            .iter()
+            .filter(|t| t.0 >= base && ours(session.ir_meta.span(**t).map(|s| s.file)))
+            .min_by_key(|t| t.0)
+            .copied();
+        local
+            .or(temp)
+            .and_then(|id| session.ir_meta.span(id))
+            .map(|at| {
+                (
+                    at,
+                    format!(
+                        "an address taken in this function outlives it and so is moved to the \
+                         heap, and the program has no global allocator: {why}"
+                    ),
+                )
+            })
+    });
+    if let Some((at, msg)) = found {
+        session.error(at.file, at.span, msg);
     }
 }

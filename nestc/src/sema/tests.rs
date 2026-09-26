@@ -11227,3 +11227,84 @@ fn a_program_s_claim_beats_std_s() {
         .file(session.defs.get(d).file.unwrap())
         .is_some_and(|f| f.name.contains("std/rt/test.nest"))));
 }
+
+/// A `Bump` allocator with nothing in it: what the allocator tests claim.
+const BUMP: &str = "{ Allocator } :: import <core/mem>\n\
+     Bump :: struct { next: usize }\n\
+     impl Allocator for Bump {\n\
+         alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 { return cast.<*mut u8>(self) }\n\
+         free :: func (self: *Self, p: *mut u8) -> void {}\n\
+         collect :: func (self: *Self) -> void {}\n\
+         leak :: func (self: *Self, p: *mut u8) -> void {}\n\
+     }\n";
+
+/// Without `std` there is no global allocator, and a program that allocates
+/// anyway is told where.
+#[test]
+fn a_no_std_program_that_allocates_needs_an_allocator() {
+    let session = analyze_no_std(
+        "no-allocator",
+        &format!("{HALT}{{ new }} :: import <core/mem>\nmain :: func () {{ const p := new.<i64>() }}\n"),
+    );
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("this allocates, and the program has no global allocator")),
+        "{:#?}",
+        session.diagnostics
+    );
+    // And one that does not allocate needs none.
+    let session = analyze_no_std("no-allocation", &format!("{HALT}main :: func () {{ }}\n"));
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+}
+
+/// A `#static` of a type that implements `Allocator` is the global allocator,
+/// and its methods are what allocations call.
+#[test]
+fn a_static_claims_the_global_allocator() {
+    let session = analyze_no_std(
+        "bump",
+        &format!(
+            "{HALT}{BUMP}#lang(\"global_allocator\")\n#static HEAP: Bump := Bump {{ next: 0 }}\n\
+             {{ new }} :: import <core/mem>\nmain :: func () {{ const p := new.<i64>() }}\n"
+        ),
+    );
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let a = session.lang_items.allocator.expect("the allocator is resolved");
+    assert_eq!(session.defs.get(a.global).name.as_str(), "HEAP");
+    assert_eq!(session.defs.get(a.alloc).name.as_str(), "alloc");
+}
+
+/// The claim has to be a `#static` — every allocation is handed its address —
+/// of a type that implements `Allocator`.
+#[test]
+fn the_global_allocator_is_a_static_that_implements_allocator() {
+    let session = analyze_no_std(
+        "not-static",
+        &format!("{HALT}{BUMP}#lang(\"global_allocator\")\nHEAP :: Bump {{ next: 0 }}\nmain :: func () {{ }}\n"),
+    );
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("which is not a `#static`")),
+        "{:#?}",
+        session.diagnostics
+    );
+    let session = analyze_no_std(
+        "not-allocator",
+        &format!(
+            "{HALT}Plain :: struct {{ n: usize }}\n#lang(\"global_allocator\")\n\
+             #static HEAP: Plain := Plain {{ n: 0 }}\nmain :: func () {{ }}\n"
+        ),
+    );
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("does not implement `core.mem.Allocator`")),
+        "{:#?}",
+        session.diagnostics
+    );
+}

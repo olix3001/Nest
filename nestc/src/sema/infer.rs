@@ -3465,6 +3465,11 @@ impl Inferer<'_> {
             }
             Ty::Slice { inner, .. } => Some(vec![(*inner).clone(); elems.len()]),
             Ty::Tuple(ts) => Some(ts),
+            // `Unit {}` of a struct with no fields: empty either way, so the
+            // named form and the positional one are the same literal.
+            Ty::Nominal { def, .. } if elems.is_empty() && self.has_no_fields(def) => {
+                Some(Vec::new())
+            }
             Ty::Nominal { .. } => self.tuple_struct_tys(target),
             _ => None,
         };
@@ -8069,6 +8074,17 @@ impl Inferer<'_> {
 
     /// The positional field types of a tuple struct `Type(A, B, …)`, with
     /// generics substituted. `None` if `base` is not a tuple struct.
+    /// Whether `def` is a struct declared with no fields.
+    fn has_no_fields(&self, def: DefId) -> bool {
+        let d = self.defs.get(self.defs.resolve_alias(def));
+        d.kind == DefKind::Struct
+            && d
+                .ns
+                .members
+                .values()
+                .all(|&m| self.defs.get(m).kind != DefKind::Field)
+    }
+
     fn tuple_struct_tys(&mut self, base: &Ty) -> Option<Vec<Ty>> {
         use crate::parser::ast::StructKind;
         let base = self.autoderef(base);
@@ -8085,11 +8101,13 @@ impl Inferer<'_> {
         }
         let d = self.defs.get(def);
         let (file, node) = (d.file?, d.node?);
-        let rhs = match &self.asts[&file].node(node).kind {
+        // A library's struct has no tree here, and the table above answered.
+        let ast = self.asts.get(&file)?;
+        let rhs = match &ast.node(node).kind {
             NodeKind::ConstBind { rhs, .. } => *rhs,
             _ => node,
         };
-        let tys = match &self.asts[&file].node(rhs).kind {
+        let tys = match &ast.node(rhs).kind {
             NodeKind::StructType {
                 kind: StructKind::Tuple(tys),
                 ..

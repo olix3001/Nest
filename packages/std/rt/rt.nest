@@ -10,6 +10,7 @@
 // It is not re-exported: nothing here is called by name.
 
 panic :: import "panic.nest"
+alloc :: import "alloc.nest"
 test :: import "test.nest"
 // The start sequence (`#lang("start")`), which `sys` keeps beside the arguments
 // it stores.

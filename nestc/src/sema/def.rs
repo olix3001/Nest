@@ -614,6 +614,22 @@ impl DefTable {
 pub struct LangItems {
     map: HashMap<Symbol, Claim>,
     hooks: HashMap<Symbol, DefId>,
+    /// The global allocator, resolved: set by the analysis of a program whose
+    /// `#lang("global_allocator")` claim names a static of a type that
+    /// implements `#lang("allocator")`. Never carried by a library — which
+    /// allocator a program uses is the program's.
+    pub allocator: Option<GlobalAllocator>,
+}
+
+/// The static `#lang("global_allocator")` claims, and its type's `Allocator`
+/// methods: what every allocation calls, with the static's address first.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalAllocator {
+    pub global: DefId,
+    pub alloc: DefId,
+    pub free: DefId,
+    pub collect: DefId,
+    pub leak: DefId,
 }
 
 /// Whose a `#lang` claim is, lowest first: a claim overrides every claim of a

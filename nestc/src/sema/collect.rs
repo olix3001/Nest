@@ -227,7 +227,15 @@ impl Collector<'_> {
         };
         let rhs_kind = self.ast.node(rhs).kind.clone();
         let kind = def_kind_of(&rhs_kind);
-        let lang = self.lang_tag(&rhs_kind);
+        // A `#lang` written before the binding rather than on its right-hand
+        // side tags the binding: how a `#static` — the global allocator — is
+        // claimed, since a value's right-hand side carries no directives.
+        let lang = self.lang_tag(&rhs_kind).or_else(|| {
+            self.pending.iter().find_map(|d| match d.args.first() {
+                Some(DirectiveArg::Str(s)) if d.is("lang") => Some(s.clone()),
+                _ => None,
+            })
+        });
         // A bodyless `#lang` function is a hook the program implements, not a
         // claim of the tag (see [`LangItems`]).
         let hook = lang.clone().filter(|_| self.is_hook(&rhs_kind));

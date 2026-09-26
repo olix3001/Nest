@@ -1,0 +1,35 @@
+// Where memory comes from.
+//
+// `new.<T>()`, `make.<[]T>(n)` and an address that outlives its frame all
+// allocate, and none of them says from where: the compiler hands every one of
+// them to **the global allocator** — the one value a program marks
+// `#lang("global_allocator")`, whose type implements `Allocator` below.
+//
+// `core` has none. `std`'s is the collector, and a program built with
+// `--no-std` brings its own — an arena, a bump pointer over a static buffer, a
+// board's heap — or allocates nothing at all:
+//
+//     Bump :: struct { next: usize }
+//     impl Allocator for Bump { ... }
+//     #lang("global_allocator")
+//     #static HEAP: Bump := Bump { next: 0 }
+//
+// A program that allocates and has no global allocator does not build.
+
+// An allocator: what `new`, `make` and a promoted address call, and what the
+// collector's operations mean for it.
+@public Allocator :: #lang("allocator") trait {
+    // `size` bytes aligned to `align`, zeroed. It does not return without them:
+    // an allocator that cannot give them fails the program itself.
+    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8
+
+    // Give back what `alloc` returned, which nothing will read again. A hint:
+    // an allocator that does not reuse memory may ignore it.
+    free :: func (self: *Self, p: *mut u8) -> void
+
+    // `gc_collect()`: reclaim what is unreachable, if this allocator can tell.
+    collect :: func (self: *Self) -> void
+
+    // `gc_leak(p)`: keep `p` alive until `free(p)`, whatever reaches it.
+    leak :: func (self: *Self, p: *mut u8) -> void
+}

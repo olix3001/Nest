@@ -309,6 +309,17 @@ pub fn lower_against_libraries(
         forwards.sort_by_key(|(from, _)| from.0);
         super::entry::forward_hooks(&mut unit, &forwards);
     }
+    // And the allocator's slots, in a program built as one — with `std`'s
+    // runtime or with `--no-std` — which is where it is decided what memory
+    // comes from.
+    if !options.library && (options.std_runtime || options.no_std) {
+        let allocator = lang.allocator.and_then(|a| {
+            let global = *cx.global_of.get(&a.global)?;
+            let m = |d: DefId| cx.func_of.get(&defs.resolve_alias(d)).copied();
+            Some((global, [m(a.alloc)?, m(a.free)?, m(a.collect)?, m(a.leak)?]))
+        });
+        super::entry::forward_allocator(&mut unit, allocator, options.target);
+    }
     super::safepoint::annotate(&mut unit);
     // Which functions can reach themselves, and so need a stack check in their
     // prologue. After the entry point is in, because it is a function like any

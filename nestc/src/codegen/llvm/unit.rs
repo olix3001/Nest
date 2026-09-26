@@ -1783,13 +1783,13 @@ impl<'ctx> Cx<'ctx, '_> {
         match kind {
             StmtKind::Assign { place, value } => self.assign(fx, f, place, value),
             StmtKind::Call { dest, callee, args } => self.call(fx, f, dest.as_ref(), callee, args),
-            // A release. The runtime's free, which under a collector is a hint
-            // it is free to ignore — but it is the one the escape analysis (§5)
-            // and a written `drop(p)` both produce, so there is one instruction
-            // rather than two.
+            // A release. The global allocator's free, which under a collector is
+            // a hint it is free to ignore — but it is the one the escape analysis
+            // (§5) and a written `drop(p)` both produce, so there is one
+            // instruction rather than two.
             StmtKind::Drop(operand) => {
                 let v = self.operand(fx, f, operand, &Ty::ptr(Ty::Bool))?;
-                let free = self.runtime("nest_free", &[self.ptr().into()], None);
+                let free = self.runtime(crate::lir::entry::FREE, &[self.ptr().into()], None);
                 self.builder
                     .build_call(free, &[v.into()], "")
                     .map_err(failed)?;
@@ -3038,7 +3038,8 @@ impl<'ctx> Cx<'ctx, '_> {
                     return Err(failed(format!("{}: `new` assigns to a {ty:?}", f.name)));
                 };
                 let size = word.const_int(self.size_of(inner), false);
-                let value = self.alloc(size)?;
+                let align = word.const_int(self.align_of(inner) as u64, false);
+                let value = self.alloc(size, align)?;
                 self.store(ptr, value.into(), &ty)
             }
             // `make.<[]T>(n)` — `n` elements, and the slice header over them.
@@ -3055,7 +3056,8 @@ impl<'ctx> Cx<'ctx, '_> {
                     .builder
                     .build_int_mul(len_word, word.const_int(self.size_of(&elem), false), "")
                     .map_err(failed)?;
-                let data = self.alloc(bytes)?;
+                let align = word.const_int(self.align_of(&elem) as u64, false);
+                let data = self.alloc(bytes, align)?;
                 self.store(
                     self.at(ptr, ptr_member.offset)?,
                     data.into(),
@@ -3110,7 +3112,7 @@ impl<'ctx> Cx<'ctx, '_> {
                 Ok(())
             }
             Intrinsic::GcCollect => {
-                let collect = self.runtime("nest_gc_collect", &[], None);
+                let collect = self.runtime(crate::lir::entry::COLLECT, &[], None);
                 self.builder.build_call(collect, &[], "").map_err(failed)?;
                 Ok(())
             }
@@ -3120,10 +3122,11 @@ impl<'ctx> Cx<'ctx, '_> {
             // instructions the day the collector does.
             Intrinsic::GcKeepAlive | Intrinsic::GcPin => Ok(()),
             // The object becomes a root until `drop` releases it, which is
-            // the runtime's to track: `nest_free` is where a drop ends up.
+            // the global allocator's to track: its `free` is where a drop ends
+            // up.
             Intrinsic::GcLeak => {
                 let v = self.operand(fx, f, &args[0], &Ty::ptr(Ty::Bool))?;
-                let leak = self.runtime("nest_gc_leak", &[self.ptr().into()], None);
+                let leak = self.runtime(crate::lir::entry::LEAK, &[self.ptr().into()], None);
                 self.builder
                     .build_call(leak, &[v.into()], "")
                     .map_err(failed)?;
@@ -3180,16 +3183,21 @@ impl<'ctx> Cx<'ctx, '_> {
         }
     }
 
-    /// `nest_alloc(bytes)` — the collector's allocator, behind the shim.
-    fn alloc(&self, bytes: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
-        let alloc = self.runtime("nest_alloc", &[self.word().into()], Some(self.ptr().into()));
+    /// `bytes` aligned to `align`, from the global allocator — through the
+    /// slot the program defines for it (`crate::lir::entry::forward_allocator`).
+    fn alloc(&self, bytes: IntValue<'ctx>, align: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let alloc = self.runtime(
+            crate::lir::entry::ALLOC,
+            &[self.word().into(), self.word().into()],
+            Some(self.ptr().into()),
+        );
         Ok(self
             .builder
-            .build_call(alloc, &[bytes.into()], "")
+            .build_call(alloc, &[bytes.into(), align.into()], "")
             .map_err(failed)?
             .try_as_basic_value()
             .basic()
-            .ok_or_else(|| failed("`nest_alloc` returned nothing"))?
+            .ok_or_else(|| failed("the allocator returned nothing"))?
             .into_pointer_value())
     }
 

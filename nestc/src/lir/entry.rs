@@ -849,3 +849,101 @@ pub fn forward_hooks(unit: &mut Unit, forwards: &[(FuncId, FuncId)]) {
         f.attrs.exported = true;
     }
 }
+
+// ===< The global allocator >===
+
+/// What every allocation calls, and the three things a collector's intrinsics
+/// ask of the same allocator: C symbols, because the backend emits the calls
+/// (`crate::codegen`), and fixed ones, because a library compiled before the
+/// program allocates through them too.
+pub const ALLOC: &str = "_NEalloc";
+pub const FREE: &str = "_NEfree";
+pub const COLLECT: &str = "_NEcollect";
+pub const LEAK: &str = "_NEleak";
+
+/// Define the allocator's four slots in a program: each a call to the global
+/// allocator's method of the same job, with the static's address first.
+///
+/// With no global allocator (`None`), the program has nothing to allocate from:
+/// its own code does not allocate — analysis refuses it otherwise — so an
+/// allocation that arrives here is a library's, and stops the program. The
+/// other three have nothing to do.
+pub fn forward_allocator(
+    unit: &mut Unit,
+    allocator: Option<(GlobalId, [FuncId; 4])>,
+    target: Target,
+) {
+    let word = Ty::Int {
+        bits: target.pointer_bits as u16,
+        signed: false,
+    };
+    let ptr = Ty::Ptr(Box::new(Ty::Int {
+        bits: 8,
+        signed: false,
+    }));
+    let slots: [(&str, Vec<Ty>, Ty); 4] = [
+        (ALLOC, vec![word.clone(), word], ptr.clone()),
+        (FREE, vec![ptr.clone()], Ty::Void),
+        (COLLECT, Vec::new(), Ty::Void),
+        (LEAK, vec![ptr.clone()], Ty::Void),
+    ];
+    for (i, (symbol, params, ret)) in slots.into_iter().enumerate() {
+        let mut locals: Vec<Local> = Vec::new();
+        for ty in &params {
+            push_local(&mut locals, ty.clone(), None);
+        }
+        let mut stmts = Vec::new();
+        let term = match allocator {
+            Some((global, methods)) => {
+                let mut args = vec![Operand::Const(Constant::Global(global))];
+                args.extend((0..params.len()).map(|p| Operand::Copy(Place::local(LocalId(p as u32)))));
+                let dest = (ret != Ty::Void).then(|| push_local(&mut locals, ret.clone(), None));
+                stmts.push(Stmt::new(
+                    StmtKind::Call {
+                        dest: dest.map(Place::local),
+                        callee: Callee::Static(methods[i]),
+                        args,
+                    },
+                    None,
+                ));
+                Terminator::new(
+                    TermKind::Return(dest.map(|d| Operand::Copy(Place::local(d)))),
+                    None,
+                )
+            }
+            None if symbol == ALLOC => {
+                stmts.push(Stmt::new(
+                    StmtKind::Call {
+                        dest: None,
+                        callee: Callee::Intrinsic(super::Intrinsic::Trap),
+                        args: Vec::new(),
+                    },
+                    None,
+                ));
+                Terminator::new(TermKind::Unreachable, None)
+            }
+            None => Terminator::new(TermKind::Return(None), None),
+        };
+        let n = params.len();
+        unit.funcs.push(Function {
+            name: format!("allocator.{}", &symbol[3..]),
+            symbol: Symbol::new(symbol),
+            locals,
+            params: n,
+            ret,
+            blocks: vec![Block {
+                id: BlockId(0),
+                stmts,
+                term,
+                label: Some("allocator".to_string()),
+            }],
+            extern_abi: Some(Symbol::new("c")),
+            span: None,
+            attrs: FunctionAttrs {
+                public: true,
+                exported: true,
+                ..FunctionAttrs::default()
+            },
+        });
+    }
+}

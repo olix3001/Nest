@@ -145,3 +145,23 @@ pub(super) fn stmt_children(s: &Stmt, f: &mut impl FnMut(&Expr)) {
         StmtKind::Defer(_) => {}
     }
 }
+
+/// The first `new` or `make` in `f`'s body: a place it allocates, which a
+/// program with no global allocator cannot do.
+pub fn first_allocation(f: &super::Function) -> Option<super::IrId> {
+    fn walk(e: &Expr, found: &mut Option<super::IrId>) {
+        if found.is_some() {
+            return;
+        }
+        if let ExprKind::Intrinsic { name, .. } = &e.kind
+            && matches!(name.as_str(), "new" | "make")
+        {
+            *found = Some(e.id);
+            return;
+        }
+        children_of(e, &mut |c| walk(c, found));
+    }
+    let mut found = None;
+    block_children(f.body.as_ref()?, &mut |e| walk(e, &mut found));
+    found
+}

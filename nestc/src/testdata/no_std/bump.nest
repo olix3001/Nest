@@ -1,0 +1,84 @@
+// bump.nest — a program built with `--no-std` that brings its own allocator: a
+// bump pointer over a static buffer.
+//
+// Everything `new`, `make` and a promoted address allocate comes from the one
+// value claiming `#lang("global_allocator")` (`core/mem/alloc.nest`). Here that
+// is `HEAP`, which hands out the next aligned bytes of `ARENA` and never gives
+// any back. The program allocates through all three routes and checks that
+// what it wrote is what it reads, and that the bytes came out of `ARENA`.
+//
+// Exits 0 when every check held, and the number of the first that failed
+// otherwise.
+
+{ Allocator, new, make, transmute } :: import <core/mem>
+{ Location } :: import <core/loc>
+{ trap } :: import <core/fail>
+
+SIZE: usize :: 4096
+
+// The memory the allocator hands out. Zero already, which is what `alloc`
+// promises, and never reused.
+#static ARENA: [SIZE]u8 := .{ 0; SIZE }
+
+Bump :: struct {
+    next: usize,
+    end: usize,
+}
+
+impl Allocator for Bump {
+    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+        const start: usize := (HEAP.next + align - 1) / align * align
+        if start + size > HEAP.end { trap() }
+        HEAP.next = start + size
+        return transmute.<*mut u8>(start)
+    }
+
+    free :: func (self: *Self, p: *mut u8) -> void {}
+    collect :: func (self: *Self) -> void {}
+    leak :: func (self: *Self, p: *mut u8) -> void {}
+}
+
+#lang("global_allocator")
+#static HEAP: Bump := Bump { next: 0, end: 0 }
+
+// `--no-std` has no panic handler either.
+halt :: #lang("panic_handler") func (msg: str, loc: Location) -> never {
+    trap()
+}
+
+// Where `p` points, as a number.
+address :: func (p: *i64) -> usize { return transmute.<usize>(p) }
+
+// A value whose address outlives the call: the compiler moves it to the heap,
+// which here is `ARENA`.
+boxed :: func (v: i64) -> *i64 {
+    let x: i64 := v
+    return &x
+}
+
+main :: func () -> i32 {
+    const base: usize := transmute.<usize>(&ARENA[0])
+    HEAP.next = base
+    HEAP.end = base + SIZE
+
+    // `new`: one value.
+    let one: *mut i64 := new.<i64>()
+    one.* = 42
+    if one.* != 42 { return 1 }
+
+    // `make`: a slice.
+    let xs: []mut i32 := make.<[]i32>(10)
+    for i in 0..<10 { xs[i] = cast.<i32>(i) * 3 }
+    if xs[9] != 27 { return 2 }
+
+    // A promoted address.
+    let b: *i64 := boxed(7)
+    if b.* != 7 { return 3 }
+
+    // All three came out of `ARENA`, one after another.
+    const a: usize := address(one)
+    if a < base || a >= base + SIZE { return 4 }
+    if address(b) <= a || address(b) >= base + SIZE { return 5 }
+    if HEAP.next <= address(b) { return 6 }
+    return 0
+}
