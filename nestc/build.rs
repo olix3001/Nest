@@ -1,10 +1,17 @@
-//! Builds `runtime/nest_runtime.c` into an archive `nestc` can link against.
+//! Builds the three archives `nestc` links programs against:
 //!
-//! Every Nest program needs the runtime: the entry point calls `nest_init`, an
-//! allocation calls `nest_alloc`, a trapped overflow calls `nest_trap`. So a
-//! compiler that can link a program has to be able to *find* it, and the two
-//! ways to arrange that are to ship it beside the binary or to build it here.
-//! This is the second, because it keeps a from-source `cargo build` into a
+//! - `libnest_builtins.a` (`runtime/nest_builtins.c`): what generated code calls
+//!   that no instruction does — `f128` in software — for **every** program. It
+//!   is compiled freestanding: nothing in it needs a C library.
+//! - `libnest_mem.a` (`runtime/nest_mem.c`): `memcpy` and its three siblings,
+//!   for a program linked **without** a C library, which is where they
+//!   otherwise come from.
+//! - `libnest_runtime.a` (`runtime/nest_runtime.c`): `std`'s side of a program,
+//!   the collector included, for a program built with `std`.
+//!
+//! A compiler that can link a program has to be able to *find* them, and the
+//! two ways to arrange that are to ship them beside the binary or to build them
+//! here. This is the second, because it keeps a from-source `cargo build` into a
 //! working compiler with no install step.
 //!
 //! **A failure of the C compiler is not a build failure.** The C compiler is
@@ -27,7 +34,11 @@ use std::process::Command;
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("./runtime/nest_runtime.c");
-    println!("cargo:rerun-if-changed={}", source.display());
+    let builtins = root.join("./runtime/nest_builtins.c");
+    let mem = root.join("./runtime/nest_mem.c");
+    for s in [&source, &builtins, &mem] {
+        println!("cargo:rerun-if-changed={}", s.display());
+    }
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=BDW_GC_PREFIX");
 
@@ -54,18 +65,43 @@ fn main() {
     if !run(&cc, &["-c", "-O2", "-fPIC", &include], &source, &object) {
         panic!("`{cc}` failed to compile {}", source.display());
     }
-    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    let ok = Command::new(&ar)
-        .arg("crs")
-        .arg(&archive)
-        .arg(&object)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok {
+    // Freestanding: no C library is assumed to be there when these are linked.
+    let freestanding = ["-c", "-O2", "-fPIC", "-ffreestanding", "-fno-stack-protector"];
+    let builtins_object = out.join("nest_builtins.o");
+    if !run(&cc, &freestanding, &builtins, &builtins_object) {
+        panic!("`{cc}` failed to compile {}", builtins.display());
+    }
+    // And not recognized as the calls they implement, or a `memcpy` loop would
+    // compile to a call to `memcpy`.
+    let mem_object = out.join("nest_mem.o");
+    let mut mem_flags = freestanding.to_vec();
+    mem_flags.push("-fno-builtin");
+    if !run(&cc, &mem_flags, &mem, &mem_object) {
+        panic!("`{cc}` failed to compile {}", mem.display());
+    }
+    let builtins_archive = out.join("libnest_builtins.a");
+    let mem_archive = out.join("libnest_mem.a");
+    if archive_of(&archive, &object)
+        && archive_of(&builtins_archive, &builtins_object)
+        && archive_of(&mem_archive, &mem_object)
+    {
         println!("cargo:rustc-env=NEST_RUNTIME_LIB={}", archive.display());
+        println!("cargo:rustc-env=NEST_BUILTINS_LIB={}", builtins_archive.display());
+        println!("cargo:rustc-env=NEST_MEM_LIB={}", mem_archive.display());
         println!("cargo:rustc-env=NEST_GC_LIB={}", gc.lib);
     }
+}
+
+/// `ar crs archive object`, and whether it worked.
+fn archive_of(archive: &Path, object: &Path) -> bool {
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    Command::new(&ar)
+        .arg("crs")
+        .arg(archive)
+        .arg(object)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Where the collector is: the directory holding `gc.h`, and what to put on a

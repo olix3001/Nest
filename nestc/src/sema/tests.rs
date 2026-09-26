@@ -11308,3 +11308,54 @@ fn the_global_allocator_is_a_static_that_implements_allocator() {
         session.diagnostics
     );
 }
+
+/// A program's own start sequence is its entry point, called by the operating
+/// system — C's function, so declared `extern("c")`.
+#[test]
+fn a_program_s_own_start_is_extern_c() {
+    let session = analyze_no_std(
+        "nest-start",
+        &format!("{HALT}boot :: #lang(\"start\") func () -> i32 {{ return 0 }}\n"),
+    );
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("declare it `extern(\"c\")`")),
+        "{:#?}",
+        session.diagnostics
+    );
+    let session = analyze_no_std(
+        "c-start",
+        &format!("{HALT}boot :: #lang(\"start\") extern(\"c\") func () -> i32 {{ return 0 }}\n"),
+    );
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+}
+
+/// **`core` needs nothing from a C library.** The only C functions it declares
+/// are the builtins' (`runtime/nest_builtins.c`), which are linked into every
+/// program and need no C library themselves.
+#[test]
+fn core_declares_nothing_from_a_c_library() {
+    let session = analyze_no_std("core-c", &format!("{HALT}main :: func () {{ }}\n"));
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let declared: Vec<String> = session
+        .linked
+        .funcs()
+        .filter(|f| f.extern_abi.is_some() && f.body.is_none())
+        .filter(|f| {
+            session
+                .defs
+                .get(f.def)
+                .file
+                .and_then(|file| session.pkg_of.get(&file))
+                .is_some_and(|p| p == "core")
+        })
+        .map(|f| f.name.to_string())
+        .collect();
+    assert!(!declared.is_empty(), "the builtins are declared");
+    assert!(
+        declared.iter().all(|n| n.starts_with("nest_f128_")),
+        "{declared:?}"
+    );
+}

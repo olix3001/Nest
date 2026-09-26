@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! bin/nestc  bin/nest-lsp  bin/twig
-//! lib/nest/libnest_runtime.a  lib/nest/libgc.a
+//! lib/nest/libnest_runtime.a  lib/nest/libnest_builtins.a  lib/nest/libnest_mem.a
+//! lib/nest/libgc.a
 //! lib/nest/packages/core/  lib/nest/packages/std/
 //! ```
 //!

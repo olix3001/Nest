@@ -1495,6 +1495,28 @@ fn check_lang_hooks(session: &mut Session) {
             ));
         }
     }
+    // A program's own start sequence is the process's entry point: what calls
+    // it is the operating system or the C startup, so it is C's function.
+    if building
+        && session.lang_items.tier("start") == Some(def::LangTier::Program)
+        && let Some(start) = session.lang_items.get("start")
+    {
+        let start = session.defs.resolve_alias(start);
+        let c = session
+            .linked
+            .funcs()
+            .find(|f| f.def == start)
+            .is_some_and(|f| f.extern_abi.is_some());
+        if !c {
+            let d = session.defs.get(start);
+            found.push((
+                d.file.zip(d.span),
+                "a program's own `#lang(\"start\")` is its entry point, which the operating \
+                 system calls: declare it `extern(\"c\")`"
+                    .to_string(),
+            ));
+        }
+    }
     for (at, msg) in found {
         match at {
             Some((file, span)) => session.error(file, span, msg),

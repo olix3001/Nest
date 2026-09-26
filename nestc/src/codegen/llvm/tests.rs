@@ -1551,11 +1551,14 @@ fn run_on_host_in_mode(
         .unwrap_or_else(|e| panic!("emitting:\n{e}"));
     let mut objects = vec![object];
     objects.extend(extra_objects.iter().cloned());
-    crate::codegen::link::link(
-        &objects,
-        &exe,
-        &crate::codegen::link::LinkOptions::default(),
-    )
+    // Without `std`, without its runtime: a program that still needed any of
+    // it does not link.
+    let link = crate::codegen::link::LinkOptions {
+        std_runtime: !no_std,
+        entry: crate::driver::own_entry(&session),
+        ..Default::default()
+    };
+    crate::codegen::link::link(&objects, &exe, &link)
     .unwrap_or_else(|e| panic!("linking:\n{e}"));
     let mut command = match stack {
         None => std::process::Command::new(&exe),
@@ -2512,6 +2515,77 @@ fn a_no_std_program_allocates_from_its_own_allocator() {
     };
     let ran = run_no_std_on_host(include_str!("../../testdata/no_std/bump.nest"));
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+}
+
+/// A program that claims `#lang("start")` itself is started there: no entry
+/// is generated, and its claim is the process's entry point — what a program
+/// for bare metal writes. Run on macOS, where the kernel still loads
+/// `libSystem` and a returned status is the exit status.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_program_s_own_start_is_where_it_starts() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    let ran = run_no_std_on_host(
+        "{ Location } :: import <core/loc>\n\
+         { trap } :: import <core/fail>\n\
+         halt :: #lang(\"panic_handler\") func (msg: str, loc: Location) -> never { trap() }\n\
+         boot :: #lang(\"start\") extern(\"c\") func () -> i32 { return 7 }\n",
+    );
+    assert_eq!(ran.status.code(), Some(7), "{ran:?}");
+}
+
+/// **A program built with `--no-std` needs nothing from a C library.** Every
+/// function its object declares rather than defines is one of the builtins'
+/// (`runtime/nest_builtins.c`), the four byte operations a C compiler also
+/// lowers to calls (`runtime/nest_mem.c` supplies them without one), or LLVM's
+/// own — so it links without the runtime, the collector and libc.
+#[test]
+fn a_no_std_program_needs_nothing_from_a_c_library() {
+    let src = include_str!("../../testdata/no_std/bump.nest");
+    let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    session.options.no_std = true;
+    let file = session.load_entry("main").expect("entry loads");
+    analyze(&mut session, file);
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    let layouts = crate::ir::layout::Layouts::new(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        session.options.target,
+    );
+    let program = crate::lir::lower(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        &layouts,
+        &session.options,
+        &session.lang_items,
+        &session.sources,
+    );
+    let mut backend = LlvmBackend::default();
+    backend.target_info(None).expect("the host resolves");
+    backend.configure(&session.options);
+    let dir = std::env::temp_dir().join("nestc-llvm-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join(format!("{:x}.{}.ll", hash(src), unique()));
+    backend
+        .emit_unit(program.unit(), OutputKind::Ir, &out)
+        .unwrap_or_else(|e| panic!("emitting:\n{e}"));
+    let text = std::fs::read_to_string(&out).unwrap();
+    let declared: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("declare"))
+        .filter_map(|l| l.split('@').nth(1)?.split('(').next())
+        .collect();
+    let allowed = |s: &str| {
+        s.starts_with("llvm.")
+            || s.starts_with("nest_f128_")
+            || matches!(s, "memcpy" | "memset" | "memmove" | "memcmp")
+    };
+    let foreign: Vec<&&str> = declared.iter().filter(|s| !allowed(s)).collect();
+    assert!(foreign.is_empty(), "declared from outside: {foreign:?}");
 }
 
 /// The digits are exact at the edges: the least subnormal and the greatest

@@ -9,12 +9,19 @@
 //! the program that knows where `crt1.o` is, which libraries the system needs,
 //! and what a dynamic loader on this platform is called.
 //!
-//! The runtime comes along with it. Every program calls `nest_init` before its
-//! own `main` and `nest_alloc` on the way through, so the shim
-//! (`runtime/nest_runtime.c`) is not optional and is not the program's to
-//! remember — it is built beside the compiler (`build.rs`) and linked in here.
-//! The **standard library** is the opposite and deliberately so: it is a package
-//! a build tool resolves, and nothing here knows its name.
+//! Three archives come along with it, built beside the compiler (`build.rs`):
+//!
+//! - the **builtins** (`runtime/nest_builtins.c`), which generated code calls
+//!   for what no instruction does, on every link;
+//! - the **runtime** (`runtime/nest_runtime.c`) and the collector, which `std`
+//!   is built on, on the link of a program built with `std`;
+//! - `memcpy` and its siblings (`runtime/nest_mem.c`), on the link of a program
+//!   with **no C library**: one built with `--no-std` that names its own entry
+//!   point, which is linked without the C library's startup or the library
+//!   itself. macOS is the exception, and says so below.
+//!
+//! The **standard library** is a package a build tool resolves, and nothing here
+//! knows its name.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +35,12 @@ const RUNTIME: Option<&str> = option_env!("NEST_RUNTIME_LIB");
 /// something still needs, so a runtime that does not call Boehm pulls in none of
 /// it.
 const GC: Option<&str> = option_env!("NEST_GC_LIB");
+
+/// The builtins archive `build.rs` produced, if it did.
+const BUILTINS: Option<&str> = option_env!("NEST_BUILTINS_LIB");
+
+/// The `memcpy` archive `build.rs` produced, if it did.
+const MEM: Option<&str> = option_env!("NEST_MEM_LIB");
 
 /// What a link needs beyond the objects: the tool, the runtime, and whatever
 /// the person invoking it knows that this compiler does not.
@@ -63,6 +76,14 @@ pub struct LinkOptions {
     /// beside the compiler. A cross-compilation needs this, because the runtime
     /// built here is for the host.
     pub runtime: Option<PathBuf>,
+    /// Whether the program is built with `std`, and so linked with the runtime
+    /// and the collector it is built on.
+    pub std_runtime: bool,
+    /// The program's own entry point — the symbol of the function claiming
+    /// `#lang("start")` — when it names one. It is then the first code to run,
+    /// with no C startup before it, and a program built with `--no-std` is
+    /// linked without the C library too.
+    pub entry: Option<String>,
 }
 
 impl Default for LinkOptions {
@@ -74,6 +95,8 @@ impl Default for LinkOptions {
             libs: Vec::new(),
             search: Vec::new(),
             runtime: None,
+            std_runtime: true,
+            entry: None,
         }
     }
 }
@@ -154,6 +177,12 @@ pub fn combine(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result
     Ok(())
 }
 
+/// An archive an installed compiler ships, or the one `build.rs` produced.
+fn built(name: &str, at_build: Option<&str>) -> Option<PathBuf> {
+    crate::common::install::shipped(name)
+        .or_else(|| at_build.map(PathBuf::from).filter(|p| p.exists()))
+}
+
 /// Warnings the linker emits that nobody reading them can act on.
 ///
 /// Apple's linker reports the `REFERENCED_DYNAMICALLY` bit as deprecated for
@@ -175,10 +204,36 @@ const MUFFLED: [&str; 1] = ["REFERENCED_DYNAMICALLY flag on symbol"];
 /// would only hide which tool actually failed. It is passed through line by
 /// line rather than inherited only so that [`MUFFLED`] can be dropped.
 pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<(), String> {
-    let runtime = options.runtime_path()?;
     let mut command = Command::new(&options.linker);
-    command.args(objects).arg(&runtime);
-    command.args(gc_args());
+    command.args(objects);
+    if options.std_runtime {
+        command.arg(options.runtime_path()?);
+    }
+    if let Some(builtins) = built("libnest_builtins.a", BUILTINS) {
+        command.arg(builtins);
+    }
+    if options.std_runtime {
+        command.args(gc_args());
+    }
+    if let Some(entry) = &options.entry {
+        if cfg!(target_os = "macos") {
+            // Every macOS executable links `libSystem`, and the kernel starts
+            // none without it: only the entry changes. A C symbol there carries
+            // a leading underscore the program's name does not.
+            command.arg(format!("-Wl,-e,_{entry}"));
+        } else {
+            // No C startup and no C library: the program's entry is the first
+            // code to run. What the C library would have supplied that
+            // generated code calls is `nest_mem`, and `libgcc` the 128-bit
+            // arithmetic the builtins lower to.
+            command.args(["-nostdlib", "-static"]);
+            command.arg(format!("-Wl,-e,{entry}"));
+            if let Some(mem) = built("libnest_mem.a", MEM) {
+                command.arg(mem);
+            }
+            command.arg("-lgcc");
+        }
+    }
     command.arg("-o").arg(out);
     command.args(&options.args);
     // After the objects, which is where a linker that resolves left to right

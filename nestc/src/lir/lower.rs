@@ -319,6 +319,7 @@ pub fn lower_against_libraries(
             Some((global, [m(a.alloc)?, m(a.free)?, m(a.collect)?, m(a.leak)?]))
         });
         super::entry::forward_allocator(&mut unit, allocator, options.target);
+        super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
     super::safepoint::annotate(&mut unit);
     // Which functions can reach themselves, and so need a stack check in their

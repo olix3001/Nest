@@ -947,3 +947,83 @@ pub fn forward_allocator(
         });
     }
 }
+
+// ===< The stack check >===
+
+/// The lowest address a frame may start at, which every recursive function's
+/// prologue compares its own frame with (`crate::codegen`): the program's, so a
+/// program with no runtime has one, and zero — no check — until `std`'s runtime
+/// writes the real limit at startup.
+pub const STACK_FLOOR: &str = "_NEstack_floor";
+
+/// What a prologue calls when its frame is below the floor.
+pub const STACK_OVERFLOW: &str = "_NEstack_overflow";
+
+/// The runtime's report of an overflow (`nest_runtime.c`), which a program with
+/// `std` forwards to.
+const OVERFLOW_REPORT: &str = "nest_stack_overflow";
+
+/// Define the floor and the overflow call in a program. With `std`'s runtime
+/// the call reports and aborts, through the runtime; without it the floor is
+/// never written, so the check never fails — and if it did, the call traps.
+pub fn define_stack(unit: &mut Unit, std_runtime: bool, target: Target) {
+    unit.globals.push(Global {
+        name: "stack.floor".to_string(),
+        symbol: Symbol::new(STACK_FLOOR),
+        ty: Ty::Int {
+            bits: target.pointer_bits as u16,
+            signed: false,
+        },
+        init: Some(Constant::Int(0.into())),
+        mutable: true,
+        linkage: Linkage::External,
+        span: None,
+    });
+    let callee = if std_runtime {
+        let id = FuncId(unit.funcs.len() as u32);
+        unit.funcs.push(Function {
+            name: OVERFLOW_REPORT.to_string(),
+            symbol: Symbol::new(OVERFLOW_REPORT),
+            locals: Vec::new(),
+            params: 0,
+            ret: Ty::Never,
+            blocks: Vec::new(),
+            extern_abi: Some(Symbol::new("c")),
+            span: None,
+            attrs: FunctionAttrs {
+                public: true,
+                ..FunctionAttrs::default()
+            },
+        });
+        Callee::Static(id)
+    } else {
+        Callee::Intrinsic(super::Intrinsic::Trap)
+    };
+    unit.funcs.push(Function {
+        name: "stack.overflow".to_string(),
+        symbol: Symbol::new(STACK_OVERFLOW),
+        locals: Vec::new(),
+        params: 0,
+        ret: Ty::Void,
+        blocks: vec![Block {
+            id: BlockId(0),
+            stmts: vec![Stmt::new(
+                StmtKind::Call {
+                    dest: None,
+                    callee,
+                    args: Vec::new(),
+                },
+                None,
+            )],
+            term: Terminator::new(TermKind::Unreachable, None),
+            label: Some("stack overflow".to_string()),
+        }],
+        extern_abi: Some(Symbol::new("c")),
+        span: None,
+        attrs: FunctionAttrs {
+            public: true,
+            exported: true,
+            ..FunctionAttrs::default()
+        },
+    });
+}

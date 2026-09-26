@@ -6,7 +6,8 @@ name: Release
 #
 #   nest-<tag>-<target>/
 #     bin/nestc  bin/nest-lsp  bin/twig
-#     lib/nest/libnest_runtime.a  lib/nest/libgc.a
+#     lib/nest/libnest_runtime.a  lib/nest/libnest_builtins.a  lib/nest/libnest_mem.a
+#     lib/nest/libgc.a
 #     lib/nest/packages/core/  lib/nest/packages/std/
 
 on:
@@ -82,8 +83,10 @@ jobs:
           cp nestc/target/release/nestc nestc/target/release/nest-lsp twig/build/release/twig "$dist/bin/"
           # The runtime archive `build.rs` wrote; the newest, should a cache
           # ever leave an older build directory beside it.
-          runtime="$(ls -t $(find nestc/target/release/build -name libnest_runtime.a) | head -1)"
-          cp "$runtime" "$dist/lib/nest/"
+          for lib in libnest_runtime.a libnest_builtins.a libnest_mem.a; do
+            built="$(ls -t $(find nestc/target/release/build -name "$lib") | head -1)"
+            cp "$built" "$dist/lib/nest/"
+          done
           if [ "$RUNNER_OS" = "macOS" ]; then
             gc="$(brew --prefix bdw-gc)/lib/libgc.a"
           else

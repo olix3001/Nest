@@ -2693,10 +2693,12 @@ impl<'ctx> Cx<'ctx, '_> {
     /// Emit the prologue stack check and return the block the entry should jump
     /// to instead of the body's first.
     ///
-    /// `nest_stack_floor` is the lowest address a frame may start at, written
-    /// once by the runtime at startup (see `nest_runtime.c`). A **zero** floor
-    /// means the runtime could not work one out, and the comparison is false
-    /// for every address, so the check disables itself without a second branch.
+    /// The floor (`_NEstack_floor`) is the lowest address a frame may start at:
+    /// defined by the program (`crate::lir::entry::define_stack`) and written
+    /// once by `std`'s runtime at startup (see `nest_runtime.c`). A **zero**
+    /// floor — the runtime could not work one out, or there is no runtime —
+    /// makes the comparison false for every address, so the check disables
+    /// itself without a second branch.
     ///
     /// The address compared is this frame's own, taken with `llvm.frameaddress`
     /// rather than an `alloca` of its own — an `alloca` would be a slot the
@@ -2709,10 +2711,10 @@ impl<'ctx> Cx<'ctx, '_> {
         name: &str,
     ) -> Result<BasicBlock<'ctx>> {
         let word = self.word();
-        let floor_global = match self.module.get_global("nest_stack_floor") {
+        let floor_global = match self.module.get_global(crate::lir::entry::STACK_FLOOR) {
             Some(g) => g,
             None => {
-                let g = self.module.add_global(word, None, "nest_stack_floor");
+                let g = self.module.add_global(word, None, crate::lir::entry::STACK_FLOOR);
                 g.set_linkage(LlvmLinkage::External);
                 g
             }
@@ -2760,7 +2762,7 @@ impl<'ctx> Cx<'ctx, '_> {
             .map_err(failed)?;
 
         self.builder.position_at_end(overflow);
-        let report = self.runtime("nest_stack_overflow", &[], None);
+        let report = self.runtime(crate::lir::entry::STACK_OVERFLOW, &[], None);
         report.add_attribute(
             inkwell::attributes::AttributeLoc::Function,
             self.context.create_enum_attribute(
@@ -3014,17 +3016,14 @@ impl<'ctx> Cx<'ctx, '_> {
     ) -> Result<()> {
         let word = self.word();
         match which {
-            // The last instruction, which no library can write (§6.10).
+            // The last instruction, which no library can write (§6.10): the
+            // target's own trap — `brk`, `ud2` — and no call to anything, so a
+            // program without a runtime has one too.
             Intrinsic::Trap => {
-                let trap = self.runtime("nest_trap", &[], None);
-                let site = self.builder.build_call(trap, &[], "").map_err(failed)?;
-                site.add_attribute(
-                    inkwell::attributes::AttributeLoc::Function,
-                    self.context.create_enum_attribute(
-                        inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn"),
-                        0,
-                    ),
-                );
+                let trap = inkwell::intrinsics::Intrinsic::find("llvm.trap")
+                    .and_then(|i| i.get_declaration(&self.module, &[]))
+                    .ok_or_else(|| failed("LLVM has no `llvm.trap`"))?;
+                self.builder.build_call(trap, &[], "").map_err(failed)?;
                 Ok(())
             }
             // `new.<T>()` — one `T`'s worth of collected memory. The size comes

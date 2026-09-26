@@ -756,12 +756,17 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<ExitCode, String> {
         if emit.link {
             let libraries: Vec<PathBuf> =
                 session.libraries.iter().map(|l| l.path.clone()).collect();
+            // What the program is linked with follows from how it was built:
+            // `std`'s runtime or none, and the C startup or its own entry.
+            let mut link_options = link_options.clone();
+            link_options.std_runtime = session.options.std_runtime;
+            link_options.entry = own_entry(&session);
             link_program(
                 backend.as_mut(),
                 &program,
                 out.as_deref(),
                 &path,
-                link_options,
+                &link_options,
                 &libraries,
                 inv.obj_dir.as_deref(),
             )?;
@@ -947,6 +952,18 @@ fn artifact_path(out: Option<&Path>, entry: &str, exact: bool, ext: &str) -> Pat
 /// other emission. A build tool that wants to keep them passes `--obj-dir`, and
 /// every object the link read stays there: the program's units, and each
 /// library's, named after the library.
+/// The symbol of the program's own entry point: the `extern("c")` function the
+/// program — not a library — claims `#lang("start")` with, if it does.
+pub(crate) fn own_entry(session: &Session) -> Option<String> {
+    if session.lang_items.tier("start") != Some(sema::def::LangTier::Program) {
+        return None;
+    }
+    let def = session.defs.resolve_alias(session.lang_items.get("start")?);
+    let f = session.linked.funcs().find(|f| f.def == def)?;
+    f.extern_abi.as_ref()?;
+    Some(session.defs.get(def).name.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_program(
     backend: &mut dyn Codegen,
@@ -960,7 +977,9 @@ fn link_program(
     // A program starts at `main`, and without one the link fails deep inside the
     // C runtime's startup with a message about a symbol nobody wrote. The
     // compiler knows the answer already and can say it in the program's terms.
-    if !program
+    // A program with its own entry point starts there instead.
+    if options.entry.is_none()
+        && !program
         .units
         .iter()
         .any(|u| u.funcs.iter().any(|f| f.symbol.as_str() == "main"))
