@@ -19,7 +19,7 @@ manifest :: import "manifest.nest"
   }
 
   let target: str := if lib {
-    "[lib]\npath = \"src/package.nest\"\n"
+    "[[lib]]\npath = \"src/package.nest\"\n"
   } else {
     f"[[bin]]\nname = \"{name}\"\npath = \"src/main.nest\"\n"
   }

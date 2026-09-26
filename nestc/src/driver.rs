@@ -69,6 +69,8 @@ options:
                          afterwards
   --test                 build a test binary: keep the entry package's `@test`
                          functions and run them instead of its `main`
+  --no-std               refuse every import of `std`: the program or package
+                         is built on `core` alone
   --up-to-date           compile nothing: exit 0 when the library at `-o` was
                          compiled from these files, settings and libraries as
                          they are now, and 1 when it would be compiled again
@@ -291,6 +293,8 @@ pub struct Invocation {
     up_to_date: bool,
     /// `--test`: build the entry package as a test binary.
     test: bool,
+    /// `--no-std`: refuse `std`.
+    no_std: bool,
     /// Where a link's or a library's objects are kept, when they are.
     obj_dir: Option<PathBuf>,
     format: ErrorFormat,
@@ -316,6 +320,7 @@ impl Invocation {
         let mut print_packages = false;
         let mut up_to_date = false;
         let mut test = false;
+        let mut no_std = false;
         let mut obj_dir: Option<PathBuf> = None;
         let mut format = ErrorFormat::default();
         let mut color = ColorChoice::default();
@@ -412,6 +417,7 @@ impl Invocation {
                 }
                 "--up-to-date" => up_to_date = true,
                 "--test" => test = true,
+                "--no-std" => no_std = true,
                 a if a == "--color" || a.starts_with("--color=") => {
                     color = ColorChoice::parse(&value("--color", &mut args)?)?;
                 }
@@ -467,6 +473,7 @@ impl Invocation {
             print_packages,
             up_to_date,
             test,
+            no_std,
             obj_dir,
             format,
             color,
@@ -505,6 +512,7 @@ impl Invocation {
         // property of the build the way `overflow=` is: it changes *what is
         // built* from the same sources, which is the kind of thing `--emit` is.
         options.test = self.test;
+        options.no_std = self.no_std;
         // A library's linkage is not a whole program's: see `Options::library`.
         options.library = self.emit.as_ref().is_some_and(|e| e.nlib);
         backend.configure(&options);

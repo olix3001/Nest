@@ -81,11 +81,12 @@ path = "src/main.nest"
 ```
 
 Targets are explicit — nothing is inferred from which files exist. A package
-with no `[lib]` table can't be depended on; one with no `[[bin]]` has nothing
-to run. A `[lib]` table names a library target the same way:
+with no `[[lib]]` can't be depended on; one with no `[[bin]]` has nothing
+to run. A `[[lib]]` names a library target the same way, and is imported by
+the package's name unless it gives a `name` of its own:
 
 ```toml
-[lib]
+[[lib]]
 path = "src/package.nest"
 ```
 

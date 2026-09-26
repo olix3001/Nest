@@ -1,6 +1,7 @@
 [package]
 name = "core"
 version = "0.1.0"
+no-std = true
 
-[lib]
+[[lib]]
 path = "package.nest"

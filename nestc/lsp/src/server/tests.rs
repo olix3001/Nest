@@ -292,6 +292,7 @@ fn a_workspace_file_is_analyzed_as_its_target() {
             name: "app".to_string(),
             dir: dir.0.clone(),
             targets: vec![Target {
+                name: "app".to_string(),
                 entry: file.clone(),
                 lib: false,
                 args: vec![
@@ -1023,6 +1024,7 @@ fn saving_with_the_same_metadata_analyzes_nothing_again() {
             name: "app".to_string(),
             dir: dir.0.clone(),
             targets: vec![Target {
+                name: "app".to_string(),
                 entry: main.clone(),
                 lib: false,
                 args: vec![main.display().to_string()],

@@ -9933,6 +9933,79 @@ fn std_sys_is_not_reachable_from_outside() {
     assert!(session.has_errors(), "`<std/os/sys>` resolved");
 }
 
+/// A program on disk, analyzed with `--no-std`.
+fn analyze_no_std(name: &str, src: &str) -> Session {
+    let dir = std::env::temp_dir().join(format!("nestc-no-std-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let main = dir.join("main.nest");
+    std::fs::write(&main, src).expect("the entry file");
+    let mut session = Session::new();
+    session.options.no_std = true;
+    let file = session
+        .load_entry(&main.to_string_lossy())
+        .expect("entry loads");
+    analyze(&mut session, file);
+    session
+}
+
+/// `--no-std` is a promise that nothing imports `std`, and an import of it is
+/// the one thing it refuses.
+#[test]
+fn no_std_refuses_std() {
+    let session = analyze_no_std("refused", "io :: import <std/io>\nmain :: func () { }\n");
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("built with `--no-std`")),
+        "{:#?}",
+        session.diagnostics
+    );
+}
+
+/// The shipped `core`, whole, under `--no-std`: `core` is what a program
+/// without `std` is built on, so none of it may reach for `std`.
+#[test]
+fn core_builds_without_std() {
+    let session = analyze_no_std(
+        "core",
+        "fmt :: import <core/fmt>\niter :: import <core/iter>\nmem :: import <core/mem>\n\
+         main :: func () -> i32 { return 0 }\n",
+    );
+    assert!(!session.has_errors(), "{:#?}", session.diagnostics);
+    // And with nothing of `std` read on the way.
+    assert!(
+        !session
+            .sources
+            .files()
+            .any(|f| f.name.contains("packages/std/")),
+        "a `std` file was read"
+    );
+}
+
+/// `std` is built on `core`, so `core` importing it back is refused whatever
+/// the build says — with `std` available or not.
+#[test]
+fn core_cannot_import_std() {
+    let loader = MemLoader::new()
+        .with("main", "main :: func () { }\n")
+        .with("fakecore", "io :: import <std>\n")
+        .with("fakestd", "@public x :: func () { }\n");
+    let mut session = Session::with_loader(Box::new(loader));
+    session.register_package("core", "fakecore");
+    session.register_package("std", "fakestd");
+    let file = session.load_entry("main").unwrap();
+    analyze(&mut session, file);
+    assert!(
+        session
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("`core` cannot import `std`")),
+        "{:#?}",
+        session.diagnostics
+    );
+}
+
 /// A bare `self` is `self: Self` — in an inherent impl, a generic one, a trait
 /// impl and a trait's own declaration — and a call binds the receiver through
 /// the signature exactly as it does for the written form.

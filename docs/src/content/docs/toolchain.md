@@ -29,6 +29,7 @@ usage: nestc [options] <file.nest>
 | `--indirect <name>=<path>` | a library a dependency was compiled against: read and linked, but not importable |
 | `--obj-dir <dir>` | keep the objects a link/library is made from here, instead of a removed temp dir |
 | `--test` | build a test binary: keep the entry package's `@test` functions and run them instead of `main` |
+| `--no-std` | refuse every import of `std`: the program or package is built on `core` alone |
 | `--up-to-date` | compile nothing; exit 0 if the library at `-o` is already up to date, 1 otherwise |
 | `-C <key>=<value>` | a build setting (below) |
 | `-h`, `--help` | this |
@@ -86,16 +87,21 @@ Options:
 ## `nest.toml`
 
 Targets are explicit — nothing is inferred from which files exist. A
-package with no `[lib]` can't be depended on; one with no `[[bin]]` has
+package with no `[[lib]]` can't be depended on; one with no `[[bin]]` has
 nothing to run. Every path is relative to the manifest's directory.
 
 ```toml
 [package]
 name = "hello"
 version = "0.1.0"
+no-std = false            # optional; true builds the package on `core` alone
 
-[lib]
+[[lib]]
 path = "src/package.nest"
+
+[[lib]]
+name = "hello_extra"
+path = "src/extra/package.nest"
 
 [[bin]]
 name = "hello"
@@ -117,6 +123,22 @@ link-search = ["/opt/homebrew/lib"]
 A dependency is a `path` for now — the table is a table rather than a
 string so `version` and `git` have somewhere to go once there's a
 registry.
+
+### Libraries
+
+A package may have several `[[lib]]` targets. Each is compiled on its own and
+imported by its own name — `import <hello_extra>` — and one with no `name` is
+named after the package, which only one of them can be. Depending on a package
+makes all of its libraries importable. The libraries of one package see what
+the package depends on, not each other; its binaries see all of them. No two
+libraries in a build may share a name.
+
+### `no-std`
+
+`no-std = true` builds the package without `std`: twig passes
+`nestc --no-std`, which refuses any `import <std/...>` in it, and does not hand
+it `std` at all. `core` is built this way, and `core` can never import `std`
+whatever the build says.
 
 ## Package metadata for documentation
 

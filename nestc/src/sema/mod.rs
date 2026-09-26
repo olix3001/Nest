@@ -1285,6 +1285,22 @@ fn load_target(
         }
         RawTarget::Package(segs) => {
             let pkg = segs[0].as_str();
+            if pkg == "std" {
+                // `std` is built on `core`, so `core` importing it back is a cycle
+                // whatever the build says; and a build that promised `--no-std`
+                // has no `std` to give.
+                let why = if session.pkg_of.get(&from).is_some_and(|p| p == "core") {
+                    Some("`core` cannot import `std`: `std` is built on `core`")
+                } else if session.options.no_std {
+                    Some("`std` is not available: this is built with `--no-std`, on `core` alone")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    session.error(from, raw.span, why.to_string());
+                    return (ImportTarget::Broken, None);
+                }
+            }
             // A library that is here only because a dependency was compiled
             // against it: the package being compiled did not say it depends on
             // it, and a package imports what it depends on.

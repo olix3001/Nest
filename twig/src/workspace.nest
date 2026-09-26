@@ -14,6 +14,14 @@
 // A package may import what it depends on directly, and nothing else. What its
 // dependencies depend on is still handed to `nestc`, to be loaded and linked,
 // but as `--indirect` rather than `--extern`.
+//
+// ### Packages and libraries
+//
+// The graph is of **packages**; what `nestc` is handed is **libraries**. A
+// package may have several (`[[lib]]`), each compiled on its own and imported
+// by its own name, and depending on the package is depending on all of them. So
+// every library name in the graph is one `.nlib`, and two packages cannot both
+// have a library called `util`.
 
 fs :: import <std/fs>
 s :: import <std/text/str>
@@ -33,13 +41,31 @@ toolchain :: import "toolchain.nest"
   manifest: Manifest,
 }
 
+// One of a package's libraries: what it is imported as, and the file `nestc`
+// is given as its root.
+@public(fields: package) LibRoot :: struct {
+  name: str,
+  entry: str,
+}
+
 impl Member {
-  // The file `nestc` should be given as this package's root.
-  @public lib_root :: func (self: *Self) -> Option.<str> {
-    return self.manifest.lib.match {
-      .some(l) => .some(path.normalize(path.join(self.dir, l.path))),
-      .none => .none,
+  // The package's libraries, in the order its manifest lists them.
+  @public libs :: func (self: *Self) -> []LibRoot {
+    let mut out: Vec.<LibRoot> := collections.vec.new.<LibRoot>()
+    for l in self.manifest.libs() {
+      out.push(LibRoot {
+        name: self.manifest.lib_name(l),
+        entry: path.normalize(path.join(self.dir, l.path)),
+      })
     }
+    return out.as_slice()
+  }
+
+  // What the package's libraries are imported as.
+  @public lib_names :: func (self: *Self) -> []str {
+    let mut out: Vec.<str> := collections.vec.new.<str>()
+    for l in self.libs() { out.push(l.name) }
+    return out.as_slice()
   }
 }
 
@@ -67,10 +93,14 @@ impl Workspace {
   // The compiler reports its packages in the order they depend on each other,
   // so a shipped package depends on the ones before it, and any other package
   // depends on all of them.
+  //
+  // A `no-std` package does not depend on `std`, whatever comes before it.
   @public direct :: func (self: *Self, m: *Member) -> []str {
     let mut out: Vec.<str> := collections.vec.new.<str>()
+    const no_std: bool := m.manifest.no_std()
     for name in self.shipped {
       if name == m.name { break }
+      if no_std && name == "std" { continue }
       out.push(name)
     }
     out.extend(m.manifest.dependency_names())
@@ -94,6 +124,21 @@ impl Workspace {
       }
     }
     return manifest.sorted(out.as_slice())
+  }
+
+  // The libraries of the packages called `packages`, in that order.
+  @public libraries_of :: func (self: *Self, packages: []str) -> []str {
+    let mut out: Vec.<str> := collections.vec.new.<str>()
+    for name in packages {
+      let m: Member := self.member(name)
+      out.extend(m.lib_names())
+    }
+    return out.as_slice()
+  }
+
+  // Whether `lib` is one of the root package's own libraries.
+  @public own_library :: func (self: *Self, lib: str) -> bool {
+    return contains(self.root.lib_names(), lib)
   }
 }
 
@@ -144,9 +189,8 @@ impl Workspace {
       if m.package.name != name {
         return .err(f"`{from.name}` depends on `{name}`, but the package at `{dir}` is `{m.package.name}`")
       }
-      let has_lib: bool := m.lib.match { .some(_) => true, .none => false }
-      if has_lib == false {
-        return .err(f"`{from.name}` depends on `{name}`, which has no `[lib]`")
+      if m.libs().len() == 0 {
+        return .err(f"`{from.name}` depends on `{name}`, which has no `[[lib]]`")
       }
       all.push(member(dir, m))
     }
@@ -158,6 +202,8 @@ impl Workspace {
     all.push(shipped(p).?)
     names.push(p.name)
   }
+
+  unique_libraries(all.as_slice()).?
 
   let unordered: []Member := all.as_slice()[1..<all.len()]
   let ws: Workspace := Workspace { root: root, deps: unordered, shipped: names.as_slice() }
@@ -202,6 +248,25 @@ shipped :: func (p: Shipped) -> Result.<Member, str> {
   return .ok(member(dir, m))
 }
 
+// Every library name is one `.nlib` and one `import <name>`, so no two
+// libraries in the graph may share one.
+unique_libraries :: func (members: []Member) -> Result.<void, str> {
+  let mut seen: Vec.<str> := collections.vec.new.<str>()
+  let mut owner: Vec.<str> := collections.vec.new.<str>()
+  for m in members {
+    for lib in m.lib_names() {
+      for i in 0..<seen.len() {
+        if seen.get(i).! == lib {
+          return .err(f"two libraries are named `{lib}`: one in `{owner.get(i).!}`, one in `{m.name}`")
+        }
+      }
+      seen.push(lib)
+      owner.push(m.name)
+    }
+  }
+  return .ok(())
+}
+
 member :: func (dir: str, m: Manifest) -> Member {
   return Member { name: m.package.name, dir: dir, manifest: m }
 }
@@ -231,8 +296,8 @@ contains :: func (names: []str, name: str) -> bool {
             name: name,
             dir: f"/w/{name}",
             manifest: Manifest {
-                package: manifest.Package { name: name, version: "0.1.0" },
-                lib: .some(manifest.Lib { path: "src/package.nest" }),
+                package: manifest.Package { name: name, version: "0.1.0", no_std: .none },
+                lib: .some(.{ manifest.Lib { name: .none, path: "src/package.nest" } }),
                 bin: .none,
                 dependencies: .some(d),
                 profile: .none,
@@ -282,6 +347,39 @@ contains :: func (names: []str, name: str) -> bool {
         assert(rest[0] == "tiny")
         // With `tiny` named directly there is nothing left over.
         assert(ws.indirect(.{ "core", "std", "tiny", "util" }).len() == 0)
+    }
+
+    // A `no-std` package sees `core` and not `std`.
+    @test
+    a_no_std_package_does_not_depend_on_std :: func () {
+        let ws: Workspace := graph()
+        let mut tiny: Member := ws.member("tiny")
+        tiny.manifest.package.no_std = .some(true)
+        let direct: []str := ws.direct(&tiny)
+        assert(direct.len() == 1)
+        assert(direct[0] == "core")
+    }
+
+    // Depending on a package is depending on every library it has.
+    @test
+    a_package_s_libraries_are_all_imported :: func () {
+        let mut ws: Workspace := graph()
+        let mut util: Member := ws.member("util")
+        util.manifest.lib = .some(.{
+            manifest.Lib { name: .none, path: "src/package.nest" },
+            manifest.Lib { name: .some("util_extra"), path: "src/extra/package.nest" },
+        })
+        ws.deps = .{ ws.deps[0], ws.deps[1], ws.deps[2], util }
+        let libs: []str := ws.libraries_of(.{ "tiny", "util" })
+        assert(libs.len() == 3)
+        assert(libs[1] == "util")
+        assert(libs[2] == "util_extra")
+        assert(util.libs()[1].entry == "/w/util/src/extra/package.nest")
+        assert(unique_libraries(.{ ws.member("tiny"), util }).match { .ok(_) => true, .err(_) => false })
+        let mut clash: Member := ws.member("tiny")
+        clash.manifest.lib = .some(.{ manifest.Lib { name: .some("util_extra"), path: "x.nest" } })
+        assert(unique_libraries(.{ clash, util }).match { .ok(_) => false, .err(_) => true },
+               "two packages cannot both have a library called `util_extra`")
     }
 
     @test

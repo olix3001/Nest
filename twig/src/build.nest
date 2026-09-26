@@ -10,13 +10,14 @@
 //
 // ### One run per package
 //
-// Every package with a `[lib]`, `core` and `std` included, is compiled once, on
-// its own, into a `.nlib`, after the packages it depends on and against their
-// `.nlib`s — never their source. So what a package may import is exactly what
-// its command line gives it as `--extern`.
+// Every library, `core` and `std` included, is compiled once, on its own, into
+// a `.nlib`, after the packages it depends on and against their `.nlib`s — never
+// their source. So what a package may import is exactly what its command line
+// gives it as `--extern`. A package with several `[[lib]]` entries is several
+// such runs, one per library, each named by the library.
 //
-//     build/<profile>/deps/<name>.nlib    a dependency
-//     build/<profile>/<name>.nlib         the root's own `[lib]`
+//     build/<profile>/deps/<name>.nlib    a dependency's library
+//     build/<profile>/<name>.nlib         one of the root's own libraries
 //     build/<profile>/<bin>               a binary
 //     build/<profile>/obj/lib/<name>/     the objects a library is made of
 //     build/<profile>/obj/bin/<bin>/      the objects a binary was linked from,
@@ -37,7 +38,7 @@ path :: import <std/fs/path>
 strs :: import <std/text/str>
 { Bin, Build, Manifest, ProfileSettings } :: import "manifest.nest"
 manifest :: import "manifest.nest"
-{ Workspace, Member } :: import "workspace.nest"
+{ Workspace, Member, LibRoot } :: import "workspace.nest"
 toolchain :: import "toolchain.nest"
 term :: import "term.nest"
 string :: import <std/text/string>
@@ -100,9 +101,10 @@ string :: import <std/text/string>
 
 // What one target compiles from, and to.
 @public(fields: package) Target :: struct {
-  // What the output is called: the binary's name, or the package's for a
-  // library.
+  // What the output is called: the binary's name, or the library's.
   name: str,
+  // The package the target is one of.
+  package: str,
   entry: str,
   lib: bool,
   // A **test binary**: the same entry as the target it is made from, compiled
@@ -116,11 +118,8 @@ string :: import <std/text/string>
 // dependencies', then the root's own.
 @public libraries :: func (ws: *Workspace) -> []Target {
   let mut out: Vec.<Target> := collections.vec.new.<Target>()
-  for d in ws.deps { out.push(library(&d)) }
-  ws.root.lib_root().match {
-    .some(_) => out.push(library(&ws.root)),
-    .none => (),
-  }
+  for d in ws.deps { out.extend(package_libraries(&d)) }
+  out.extend(package_libraries(&ws.root))
   return out.as_slice()
 }
 
@@ -129,38 +128,45 @@ string :: import <std/text/string>
   let root: *Member := &ws.root
   let mut out: Vec.<Target> := collections.vec.new.<Target>()
   for b in root.manifest.bins() {
-    out.push(Target { name: b.name, entry: path.normalize(path.join(root.dir, b.path)), lib: false, test: false })
+    out.push(Target { name: b.name, package: root.name, entry: path.normalize(path.join(root.dir, b.path)), lib: false, test: false })
   }
   return out.as_slice()
 }
 
-library :: func (m: *Member) -> Target {
-  return Target { name: m.name, entry: m.lib_root().!, lib: true, test: false }
+// The libraries of `m`, in its manifest's order.
+package_libraries :: func (m: *Member) -> []Target {
+  let mut out: Vec.<Target> := collections.vec.new.<Target>()
+  for l in m.libs() {
+    out.push(Target { name: l.name, package: m.name, entry: l.entry, lib: true, test: false })
+  }
+  return out.as_slice()
 }
 
-// The root package's test binary: its library if it has one, and its first
-// binary if it does not.
+// The root package's test binaries: one per library, and its first binary if
+// it has no library.
 //
-// One target rather than one per binary, because a package's tests are the
-// package's: they sit beside the code they test, and which of several `[[bin]]`
-// entries reaches a given file is not a question anyone writing a test is
-// asking. A package with neither a `[lib]` nor a `[[bin]]` is already refused by
-// the manifest check.
-@public test_target :: func (ws: *Workspace) -> Result.<Target, str> {
+// One per library because each is compiled on its own, and a test sits beside
+// the code it tests. Not one per binary: which of several `[[bin]]` entries
+// reaches a given file is not a question anyone writing a test is asking. A
+// package with neither a `[[lib]]` nor a `[[bin]]` is already refused by the
+// manifest check.
+@public test_targets :: func (ws: *Workspace) -> Result.<[]Target, str> {
   let root: *Member := &ws.root
-  return root.lib_root().match {
-    .some(entry) => .ok(Target { name: root.name, entry: entry, lib: true, test: true }),
-    .none => {
-      let bins: []Bin := root.manifest.bins()
-      if bins.len() == 0 { return .err(f"`{root.name}` has no targets to test") }
-      return .ok(Target {
-        name: root.name,
-        entry: path.normalize(path.join(root.dir, bins[0].path)),
-        lib: false,
-        test: true,
-      })
-    },
+  let mut out: Vec.<Target> := collections.vec.new.<Target>()
+  for l in root.libs() {
+    out.push(Target { name: l.name, package: root.name, entry: l.entry, lib: true, test: true })
   }
+  if out.len() > 0 { return .ok(out.as_slice()) }
+  let bins: []Bin := root.manifest.bins()
+  if bins.len() == 0 { return .err(f"`{root.name}` has no targets to test") }
+  out.push(Target {
+    name: root.name,
+    package: root.name,
+    entry: path.normalize(path.join(root.dir, bins[0].path)),
+    lib: false,
+    test: true,
+  })
+  return .ok(out.as_slice())
 }
 
 // The root package's integration tests: one test binary per `.nest` file
@@ -182,6 +188,7 @@ library :: func (m: *Member) -> Target {
     const stem: str := strs.slice(name, 0, name.len() - 5)
     out.push(Target {
       name: f"{root.name}-{stem}",
+      package: root.name,
       entry: path.normalize(path.join(dir, name)),
       lib: false,
       test: true,
@@ -252,10 +259,10 @@ extension :: func (e: str) -> str {
   return path.join(path.join(path.join(out_dir(ws, p), "obj"), kind), t.name)
 }
 
-// The `.nlib` of the package called `name`.
+// The `.nlib` of the library called `name`.
 library_file :: func (ws: *Workspace, p: Profile, name: str) -> str {
   let dir: str := out_dir(ws, p)
-  if name == ws.root.name { return path.join(dir, f"{name}.nlib") }
+  if ws.own_library(name) { return path.join(dir, f"{name}.nlib") }
   return path.join(path.join(dir, "deps"), f"{name}.nlib")
 }
 
@@ -273,6 +280,8 @@ library_file :: func (ws: *Workspace, p: Profile, name: str) -> str {
     args.push(f"{t.name}={t.entry}")
   }
   if t.test { args.push("--test") }
+  let m: Member := ws.member(t.package)
+  if m.manifest.no_std() { args.push("--no-std") }
   args.push("--emit")
   // A test target links a program whatever it was made from: what it produces is
   // something to run, not something to depend on.
@@ -292,18 +301,14 @@ library_file :: func (ws: *Workspace, p: Profile, name: str) -> str {
   args.push(objects(ws, p, t))
 
   // A library may import what its package depends on. A binary may import
-  // that too, and the root's own library as well, by name.
+  // that too, and the root's own libraries as well, by name. The graph is of
+  // packages; each is handed over as every library it has.
   let mut direct: Vec.<str> := collections.vec.new.<str>()
-  if t.lib == false {
-    ws.root.lib_root().match {
-      .some(_) => direct.push(ws.root.name),
-      .none => (),
-    }
-  }
-  let m: Member := if t.lib { ws.member(t.name) } else { ws.root }
-  direct.extend(ws.direct(&m))
+  if t.lib == false { direct.extend(ws.root.lib_names()) }
+  let packages: []str := ws.direct(&m)
+  direct.extend(ws.libraries_of(packages))
   for d in direct.as_slice() { library_flag(&mut args, ws, p, "--extern", d) }
-  for d in ws.indirect(direct.as_slice()) { library_flag(&mut args, ws, p, "--indirect", d) }
+  for d in ws.libraries_of(ws.indirect(packages)) { library_flag(&mut args, ws, p, "--indirect", d) }
 
   setting(&mut args, f"profile={p.name}")
   setting(&mut args, f"overflow={p.overflow}")
@@ -319,11 +324,11 @@ library_file :: func (ws: *Workspace, p: Profile, name: str) -> str {
   return Command { program: toolchain.nestc(), args: args.as_slice() }
 }
 
-// Whether `t` is a target of the **root** package: one of its binaries, or its
-// own library. A dependency is compiled the way its own package says, and
-// nothing a build of this package passes reaches it.
+// Whether `t` is a target of the **root** package: one of its binaries, or one
+// of its own libraries. A dependency is compiled the way its own package says,
+// and nothing a build of this package passes reaches it.
 own :: func (ws: *Workspace, t: Target) -> bool {
-  return t.lib == false || t.name == ws.root.name
+  return t.package == ws.root.name
 }
 
 // The root package's own additions to a command: its `[build]` section, and
@@ -434,8 +439,8 @@ tests :: #when(test) namespace {
         let mut d: collections.HashMap.<str, manifest.Dependency> :=
             collections.hash_map.new.<str, manifest.Dependency>()
         for n in deps { d.insert(n, manifest.Dependency { path: .some(f"../{n}") }) }
-        let l: Option.<manifest.Lib> := if lib {
-            .some(manifest.Lib { path: "src/package.nest" })
+        let l: Option.<[]manifest.Lib> := if lib {
+            .some(.{ manifest.Lib { name: .none, path: "src/package.nest" } })
         } else {
             .none
         }
@@ -448,7 +453,7 @@ tests :: #when(test) namespace {
             name: name,
             dir: f"/w/{name}",
             manifest: Manifest {
-                package: manifest.Package { name: name, version: "0.1.0" },
+                package: manifest.Package { name: name, version: "0.1.0", no_std: .none },
                 lib: l,
                 bin: b,
                 dependencies: .some(d),
@@ -504,11 +509,11 @@ tests :: #when(test) namespace {
     }
 
     binary :: func (ws: *Workspace) -> Target {
-        return Target { name: "app", entry: "/w/app/src/main.nest", lib: false, test: false }
+        return Target { name: "app", package: "app", entry: "/w/app/src/main.nest", lib: false, test: false }
     }
 
     library :: func (ws: *Workspace, name: str) -> Target {
-        return Target { name: name, entry: f"/w/{name}/src/package.nest", lib: true, test: false }
+        return Target { name: name, package: name, entry: f"/w/{name}/src/package.nest", lib: true, test: false }
     }
 
     // What a package may import is exactly what its command line gives it as
@@ -528,6 +533,54 @@ tests :: #when(test) namespace {
         let util: []str := command(&ws, p, library(&ws, "util")).args
         assert(pair(util, "--extern", f"tiny={library_file(&ws, p, "tiny")}"))
         assert(has(util, f"app={library_file(&ws, p, "app")}") == false)
+    }
+
+    // A package with two libraries hands both to what depends on it, and each
+    // is compiled under its own name, into its own `.nlib`.
+    @test
+    every_library_of_a_dependency_is_an_extern :: func () {
+        let mut ws: Workspace := workspace(.none)
+        let mut util: Member := ws.member("util")
+        util.manifest.lib = .some(.{
+            manifest.Lib { name: .none, path: "src/package.nest" },
+            manifest.Lib { name: .some("util_extra"), path: "src/extra/package.nest" },
+        })
+        ws.deps = .{ ws.deps[0], ws.deps[1], ws.deps[2], util }
+        let p: Profile := profile()
+
+        let app: []str := command(&ws, p, binary(&ws)).args
+        assert(pair(app, "--extern", f"util={library_file(&ws, p, "util")}"))
+        assert(pair(app, "--extern", f"util_extra={library_file(&ws, p, "util_extra")}"))
+        assert(library_file(&ws, p, "util_extra") == "/w/app/build/debug/deps/util_extra.nlib")
+
+        let libs: []Target := libraries(&ws)
+        let extra: Target := libs[libs.len() - 1]
+        assert(extra.name == "util_extra")
+        assert(extra.package == "util")
+        let args: []str := command(&ws, p, extra).args
+        assert(pair(args, "--package", "util_extra=/w/util/src/extra/package.nest"))
+        assert(pair(args, "--extern", f"tiny={library_file(&ws, p, "tiny")}"),
+               "it sees what its package depends on")
+        assert(has(args, f"util={library_file(&ws, p, "util")}") == false,
+               "and not the package's other library")
+    }
+
+    // `no-std = true` reaches the compiler as `--no-std`, and `std` is not
+    // handed over at all.
+    @test
+    a_no_std_package_is_compiled_with_no_std :: func () {
+        let mut ws: Workspace := workspace(.none)
+        let mut tiny: Member := ws.member("tiny")
+        tiny.manifest.package.no_std = .some(true)
+        ws.deps = .{ ws.deps[0], ws.deps[1], tiny, ws.deps[3] }
+        let p: Profile := profile()
+        let args: []str := command(&ws, p, library(&ws, "tiny")).args
+        assert(has(args, "--no-std"))
+        assert(pair(args, "--extern", f"core={library_file(&ws, p, "core")}"))
+        assert(has(args, f"std={library_file(&ws, p, "std")}") == false)
+
+        let util: []str := command(&ws, p, library(&ws, "util")).args
+        assert(has(util, "--no-std") == false, "only the package that said so")
     }
 
     // A library is a `.nlib` to compile against; a binary is a program.

@@ -273,6 +273,13 @@ pub struct Options {
     /// `@public` of its own — would be deleted before they ever ask for it. So
     /// a library internalizes nothing.
     pub library: bool,
+    /// `--no-std`: the package being compiled may not import `std`.
+    ///
+    /// A flag rather than a `-C` setting for the reason `test` is one: it is a
+    /// fact about *what is compiled*, not how. It only refuses — a program that
+    /// imports no `std` compiles to the same thing with or without it — so it
+    /// is a promise the build checks rather than a setting that changes output.
+    pub no_std: bool,
     /// How hard the backend optimizes; see [`OptLevel`].
     pub opt_level: OptLevel,
     /// The processor the code may assume, by the backend's name for it:
@@ -292,6 +299,7 @@ impl Default for Options {
             entry: EntryMode::default(),
             test: false,
             library: false,
+            no_std: false,
             opt_level: OptLevel::default(),
             target_cpu: "generic",
         }

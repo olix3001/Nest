@@ -3,9 +3,14 @@
 //     [package]
 //     name = "hello"
 //     version = "0.1.0"
+//     no-std = true            # optional: nothing here imports `std`
 //
-//     [lib]
+//     [[lib]]
 //     path = "src/package.nest"
+//
+//     [[lib]]
+//     name = "hello_extra"
+//     path = "src/extra/package.nest"
 //
 //     [[bin]]
 //     name = "hello"
@@ -24,8 +29,14 @@
 //     link-search = ["/opt/homebrew/lib"]
 //
 // **Targets are explicit.** Nothing is inferred from which files exist: a
-// package with no `[lib]` cannot be depended on, and one with no `[[bin]]` has
+// package with no `[[lib]]` cannot be depended on, and one with no `[[bin]]` has
 // nothing to run. Every path is relative to the directory the manifest is in.
+//
+// **A package may have several libraries.** Each is imported by its own name —
+// `import <hello_extra>` — and a library with no `name` is named after the
+// package, which only one of them can be. Depending on a package makes all of
+// its libraries importable. The libraries of one package see what the package
+// depends on, and not each other.
 //
 // A dependency is a `path` for now. The table is a table rather than a string so
 // that `version` and `git` have somewhere to go when there is a registry.
@@ -42,7 +53,7 @@ path :: import <std/fs/path>
 
 @public(fields: package) Manifest :: struct {
   package: Package,
-  lib: Option.<Lib>,
+  lib: Option.<[]Lib>,
   bin: Option.<[]Bin>,
   dependencies: Option.<HashMap.<str, Dependency>>,
   profile: Option.<Profiles>,
@@ -52,9 +63,14 @@ path :: import <std/fs/path>
 @public(fields: package) Package :: struct {
   name: str,
   version: str,
+  // `no-std = true`: the package is built on `core` alone, and `nestc --no-std`
+  // refuses any import of `std` in it.
+  @rename(name: "no-std") no_std: Option.<bool>,
 }
 
 @public(fields: package) Lib :: struct {
+  // What the library is imported as; the package's name when left out.
+  name: Option.<str>,
   path: str,
 }
 
@@ -105,6 +121,20 @@ path :: import <std/fs/path>
 impl Manifest {
   @public bins :: func (self: *Self) -> []Bin {
     return self.bin.match { .some(b) => b, .none => cast.<[]Bin>(make.<[]Bin>(0)) }
+  }
+
+  @public libs :: func (self: *Self) -> []Lib {
+    return self.lib.match { .some(l) => l, .none => cast.<[]Lib>(make.<[]Lib>(0)) }
+  }
+
+  // What the library `l` is imported as.
+  @public lib_name :: func (self: *Self, l: Lib) -> str {
+    return l.name.match { .some(n) => n, .none => self.package.name }
+  }
+
+  // Whether the package is built without `std`.
+  @public no_std :: func (self: *Self) -> bool {
+    return self.package.no_std.match { .some(b) => b, .none => false }
   }
 
   // The dependency names, sorted, so that everything built from them comes out
@@ -166,9 +196,23 @@ impl Manifest {
 check :: func (m: *Manifest) -> Result.<void, str> {
   valid_name(m.package.name).?
   let bins: []Bin := m.bins()
-  let has_lib: bool := m.lib.match { .some(_) => true, .none => false }
-  if has_lib == false && bins.len() == 0 {
-    return .err("the package has no targets: add a `[lib]` or a `[[bin]]`")
+  let libs: []Lib := m.libs()
+  if libs.len() == 0 && bins.len() == 0 {
+    return .err("the package has no targets: add a `[[lib]]` or a `[[bin]]`")
+  }
+  for i in 0..<libs.len() {
+    const name: str := m.lib_name(libs[i])
+    valid_name(name).?
+    if name == "std" || name == "core" {
+      if name != m.package.name {
+        return .err(f"a library cannot be named `{name}`, which ships with the compiler")
+      }
+    }
+    for j in 0..<i {
+      if m.lib_name(libs[j]) == name {
+        return .err(f"two libraries are named `{name}`; a library with no `name` is named after the package")
+      }
+    }
   }
   for i in 0..<bins.len() {
     valid_name(bins[i].name).?
@@ -277,7 +321,7 @@ before :: func (a: str, b: str) -> bool {
 tests :: #when(test) namespace {
     empty :: func (name: str) -> Manifest {
         return Manifest {
-            package: Package { name: name, version: "0.1.0" },
+            package: Package { name: name, version: "0.1.0", no_std: .none },
             lib: .none,
             bin: .none,
             dependencies: .none,
@@ -309,9 +353,41 @@ tests :: #when(test) namespace {
     // What decoding cannot say, and `check` does.
     @test
     a_package_needs_a_target :: func () {
-        assert(refused(&empty("app")), "no `[lib]` and no `[[bin]]`")
+        assert(refused(&empty("app")), "no `[[lib]]` and no `[[bin]]`")
         let ok: Manifest := with_bins("app", .{ Bin { name: "app", path: "src/main.nest" } })
         assert(refused(&ok) == false)
+    }
+
+    @test
+    two_libraries_cannot_share_a_name :: func () {
+        let mut m: Manifest := empty("util")
+        m.lib = .some(.{ Lib { name: .none, path: "src/package.nest" } })
+        assert(refused(&m) == false)
+        m.lib = .some(.{
+            Lib { name: .none, path: "src/package.nest" },
+            Lib { name: .some("util_extra"), path: "src/extra.nest" },
+        })
+        assert(refused(&m) == false, "one unnamed library, and one named")
+        m.lib = .some(.{
+            Lib { name: .none, path: "src/package.nest" },
+            Lib { name: .none, path: "src/other.nest" },
+        })
+        assert(refused(&m), "two libraries named after the package")
+        m.lib = .some(.{
+            Lib { name: .none, path: "src/package.nest" },
+            Lib { name: .some("util"), path: "src/other.nest" },
+        })
+        assert(refused(&m), "a name that is the package's is taken by the unnamed one")
+        m.lib = .some(.{ Lib { name: .some("std"), path: "src/package.nest" } })
+        assert(refused(&m), "`std` ships with the compiler")
+    }
+
+    @test
+    a_library_is_named_after_the_package_unless_it_says :: func () {
+        let m: Manifest := empty("util")
+        assert(m.lib_name(Lib { name: .none, path: "a.nest" }) == "util")
+        assert(m.lib_name(Lib { name: .some("extra"), path: "a.nest" }) == "extra")
+        assert(m.no_std() == false, "`no-std` left out is `std` available")
     }
 
     @test

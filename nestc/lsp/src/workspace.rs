@@ -33,6 +33,8 @@ pub struct Package {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Target {
+    /// The binary's name, or what the library is imported as.
+    pub name: String,
     pub entry: PathBuf,
     pub lib: bool,
     pub args: Vec<String>,
@@ -101,20 +103,34 @@ impl Twig {
 }
 
 /// The command lines that may compile `file`, a file of the root package, the
-/// likeliest first: a binary it is the root of, then the package's library, then
-/// the other binaries.
+/// likeliest first: a binary it is the root of, then the package's libraries —
+/// the one whose directory holds `file` most closely first — then the other
+/// binaries.
 pub fn candidates(meta: &Metadata, file: &Path) -> Vec<Vec<String>> {
     let Some(root) = meta.packages.iter().find(|p| p.dir == meta.root) else {
         return Vec::new();
     };
-    let lib = root.targets.iter().find(|t| t.lib);
+    let libs: Vec<&Target> = root.targets.iter().filter(|t| t.lib).collect();
     let bins = || root.targets.iter().filter(|t| !t.lib);
-    let own = |t: &Target| match lib {
-        Some(lib) if !t.lib => from_source(&t.args, &root.name, &lib.entry),
-        _ => t.args.clone(),
+    // A binary reads the package's own libraries from source, so that an edit
+    // to one is seen without a build.
+    let own = |t: &Target| {
+        if t.lib {
+            return t.args.clone();
+        }
+        libs.iter()
+            .fold(t.args.clone(), |args, lib| from_source(&args, &lib.name, &lib.entry))
     };
+    // How deep the directory of `t` that holds `file` is: the library with the
+    // deepest one is the likeliest owner, and one that does not hold it is last.
+    let depth = |t: &Target| match t.entry.parent() {
+        Some(dir) if file.starts_with(dir) => dir.components().count(),
+        _ => 0,
+    };
+    let mut ranked = libs.clone();
+    ranked.sort_by_key(|t| std::cmp::Reverse(depth(t)));
     let mut out: Vec<Vec<String>> = bins().filter(|t| t.entry == file).map(own).collect();
-    out.extend(lib.map(own));
+    out.extend(ranked.iter().map(|t| own(t)));
     out.extend(bins().filter(|t| t.entry != file).map(own));
     out
 }
@@ -147,7 +163,13 @@ mod tests {
     }
 
     fn target(entry: &str, lib: bool, args: &[&str]) -> Target {
+        let name = if lib { "app" } else { entry.rsplit('/').next().unwrap() };
+        named(name, entry, lib, args)
+    }
+
+    fn named(name: &str, entry: &str, lib: bool, args: &[&str]) -> Target {
         Target {
+            name: name.to_string(),
             entry: PathBuf::from(entry),
             lib,
             args: strings(args),
@@ -206,6 +228,53 @@ mod tests {
                 ]),
                 strings(&["/app/src/a.nest", "--package", "app=/app/src/lib.nest"]),
             ]
+        );
+    }
+
+    /// With several libraries, a binary reads each from source, and the one
+    /// whose directory holds the file comes before the others.
+    #[test]
+    fn every_own_library_is_read_from_source() {
+        let meta = Metadata {
+            root: PathBuf::from("/app"),
+            packages: vec![Package {
+                name: "app".to_string(),
+                dir: PathBuf::from("/app"),
+                targets: vec![
+                    named("app", "/app/src/package.nest", true, &["/app/src/package.nest"]),
+                    named(
+                        "app_extra",
+                        "/app/src/extra/package.nest",
+                        true,
+                        &["/app/src/extra/package.nest"],
+                    ),
+                    named(
+                        "app",
+                        "/app/src/main.nest",
+                        false,
+                        &[
+                            "/app/src/main.nest",
+                            "--extern",
+                            "app=/app/build/debug/app.nlib",
+                            "--extern",
+                            "app_extra=/app/build/debug/app_extra.nlib",
+                        ],
+                    ),
+                ],
+            }],
+        };
+        let found = candidates(&meta, Path::new("/app/src/extra/more.nest"));
+        assert_eq!(found[0], strings(&["/app/src/extra/package.nest"]));
+        assert_eq!(found[1], strings(&["/app/src/package.nest"]));
+        assert_eq!(
+            found[2],
+            strings(&[
+                "/app/src/main.nest",
+                "--package",
+                "app=/app/src/package.nest",
+                "--package",
+                "app_extra=/app/src/extra/package.nest",
+            ])
         );
     }
 }

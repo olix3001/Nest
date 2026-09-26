@@ -308,23 +308,29 @@ run_test :: func (o: *Options) -> Result.<i32, str> {
   p.nestc_args = o.nestc_args.as_slice()
   p.verbose = o.verbose
   p.build_dir = build_dir(o).?
-  let t: Target := build.test_target(&ws).?
+  let units: []Target := build.test_targets(&ws).?
   let integration: []Target := build.integration_targets(&ws).?
-  // The integration tests import the package's library, so it is compiled
-  // too when there are any.
+  // The integration tests import the package's libraries, so they are
+  // compiled too when there are any.
   let libs: []Target := plan(&ws, p, integration.len() > 0).?
-  let total: usize := libs.len() + 1 + integration.len()
+  let total: usize := libs.len() + units.len() + integration.len()
   let mut n: usize := compile_each(&ws, p, libs, 0, total).?
-  n = n + 1
-  compiling(&ws.root, n, total)
-  build.compile(&ws, p, t).?
+  for t in units {
+    n = n + 1
+    compiling(&ws.root, n, total)
+    build.compile(&ws, p, t).?
+  }
   for it in integration {
     n = n + 1
     compiling(&ws.root, n, total)
     build.compile(&ws, p, it).?
   }
 
-  let mut worst: i32 := run_one(&ws, p, t, o.rest).?
+  let mut worst: i32 := 0
+  for t in units {
+    const code: i32 := run_one(&ws, p, t, o.rest).?
+    if worst == 0 { worst = code }
+  }
   for it in integration {
     const code: i32 := run_one(&ws, p, it, o.rest).?
     if worst == 0 { worst = code }
@@ -346,7 +352,7 @@ run_one :: func (ws: *Workspace, p: Profile, t: Target, args: []str) -> Result.<
 // Every library that is out of date, in order, then `bins`.
 compile_all :: func (ws: *Workspace, p: Profile, bins: []Target) -> Result.<void, str> {
   let libs: []Target := plan(ws, p, true).?
-  let root_done: bool := names(libs, ws.root.name)
+  let root_done: bool := of_package(libs, ws.root.name)
   // What the counter counts is the lines this run will print: one per library
   // it compiles, and one for the root package when a binary is built from it.
   let extra: usize := if bins.len() > 0 && root_done == false { 1 } else { 0 }
@@ -370,7 +376,7 @@ emit_only :: func (ws: *Workspace, p: Profile, bin: Option.<str>) -> Result.<i32
   compile_deps(ws, p).?
   let mut targets: Vec.<Target> := collections.vec.new.<Target>()
   for t in build.libraries(ws) {
-    if t.name == ws.root.name && bin.match { .some(_) => false, .none => true } { targets.push(t) }
+    if t.package == ws.root.name && bin.match { .some(_) => false, .none => true } { targets.push(t) }
   }
   if targets.len() == 0 {
     let all: []Target := build.binaries(ws)
@@ -393,7 +399,7 @@ compile_each :: func (ws: *Workspace, p: Profile, targets: []Target, from: usize
   let mut n: usize := from
   for t in targets {
     n = n + 1
-    let m: Member := ws.member(t.name)
+    let m: Member := ws.member(t.package)
     compiling(&m, n, total)
     build.compile(ws, p, t).?
   }
@@ -413,14 +419,16 @@ plan :: func (ws: *Workspace, p: Profile, with_root: bool) -> Result.<[]Target, 
   let mut out: Vec.<Target> := collections.vec.new.<Target>()
   let mut again: Vec.<str> := collections.vec.new.<str>()
   for t in build.libraries(ws) {
-    if with_root == false && t.name == ws.root.name { continue }
-    let m: Member := ws.member(t.name)
+    if with_root == false && t.package == ws.root.name { continue }
+    let m: Member := ws.member(t.package)
     // A dump is written when the root's library is compiled, so asking for one
     // compiles it.
-    let dumps: bool := p.emit.len() > 0 && t.name == ws.root.name
+    let dumps: bool := p.emit.len() > 0 && t.package == ws.root.name
     let after: bool := depends_on_any(ws, &m, again.as_slice())
     if dumps == false && after == false && build.fresh(ws, p, t).? { continue }
-    again.push(t.name)
+    // What is compiled again is a *library*; what depends on it is its
+    // package, so that is what the rest of the plan asks about.
+    again.push(t.package)
     out.push(t)
   }
   return .ok(out.as_slice())
@@ -436,10 +444,10 @@ depends_on_any :: func (ws: *Workspace, m: *Member, names: []str) -> bool {
   return false
 }
 
-// Whether any of `targets` is called `name`.
-names :: func (targets: []Target, name: str) -> bool {
+// Whether any of `targets` is one of the package `name`'s.
+of_package :: func (targets: []Target, name: str) -> bool {
   for t in targets {
-    if t.name == name { return true }
+    if t.package == name { return true }
   }
   return false
 }
@@ -498,12 +506,12 @@ tests :: #when(test) namespace {
     }
 
     @test
-    a_target_is_found_in_a_plan_by_name :: func () {
+    a_target_is_found_in_a_plan_by_package :: func () {
         let libs: []Target := .{
-            Target { name: "core", entry: "/w/core/src/package.nest", lib: true, test: false },
-            Target { name: "util", entry: "/w/util/src/package.nest", lib: true, test: false },
+            Target { name: "core", package: "core", entry: "/w/core/src/package.nest", lib: true, test: false },
+            Target { name: "util_extra", package: "util", entry: "/w/util/src/extra.nest", lib: true, test: false },
         }
-        assert(names(libs, "util"))
-        assert(names(libs, "app") == false, "the root's library is not being compiled")
+        assert(of_package(libs, "util"), "a library is found by its package, not its own name")
+        assert(of_package(libs, "app") == false, "the root's library is not being compiled")
     }
 }
