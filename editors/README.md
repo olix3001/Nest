@@ -3,6 +3,10 @@
 - `tree-sitter-nest/` — the tree-sitter grammar.
 - `zed/` — the Zed extension, which builds that grammar and starts the language
   server (`nestc/lsp`).
+- `vscode/` — the VS Code extension (experimental): a TextMate grammar and a
+  client for the same language server.
+
+The docs site's Extensions section says how to run each in development mode.
 
 ## Changing the grammar
 
@@ -22,6 +26,23 @@ npx tree-sitter parse --quiet --stat $(git -C ../.. ls-files '*.nest' | sed 's|^
 
 `queries/highlights.scm` is the source of truth. `zed/languages/nest/highlights.scm`
 is a copy of it, so copy it again after editing.
+
+VS Code does not use tree-sitter. Its grammar,
+`vscode/syntaxes/nest.tmLanguage.json`, is a copy of the docs site's
+`docs/src/nest/nest.tmLanguage.json`, which is the source of truth; copy it
+again after editing that.
+
+## Running in VS Code (experimental)
+
+```sh
+cd editors/vscode
+npm install
+code --extensionDevelopmentPath="$PWD" /path/to/a/project
+```
+
+Or open `editors/vscode` in VS Code and press F5. The settings are
+`nest.lsp.path`, `nest.lsp.twig` and `nest.lsp.nestc`, and mean what the Zed
+ones below do.
 
 ## Installing in Zed
 

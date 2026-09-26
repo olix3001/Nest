@@ -77,6 +77,13 @@ export default defineConfig({
 						{ label: 'Metadata format', slug: 'toolchain/metadata' },
 					],
 				},
+				{
+					label: 'Extensions',
+					items: [
+						{ label: 'Zed', slug: 'extensions/zed' },
+						{ label: 'VS Code', slug: 'extensions/vscode', badge: { text: 'Experimental', variant: 'caution' } },
+					],
+				},
 			],
 		}),
 	],

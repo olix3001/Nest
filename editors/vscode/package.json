@@ -1,0 +1,83 @@
+{
+    "name": "nest",
+    "displayName": "Nest (experimental)",
+    "description": "Experimental Nest support: syntax highlighting, and diagnostics, hover, go-to-definition and completion from its language server.",
+    "version": "0.1.0",
+    "publisher": "olix3001",
+    "preview": true,
+    "license": "AGPL-3.0-only",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/olix3001/Nest",
+        "directory": "editors/vscode"
+    },
+    "engines": {
+        "vscode": "^1.91.0"
+    },
+    "categories": [
+        "Programming Languages"
+    ],
+    "main": "./extension.js",
+    "activationEvents": [],
+    "contributes": {
+        "languages": [
+            {
+                "id": "nest",
+                "aliases": [
+                    "Nest",
+                    "nest"
+                ],
+                "extensions": [
+                    ".nest"
+                ],
+                "configuration": "./language-configuration.json"
+            }
+        ],
+        "grammars": [
+            {
+                "language": "nest",
+                "scopeName": "source.nest",
+                "path": "./syntaxes/nest.tmLanguage.json"
+            }
+        ],
+        "configuration": {
+            "title": "Nest",
+            "properties": {
+                "nest.lsp.path": {
+                    "type": "string",
+                    "default": "",
+                    "markdownDescription": "The `nest-lsp` to run. Empty: `nest-lsp` on `PATH`."
+                },
+                "nest.lsp.twig": {
+                    "type": "string",
+                    "default": "",
+                    "markdownDescription": "The `twig` the server prepares workspaces with. Empty: `NEST_TWIG`, then `twig` on `PATH`."
+                },
+                "nest.lsp.nestc": {
+                    "type": "string",
+                    "default": "",
+                    "markdownDescription": "The `nestc` twig compiles with. It must be the same build as `nest-lsp`. Empty: twig's own choice (`NESTC`, then `PATH`)."
+                },
+                "nest.trace.server": {
+                    "type": "string",
+                    "enum": [
+                        "off",
+                        "messages",
+                        "verbose"
+                    ],
+                    "default": "off",
+                    "description": "Log the messages between VS Code and the language server to the Nest output channel."
+                }
+            }
+        },
+        "commands": [
+            {
+                "command": "nest.restartServer",
+                "title": "Nest: Restart Language Server"
+            }
+        ]
+    },
+    "dependencies": {
+        "vscode-languageclient": "^10.1.2"
+    }
+}

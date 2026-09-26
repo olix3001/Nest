@@ -64,7 +64,6 @@ without rebuilding, set `NEST_CORE` or `NEST_STD` to its `package.nest`.
 
 ## Editors
 
-The Zed extension lives in `editors/zed`, with the tree-sitter grammar beside
-it in `editors/tree-sitter-nest`. `editors/README.md` says how to install it as
-a dev extension. It finds `nest-lsp`, `twig` and `nestc` on your `PATH`, or
-at paths set in Zed's settings.
+Extensions for [Zed](../extensions/zed/) and, experimentally,
+[VS Code](../extensions/vscode/) live in `editors/`. Both find `nest-lsp`,
+`twig` and `nestc` on your `PATH`, or at paths set in the editor's settings.
