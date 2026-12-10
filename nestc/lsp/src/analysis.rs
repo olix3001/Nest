@@ -222,9 +222,15 @@ mod tests {
 
     #[test]
     fn a_path_survives_a_uri() {
-        let path = PathBuf::from("/tmp/a dir/ż.nest");
+        // A path has to be absolute to have a URI, and `/tmp` is not on Windows.
+        let (path, expected) = if cfg!(windows) {
+            (r"C:\tmp\a dir\ż.nest", "file:///C:/tmp/a%20dir/%C5%BC.nest")
+        } else {
+            ("/tmp/a dir/ż.nest", "file:///tmp/a%20dir/%C5%BC.nest")
+        };
+        let path = PathBuf::from(path);
         let uri = path_to_uri(&path).unwrap();
-        assert_eq!(uri.as_str(), "file:///tmp/a%20dir/%C5%BC.nest");
+        assert_eq!(uri.as_str(), expected);
         assert_eq!(uri_to_path(&uri), Some(path));
     }
 }

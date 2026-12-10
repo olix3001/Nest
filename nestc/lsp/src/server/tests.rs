@@ -33,8 +33,15 @@ impl Scratch {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nest-lsp-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // The canonical spelling, which is the one an editor sends.
-        Scratch(dir.canonicalize().unwrap())
+        // The canonical spelling, which is the one an editor sends. On Windows
+        // that is without the `\\?\` that `canonicalize` puts in front, which
+        // no URI an editor sends comes back with.
+        let dir = dir.canonicalize().unwrap();
+        let dir = match dir.to_str().and_then(|d| d.strip_prefix(r"\\?\")) {
+            Some(plain) if cfg!(windows) => PathBuf::from(plain),
+            _ => dir,
+        };
+        Scratch(dir)
     }
 }
 
