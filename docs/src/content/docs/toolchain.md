@@ -47,6 +47,7 @@ Build settings (`-C`):
 | `runtime=<path>` | the runtime archive to link, overriding the one built beside this compiler |
 | `overflow=trap\|wrap` | what a run-time integer overflow does (default: `trap`) |
 | `opt-level=0\|1\|2\|3\|s\|z` | how hard the backend optimizes (default: `0`) |
+| `gc=precise\|none` | keep a shadow stack and static root tables for a precise collector, or not (default: `precise`); every library records it and mixing is an error |
 | `target-cpu=<name>` | the assumed processor: `generic` (default), `native`, or a backend name |
 | `pointer-width=16\|32\|64` | override the target's pointer width |
 | `os=<name>` / `arch=<name>` | override the target OS/architecture |

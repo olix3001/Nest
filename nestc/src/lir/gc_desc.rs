@@ -57,6 +57,16 @@ use super::{
     Projection, StmtKind, Ty, TypeDef, Unit,
 };
 
+/// Which root tables a build emits and names (`-C gc=precise`): its own,
+/// `_NEroots.<own>`, and — in a program — each library's.
+#[derive(Debug, Clone, Default)]
+pub struct RootTables {
+    /// The package being compiled, or empty for a program's own files.
+    pub own: String,
+    /// The libraries the program links, each of which emitted its own table.
+    pub libraries: Vec<String>,
+}
+
 /// The descriptor's `flags` bit for a `make`: the object is an array.
 pub const ARRAY: u32 = 1;
 
@@ -168,17 +178,87 @@ fn global(
 
 /// The descriptor of `ty`, as words (the module header has the format).
 pub fn encode(types: &[TypeDef], ty: &Ty, make: bool, pointer_bytes: u64) -> Vec<u32> {
-    let cx = Cx {
-        types,
-        pointer_bytes,
-    };
+    let cx = Cx::new(types, pointer_bytes);
     let size = u32::try_from(cx.size_of(ty)).unwrap_or(u32::MAX);
     let mut out = vec![size, if make { ARRAY } else { 0 }];
     cx.layout(ty, 0, &mut out, 0);
     out
 }
 
-struct Cx<'a> {
+/// Shadow-stack frame map: the descriptor of a frame's slot area at one
+/// safepoint (`docs/src/content/docs/internals/gc.md`).
+///
+/// It is a [`encode`]d descriptor in all but name — `size flags Layout` —
+/// with `size` the slot area's bytes, `flags` 0, and one set of entries per
+/// root (`ty` at byte `offset` of the slot area), so the collector scans a
+/// frame exactly as it scans an object.
+pub fn frame_map(
+    types: &[TypeDef],
+    pointer_bytes: u64,
+    size: u64,
+    roots: &[(&Ty, u64)],
+) -> Vec<u32> {
+    let cx = Cx::new(types, pointer_bytes);
+    let mut out = vec![u32::try_from(size).unwrap_or(u32::MAX), 0, 0];
+    let mut n = 0;
+    for (ty, offset) in roots {
+        n += cx.entries(ty, *offset, &mut out, 0);
+    }
+    out[2] = n;
+    out
+}
+
+/// The symbol of a compilation's static root table: `_NEroots.<package>`, with
+/// an empty name for a program's own files.
+pub fn roots_symbol(package: &str) -> String {
+    format!("_NEroots.{package}")
+}
+
+/// Emit this compilation's static root table (`_NEroots.<package>`): every
+/// `#static` it defines whose type holds a reference, as `(address,
+/// descriptor)` pairs, ended by a null pair. Emitted even when empty, because
+/// the program's list names it whatever it holds (`super::entry::define_gc`).
+pub fn static_roots(unit: &mut Unit, package: &str, pointer_bytes: u64) -> GlobalId {
+    let cx_types = unit.types.clone();
+    let cx = Cx::new(&cx_types, pointer_bytes);
+    let statics: Vec<(GlobalId, Ty)> = unit
+        .globals
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.linkage == Linkage::External && g.mutable && cx.has_refs(&g.ty, 0))
+        .map(|(i, g)| (GlobalId(i as u32), g.ty.clone()))
+        .collect();
+    let mut index = HashMap::new();
+    let mut items = Vec::with_capacity(statics.len() * 2 + 2);
+    for (id, ty) in statics {
+        let desc = global(unit, &mut index, &ty, false, pointer_bytes);
+        items.push(Constant::Global(id));
+        items.push(Constant::Global(desc));
+    }
+    items.push(Constant::Zero);
+    items.push(Constant::Zero);
+    let id = GlobalId(unit.globals.len() as u32);
+    unit.globals.push(Global {
+        name: format!("gc.roots.{package}"),
+        symbol: crate::common::symbol::Symbol::new(&roots_symbol(package)),
+        ty: Ty::Array {
+            len: items.len() as u64,
+            elem: Box::new(Ty::ptr(Ty::Int {
+                bits: 8,
+                signed: false,
+            })),
+        },
+        init: Some(Constant::Aggregate(items)),
+        mutable: false,
+        linkage: Linkage::External,
+        span: None,
+    });
+    id
+}
+
+/// The layout half of the encoding, for callers that build descriptors of
+/// their own shape (frame maps, static root tables).
+pub struct Cx<'a> {
     types: &'a [TypeDef],
     pointer_bytes: u64,
 }
@@ -187,12 +267,19 @@ struct Cx<'a> {
 /// only reaches itself through a pointer, and a descriptor never follows one.
 const DEPTH: usize = 64;
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
+    pub fn new(types: &'a [TypeDef], pointer_bytes: u64) -> Self {
+        Cx {
+            types,
+            pointer_bytes,
+        }
+    }
+
     fn def(&self, id: super::TypeId) -> Option<&TypeDef> {
         self.types.get(id.0 as usize)
     }
 
-    fn size_of(&self, ty: &Ty) -> u64 {
+    pub fn size_of(&self, ty: &Ty) -> u64 {
         match ty {
             Ty::Int { bits, .. } | Ty::Float { bits } => (*bits as u64).div_ceil(8),
             Ty::Bool => 1,
@@ -212,7 +299,7 @@ impl Cx<'_> {
     }
 
     /// `n Entry{n}` for `ty` at `base`.
-    fn layout(&self, ty: &Ty, base: u64, out: &mut Vec<u32>, depth: usize) {
+    pub fn layout(&self, ty: &Ty, base: u64, out: &mut Vec<u32>, depth: usize) {
         let at = out.len();
         out.push(0);
         let n = self.entries(ty, base, out, depth);
@@ -220,13 +307,13 @@ impl Cx<'_> {
     }
 
     /// Whether `ty` holds a reference a descriptor lists.
-    fn has_refs(&self, ty: &Ty, depth: usize) -> bool {
+    pub fn has_refs(&self, ty: &Ty, depth: usize) -> bool {
         let mut scratch = Vec::new();
         self.entries(ty, 0, &mut scratch, depth) > 0
     }
 
     /// Push the entries of `ty` at `offset`, and say how many.
-    fn entries(&self, ty: &Ty, offset: u64, out: &mut Vec<u32>, depth: usize) -> u32 {
+    pub fn entries(&self, ty: &Ty, offset: u64, out: &mut Vec<u32>, depth: usize) -> u32 {
         if depth > DEPTH {
             return 0;
         }

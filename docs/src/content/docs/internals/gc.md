@@ -3,7 +3,8 @@ title: The precise collector (design)
 description: How Nest replaces Boehm with a precise, moving collector — roots, heap layout, interior pointers, pinning for C, and the plan to build it.
 ---
 
-Status: **design; step 1b (type descriptors) implemented.** Today every program with `std` links Boehm
+Status: **design; steps 1b (type descriptors) and 1c (shadow stack, static
+root tables, `-C gc`, verification mode) implemented.** Today every program with `std` links Boehm
 (conservative, non-moving) and Windows links a stand-in that never collects
 (`NEST_NO_GC` in `nestc/runtime/nest_runtime.c`). This page is what replaces
 both, and the order to build it in.
@@ -36,8 +37,13 @@ today), concurrent or incremental marking, finalizers.
   vtable pointer), a slice / `str` (`{ptr, len}`), a `dyn`, and any aggregate
   holding one, enums included when a variant does. A `c.ptr.<T>` is
   `struct { addr: usize }` and is deliberately **not** a root.
-- **Codegen emits nothing** for safepoints (`nestc/src/codegen/llvm/unit.rs`,
-  header). There are no statepoints and no `gcroot`s anywhere.
+- **The shadow stack (step 1c).** Under `-C gc=precise` (the default),
+  `safepoint.rs` gives each function holding a root across a call a
+  `GcFrame` (register vs memory roots), and `nestc/src/codegen/llvm/roots.rs`
+  lowers it as described below. Each build emits its static root table, and a
+  program defines `nest_gc_top` and the table list `_NEroots`. Boehm and the
+  no-GC stand-in ignore all of it; `NEST_GC_VERIFY=1` makes the runtime walk
+  and check it at every allocation.
 - **Type descriptors (step 1b).** Every `new` / `make` passes the allocated
   type's descriptor to the `#lang("global_allocator")` (`core/mem/alloc.nest`,
   `alloc(desc, size, align)`); `nestc/src/lir/gc_desc.rs` builds them. Boehm
@@ -114,6 +120,18 @@ A `FrameMap` is a constant global emitted per safepoint: slot count plus, for
 each live slot range, a type descriptor (below) describing which words are
 references. Safepoints with identical maps share one global.
 
+As implemented (1c): a frame map is literally a descriptor of the slot area,
+`size 0 n Entry{n}` (`gc_desc::frame_map`), with offsets relative to `slots`
+— the collector scans a frame with the code that scans an object. Slots are
+laid out at each root's own alignment; the frame is zeroed on entry and
+register-root slots are zero-initialized, so a root live before its first
+write is null rather than stack garbage. A frame is pushed with an empty map,
+so walking it before its first safepoint is harmless. The copy back after a
+call happens *before* the call's result is stored (the destination may be
+inside a root), and an `sret` result goes through scratch storage when roots
+are pending. Back edges get no stores yet: nothing collects there until 1h's
+polls. A function whose roots are never live across a call gets no frame.
+
 ### Fewer safepoints
 
 Codegen may skip a safepoint (no stores, no reloads) when the callee cannot
@@ -131,6 +149,14 @@ statics). Each package's LIR emits a constant table
 `_NEroots.<package>: [(addr, descriptor)]`, and the synthesized entry
 (`nestc/src/lir/entry.rs`) passes the list of the program's tables to
 `nest_gc_init`. Per-package tables avoid object-format section tricks.
+
+As implemented (1c): each *build* emits one table, `_NEroots.<package>` (an
+empty name for a program's own files), even when it is empty, ended by a null
+pair. Instead of a call, every program defines two globals the runtime reads by
+name (`entry::define_gc`): `nest_gc_top` and `_NEroots`, a null-terminated list
+of its own table and each linked library's. That works with no synthesized
+entry at all (a program claiming `#lang("start")`), and the tables are data
+the collector can read whenever it starts.
 
 Other roots: the `gc_leak` set (runtime-owned), the pin table, and
 `nest_gc_top`.
@@ -359,7 +385,7 @@ the Windows bridge (done).
 | # | Sub-step | Touches |
 |---|---|---|
 | 1b | **Type descriptors and the typed allocation path.** *(done)* LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
-| 1c | **Shadow-stack lowering.** `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
+| 1c | **Shadow-stack lowering.** *(done)* `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
 | 1d | **Write barrier + interior-pointer rules.** Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
 | 1e | **The collector, in Nest (non-moving first).** `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
 | 1f | **Moving nursery.** Block nursery, inline bump fast path (codegen or `#inline` Nest), Cheney evacuation with forwarding headers and derived-pointer relocation, remembered set from 1d's cards, pinned blocks promoted in place, triggers/tuning env vars. Stress mode `NEST_GC_STRESS=1` (collect at every allocation) run over the codegen test corpus. | `packages/core/gc/*`, `nestc/src/codegen/llvm/unit.rs` (inline alloc), `nestc/src/codegen/llvm/tests.rs` |

@@ -51,8 +51,19 @@ fn ir_with(src: &str, level: OptLevel, library: bool) -> String {
 }
 
 fn ir_in(src: &str, level: OptLevel, library: bool, triple: Option<&str>) -> String {
+    ir_gc(src, level, library, triple, Default::default())
+}
+
+fn ir_gc(
+    src: &str,
+    level: OptLevel,
+    library: bool,
+    triple: Option<&str>,
+    gc: crate::common::options::GcMode,
+) -> String {
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
     session.options.library = library;
+    session.options.gc = gc;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
@@ -1543,6 +1554,7 @@ fn run_on_host_in_mode(
         &session.sources,
         &tests,
         &|_| false,
+        &crate::lir::gc_desc::RootTables::default(),
     );
 
     let dir = std::env::temp_dir().join("nestc-host-runs");
@@ -1657,6 +1669,64 @@ fn a_promoted_value_survives_collection() {
         Some(0),
         "a promoted value was freed: {out:?}"
     );
+}
+
+/// The shadow stack and the static root tables hold up under the runtime's
+/// verification mode (`NEST_GC_VERIFY`), which walks both at every allocation:
+/// every root of every kind, through recursion, address-taken locals and
+/// statics, and the collector's own test programs besides.
+#[test]
+fn the_shadow_stack_verifies_at_every_allocation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    for (name, src) in [
+        ("roots", include_str!("../../testdata/gc/roots.nest")),
+        ("escapes", include_str!("../../testdata/gc/escapes.nest")),
+        ("promotes", include_str!("../../testdata/gc/promotes.nest")),
+    ] {
+        let out = run_on_host_in(src, &[], &[("NEST_GC_VERIFY", "1")]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+        let report = err
+            .lines()
+            .find(|l| l.starts_with("nest: gc verify:"))
+            .unwrap_or_else(|| panic!("{name}: no verification report: {err}"));
+        let count = |what: &str| -> usize {
+            report
+                .split(", ")
+                .find(|p| p.ends_with(what))
+                .and_then(|p| p.split_whitespace().rev().nth(1))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        assert!(
+            count("frames") > 0,
+            "{name}: no frames were walked: {report}"
+        );
+        assert!(count("roots") > 0, "{name}: no roots were seen: {report}");
+        if name == "roots" {
+            assert!(
+                count("statics") > 0,
+                "{name}: the static was not a root: {report}"
+            );
+        }
+    }
+}
+
+/// `-C gc=none` keeps no books: no frame, no map, no head of the stack.
+#[test]
+fn gc_none_emits_no_shadow_stack() {
+    use crate::common::options::GcMode;
+    let src = "Node :: struct { next: *Node }\n\
+               other :: func () { }\n\
+               keep :: func (n: *Node) -> *Node {\n other()\n return n\n}\n";
+    let precise = ir_gc(src, OptLevel::O0, true, None, GcMode::Precise);
+    assert!(precise.contains("gc.frame"), "{precise}");
+    assert!(precise.contains("@nest_gc_top"), "{precise}");
+    let none = ir_gc(src, OptLevel::O0, true, None, GcMode::None);
+    assert!(!none.contains("gc.frame"), "{none}");
+    assert!(!none.contains("nest_gc_top"), "{none}");
 }
 
 /// A leaked object outlives everything that reached it, until it is dropped,

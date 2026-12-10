@@ -419,6 +419,31 @@ pub struct FunctionAttrs {
     /// and the same to everything above it. Only a declaration carries it —
     /// there are no blocks behind a `#c_vararg`.
     pub c_variadic: bool,
+    /// The function's shadow-stack frame, under `-C gc=precise`: the root
+    /// locals the collector must be able to find while this function waits at
+    /// a safepoint (`docs/src/content/docs/internals/gc.md`). `None` when no
+    /// root is live across any safepoint, and always under `-C gc=none`.
+    ///
+    /// Set by [`safepoint::annotate`]; a backend lowers it.
+    pub frame: Option<GcFrame>,
+}
+
+/// Which locals a function's shadow-stack frame holds.
+///
+/// Two kinds, and the difference is where the value lives between
+/// safepoints. A **register** root stays in its own slot, and is copied into
+/// the frame before each safepoint it is live across and back out after: the
+/// copy back *is* the relocation. A **memory** root's address is taken, so a
+/// callee may read or write it through that address while the collector runs;
+/// its storage is the frame itself for the whole call, and every safepoint
+/// lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcFrame {
+    /// Every root that gets a frame slot, in local order: the union of the
+    /// safepoints' live sets and the memory roots.
+    pub roots: Vec<LocalId>,
+    /// The ones whose address is taken (a subset of `roots`).
+    pub memory: Vec<LocalId>,
 }
 
 /// What `#inline` asked for. A hint, and a backend may ignore it (§9).

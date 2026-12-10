@@ -105,6 +105,9 @@ fn lir_program_rendered(
         loader = loader.with("main", src);
         let mut s = Session::with_loader(Box::new(loader));
         s.options = options;
+        // The dumps are about the code, and a program built for the precise
+        // collector also defines its root tables; frames are not printed.
+        s.options.gc = crate::common::options::GcMode::None;
         // One unit per source file, so that what is rendered below is the entry
         // file's unit — the whole of what this program's own code compiles to,
         // with a declaration for everything in `core` it reaches (§11). A test
@@ -138,6 +141,7 @@ fn lir_program_rendered(
         &session.sources,
         &tests,
         &|d| session.is_foreign_def(d),
+        &crate::lir::gc_desc::RootTables::default(),
     );
     let _ = file;
     // The entry file's unit. `MemLoader` names it `mem:main`, and the split
@@ -664,6 +668,7 @@ start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i
     ));
     session.register_package("std", "fakestd");
     session.options.codegen_units = usize::MAX;
+    session.options.gc = crate::common::options::GcMode::None;
     crate::testing::with_core(&mut session);
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
@@ -684,6 +689,7 @@ start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i
         &session.sources,
         &[],
         &|d| session.is_foreign_def(d),
+        &crate::lir::gc_desc::RootTables::default(),
     );
     let unit = program
         .units
@@ -909,6 +915,7 @@ fn lir_snapshot_a_split_carries_declarations_for_what_it_calls() {
     // split being demonstrated is the one between these two files.
     session.options.codegen_units = 64;
     session.options.overflow = crate::common::options::OverflowMode::Wrap;
+    session.options.gc = crate::common::options::GcMode::None;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
@@ -3742,6 +3749,7 @@ fn lir_units(src: &str, options: crate::common::options::Options) -> Vec<crate::
         &session.sources,
         &[],
         &|d| session.is_foreign_def(d),
+        &crate::lir::gc_desc::RootTables::default(),
     )
     .units
 }
@@ -3865,4 +3873,121 @@ fn every_allocation_carries_its_type_descriptor() {
     ]
     .join("\n");
     insta::assert_snapshot!(got);
+}
+
+// ===< The shadow stack and static roots (§6, `safepoint`, `gc_desc`) >===
+
+/// The names of the locals in `f`'s frame: every root, then the memory ones.
+fn frame_names(units: &[Unit], func: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let f = units
+        .iter()
+        .flat_map(|u| u.funcs.iter())
+        .find(|f| f.name == func && !f.blocks.is_empty())
+        .unwrap_or_else(|| panic!("no function `{func}`"));
+    let name = |l: &crate::lir::LocalId| {
+        f.locals[l.0 as usize]
+            .name
+            .as_ref()
+            .map_or_else(|| format!("_{}", l.0), |n| n.as_str().to_string())
+    };
+    let frame = f.attrs.frame.as_ref()?;
+    Some((
+        frame.roots.iter().map(name).collect(),
+        frame.memory.iter().map(name).collect(),
+    ))
+}
+
+/// A root read after a call gets a frame slot; one whose address is taken
+/// lives in the frame; a function holding no root across a call has none;
+/// and `-C gc=none` gives nobody a frame.
+#[test]
+fn a_root_live_across_a_call_gets_a_frame_slot() {
+    let src = "Node :: struct { next: *Node, n: i32 }\n\
+               other :: func () { }\n\
+               peek :: func (p: **Node) -> i32 { return p.*.*.n }\n\
+               keep :: func (a: *Node, b: *Node) -> i32 {\n\
+                   other()\n\
+                   let mut c := b\n\
+                   const r := peek(&c)\n\
+                   return a.n + r\n\
+               }\n\
+               plain :: func (a: *Node) -> i32 { other()\n return 1 }\n\
+               main :: func () { }\n";
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let src = &format!("{HALT}{src}");
+    let units = lir_units(src, options.clone());
+    let (roots, memory) = frame_names(&units, "keep").expect("`keep` has a frame");
+    assert!(roots.contains(&"a".to_string()), "{roots:?}");
+    assert!(roots.contains(&"b".to_string()), "{roots:?}");
+    assert!(
+        !roots.contains(&"r".to_string()),
+        "an `i32` is no root: {roots:?}"
+    );
+    assert_eq!(memory, vec!["c".to_string()]);
+    assert!(frame_names(&units, "plain").is_none(), "nothing is live");
+    let none = crate::common::options::Options {
+        gc: crate::common::options::GcMode::None,
+        ..options
+    };
+    assert!(frame_names(&lir_units(src, none), "keep").is_none());
+}
+
+/// A build's static root table lists the statics that hold a reference, each
+/// with its descriptor; a program also defines the shadow stack's head and the
+/// list of tables, and a library leaves both to the program.
+#[test]
+fn statics_holding_references_are_in_the_root_table() {
+    use crate::lir::{Constant, Linkage};
+    let src = "#static mut BYTES: []u8 := .{}\n\
+               #static mut COUNT: i64 := 0\n\
+               main :: func () { }\n";
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let src = &format!("{HALT}{src}");
+    let units = lir_units(src, options.clone());
+    let globals: Vec<&crate::lir::Global> = units.iter().flat_map(|u| u.globals.iter()).collect();
+    let defined = |sym: &str| {
+        globals
+            .iter()
+            .find(|g| g.symbol.as_str() == sym && g.linkage != Linkage::Imported)
+            .copied()
+    };
+    let unit = units
+        .iter()
+        .find(|u| u.globals.iter().any(|g| g.symbol.as_str() == "_NEroots."))
+        .expect("a unit defines the table");
+    let table = unit
+        .globals
+        .iter()
+        .find(|g| g.symbol.as_str() == "_NEroots.")
+        .unwrap();
+    let Some(Constant::Aggregate(items)) = &table.init else {
+        panic!("the table has no entries");
+    };
+    let listed: Vec<&str> = items
+        .iter()
+        .filter_map(|c| match c {
+            Constant::Global(id) => Some(unit.globals[id.0 as usize].name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].ends_with("BYTES"), "{listed:?}");
+    assert!(listed[1].starts_with("desc."), "{listed:?}");
+    assert!(defined("nest_gc_top").is_some());
+    assert!(defined("_NEroots").is_some());
+
+    let library = crate::common::options::Options {
+        library: true,
+        ..options
+    };
+    let units = lir_units(src, library);
+    let globals: Vec<&crate::lir::Global> = units.iter().flat_map(|u| u.globals.iter()).collect();
+    assert!(globals.iter().any(|g| g.symbol.as_str() == "_NEroots."));
+    assert!(!globals.iter().any(|g| g.symbol.as_str() == "nest_gc_top"));
 }

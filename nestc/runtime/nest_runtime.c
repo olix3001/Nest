@@ -20,10 +20,21 @@
  * ## Which collector
  *
  * Boehm (bdwgc), and nothing else. It is **conservative**: it
- * finds roots by scanning the stack and registers itself, which is why the
- * backend emits no root maps even though `design/lir.md` §6 computed a precise
- * live set at every safepoint. Those live sets are what a precise or moving
- * collector would need, and this is the file that would change to want them.
+ * finds roots by scanning the stack and registers itself. Code built with
+ * `-C gc=precise` also keeps a precise **shadow stack** and static root
+ * tables for the collector that replaces Boehm
+ * (`docs/src/content/docs/internals/gc.md`); until then only the
+ * verification mode below reads them.
+ *
+ * ## Verifying the roots (`NEST_GC_VERIFY`)
+ *
+ * With `NEST_GC_VERIFY` set, every allocation and every `gc_collect()` first
+ * walks the shadow stack and the static root tables and checks them: the
+ * frame chain runs up the stack, every frame has a map, every map and
+ * descriptor parses, and every reference is null or a plausible address — and,
+ * under Boehm, one into the heap is inside an allocated object. A failure
+ * prints what it found and aborts. At exit it prints how much it checked to
+ * stderr, so a test can see that roots were found at all.
  *
  * ## Without a collector (`NEST_NO_GC`)
  *
@@ -120,7 +131,13 @@ static int poison;
  * for a `fputs` and an `abort`, and a whole one keeps the margin aligned. */
 #define NEST_STACK_MARGIN 65536
 
+static void gc_verify(void);
+static int verify;
+
 void *nest_alloc(size_t n) {
+    if (verify) {
+        gc_verify();
+    }
     void *p = GC_malloc(n ? n : 1);
     if (!p) {
         fputs("nest: out of memory\n", stderr);
@@ -230,7 +247,207 @@ void nest_free(void *p) {
 
 /* Run a collection now. `gc_collect()` in source. */
 void nest_gc_collect(void) {
+    if (verify) {
+        gc_verify();
+    }
     GC_gcollect();
+}
+
+/* ===< The precise roots >=== */
+
+/* A shadow-stack frame, as `nestc/src/codegen/llvm/roots.rs` lays it out:
+ * the caller's frame, the map of the safepoint this function waits at, then
+ * the slots the map describes. */
+struct nest_gc_frame {
+    struct nest_gc_frame *prev;
+    const uint32_t *map;
+};
+
+/* Both defined by every program (`nestc/src/lir/entry.rs`, `define_gc`): the
+ * innermost frame, and a null-terminated list of the packages' static root
+ * tables, each `(address, descriptor)` pairs ended by a null pair. */
+extern struct nest_gc_frame *nest_gc_top;
+extern void *const _NEroots[];
+
+/* The descriptor encoding (`nestc/src/lir/gc_desc.rs`). */
+enum { GC_PTR = 0, GC_SLICE = 1, GC_DYN = 2, GC_UNION = 3, GC_ARRAY = 4 };
+
+static size_t verify_checks, verify_frames, verify_roots, verify_statics;
+
+static void verify_fail(const char *what, const void *where, const void *value) {
+    fprintf(stderr, "nest: gc verify: %s (at %p, value %p)\n", what, where, value);
+    abort();
+}
+
+/* One reference word. */
+static void verify_ref(const void *where, const void *p) {
+    verify_roots++;
+    uintptr_t a = (uintptr_t)p;
+    if (a == 0) {
+        return;
+    }
+    if (a < 4096) {
+        verify_fail("a reference into the first page", where, p);
+    }
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if (a >> 56) {
+        verify_fail("a reference that is not a user-space address", where, p);
+    }
+#endif
+#if !defined(NEST_NO_GC) && defined(GC_VERSION_MAJOR) && \
+    (GC_VERSION_MAJOR > 7 || (GC_VERSION_MAJOR == 7 && GC_VERSION_MINOR >= 6))
+    if (GC_is_heap_ptr(p) && GC_base((void *)p) == NULL) {
+        verify_fail("a reference into the heap but to no object", where, p);
+    }
+#endif
+}
+
+/* The word after the layout at `w`, checking nothing but its shape: an
+ * inactive union variant, an empty array. */
+static const uint32_t *skip_layout(const uint32_t *w, const uint32_t *limit, int depth) {
+    if (depth > 64 || w >= limit) {
+        verify_fail("a descriptor that does not parse", w, NULL);
+    }
+    uint32_t n = *w++;
+    for (uint32_t i = 0; i < n; i++) {
+        if (w + 2 > limit) {
+            verify_fail("a descriptor that runs out", w, NULL);
+        }
+        uint32_t kind = w[0];
+        w += 2;
+        if (kind == GC_UNION) {
+            uint32_t variants = w[1];
+            w += 2;
+            for (uint32_t v = 0; v < variants; v++) {
+                w = skip_layout(w + 2, limit, depth + 1);
+            }
+        } else if (kind == GC_ARRAY) {
+            w = skip_layout(w + 2, limit, depth + 1);
+        }
+    }
+    return w;
+}
+
+/* Check the layout at `w` (`n Entry{n}`) against the object at `base`, and
+ * return the word after it. `limit` bounds the descriptor. */
+static const uint32_t *verify_layout(const unsigned char *base, const uint32_t *w,
+                                     const uint32_t *limit, size_t size, int depth) {
+    if (depth > 64 || w >= limit) {
+        verify_fail("a descriptor that does not parse", w, base);
+    }
+    uint32_t n = *w++;
+    for (uint32_t i = 0; i < n; i++) {
+        if (w + 2 > limit) {
+            verify_fail("a descriptor that runs out", w, base);
+        }
+        uint32_t kind = w[0], off = w[1];
+        w += 2;
+        if (off >= size && kind != GC_ARRAY) {
+            verify_fail("a descriptor entry past the object", w, base);
+        }
+        const unsigned char *at = base + off;
+        switch (kind) {
+        case GC_PTR:
+        case GC_DYN: {
+            void *p;
+            memcpy(&p, at, sizeof p);
+            verify_ref(at, p);
+            break;
+        }
+        case GC_SLICE: {
+            void *p;
+            size_t len;
+            memcpy(&p, at, sizeof p);
+            memcpy(&len, at + sizeof p, sizeof len);
+            if (len != 0) {
+                verify_ref(at, p);
+            }
+            break;
+        }
+        case GC_UNION: {
+            if (w + 2 > limit) {
+                verify_fail("a union entry that runs out", w, base);
+            }
+            uint32_t width = w[0], variants = w[1];
+            w += 2;
+            uint64_t tag = 0;
+            memcpy(&tag, at, width < 8 ? width : 8);
+            uint64_t mask = width >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (width * 8)) - 1);
+            for (uint32_t v = 0; v < variants; v++) {
+                if (w + 2 > limit) {
+                    verify_fail("a union variant that runs out", w, base);
+                }
+                uint64_t want = (uint64_t)w[0] | ((uint64_t)w[1] << 32);
+                w += 2;
+                if ((tag & mask) == (want & mask)) {
+                    w = verify_layout(base, w, limit, size, depth + 1);
+                } else {
+                    w = skip_layout(w, limit, depth + 1);
+                }
+            }
+            break;
+        }
+        case GC_ARRAY: {
+            if (w + 2 > limit) {
+                verify_fail("an array entry that runs out", w, base);
+            }
+            uint32_t len = w[0], stride = w[1];
+            w += 2;
+            const uint32_t *after = w;
+            for (uint32_t k = 0; k < len; k++) {
+                after = verify_layout(at + (size_t)k * stride, w, limit, stride, depth + 1);
+            }
+            w = len ? after : skip_layout(w, limit, depth + 1);
+            break;
+        }
+        default:
+            verify_fail("a descriptor entry of no known kind", w, base);
+        }
+    }
+    return w;
+}
+
+/* How far a descriptor may run, at most: a sanity bound, since nothing
+ * stores a descriptor's length. */
+#define GC_DESC_MAX 65536
+
+static void gc_verify(void) {
+    verify_checks++;
+    size_t depth = 0;
+    for (struct nest_gc_frame *f = nest_gc_top; f; f = f->prev) {
+        verify_frames++;
+        if (++depth > (1u << 24)) {
+            verify_fail("a shadow stack that does not end", f, NULL);
+        }
+        if (f->prev && (uintptr_t)f->prev <= (uintptr_t)f) {
+            verify_fail("a frame whose caller is below it on the stack", f, f->prev);
+        }
+        const uint32_t *map = f->map;
+        if (!map) {
+            verify_fail("a frame with no map", f, NULL);
+        }
+        if (map[1] != 0) {
+            verify_fail("a frame map with flags", f, map);
+        }
+        const unsigned char *slots = (const unsigned char *)(f + 1);
+        verify_layout(slots, map + 2, map + GC_DESC_MAX, map[0], 0);
+    }
+    for (void *const *t = _NEroots; *t; t++) {
+        void *const *e = (void *const *)*t;
+        for (; e[0]; e += 2) {
+            verify_statics++;
+            const uint32_t *desc = (const uint32_t *)e[1];
+            if (!desc) {
+                verify_fail("a static root with no descriptor", e, e[0]);
+            }
+            verify_layout((const unsigned char *)e[0], desc + 2, desc + GC_DESC_MAX, desc[0], 0);
+        }
+    }
+}
+
+static void verify_report(void) {
+    fprintf(stderr, "nest: gc verify: %zu checks, %zu frames, %zu roots, %zu statics\n",
+            verify_checks, verify_frames, verify_roots, verify_statics);
 }
 
 /* The arguments the process was started with, kept.
@@ -327,6 +544,10 @@ void nest_init(void) {
     GC_set_all_interior_pointers(1);
     GC_INIT();
     poison = getenv("NEST_GC_POISON") != NULL;
+    verify = getenv("NEST_GC_VERIFY") != NULL;
+    if (verify) {
+        atexit(verify_report);
+    }
 }
 
 /* The environment, `NAME=value` per entry and NULL-terminated.
@@ -413,8 +634,12 @@ static int nest_guard_armed = 0;
  * Not reentrant: one buffer, so a guarded call inside a guarded call would
  * return to the outer one. The runner below it makes no such call. */
 int nest_guard_run(void (*fn)(void)) {
+    /* The jump skips every frame's pop: the shadow stack's head is put back
+     * as it was. `volatile`, because it lives across the `setjmp`. */
+    struct nest_gc_frame *volatile top = nest_gc_top;
     if (setjmp(nest_guard_buf) != 0) {
         nest_guard_armed = 0;
+        nest_gc_top = top;
         return 1;
     }
     nest_guard_armed = 1;

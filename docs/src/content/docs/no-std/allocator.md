@@ -36,6 +36,12 @@ is then one element's. A collector traces objects with it; an allocator that
 does not trace (a bump pointer, an arena) ignores it. The format is described
 in [The precise collector](../../internals/gc/#object-header-and-type-descriptors).
 
+By default (`-C gc=precise`) the compiled code also keeps a precise collector's
+books: a shadow-stack frame in every function that holds a reference across a
+call, and a table of the statics that hold references. A program whose
+allocator never traces can be built with `-C gc=none` and pays for none of it;
+every library it links must then be built the same way.
+
 `free` is what the compiler's escape analysis calls when it can prove an
 allocation is no longer reachable, and what `drop(p)` calls. The collector
 intrinsics in `<core/gc>` call `collect` and `leak`. An allocator that does not

@@ -39,15 +39,19 @@
 //! `Rvalue::Aggregate`, `Op { op: add_checked, .. }` and a plain store on one
 //! path, and it is what a target does anyway.
 //!
-//! ## The collector is conservative, so there are no roots to emit
+//! ## Roots go on a shadow stack
 //!
-//! §6 computed a precise live set at every safepoint, and this backend emits
-//! none of it. That is not an omission: the runtime links a **conservative**
-//! collector, which finds roots by scanning the stack itself and would ignore a
-//! shadow stack if one were written. The live sets become load-bearing on the
-//! day the collector is swapped for a precise or moving one, which is exactly
-//! the swap the runtime shim exists to make cheap — and on that day this is
-//! where `llvm.gcroot` or a statepoint lowering goes.
+//! §6 computed a precise live set at every safepoint, and under `-C
+//! gc=precise` LIR gives each function that holds a root across one a
+//! [`crate::lir::GcFrame`]. `roots.rs` lowers it: a frame pushed on a linked
+//! list the collector walks, the live roots copied into it before each
+//! safepoint and back out after, and one constant frame map per safepoint
+//! saying which words are references
+//! (`docs/src/content/docs/internals/gc.md`). Until the precise collector
+//! exists the runtime only reads it in its verification mode.
+
+#[path = "roots.rs"]
+mod roots;
 
 use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
@@ -545,6 +549,7 @@ pub fn build<'ctx>(
         types: Vec::new(),
         globals: Vec::new(),
         funcs: Vec::new(),
+        frame_maps: Default::default(),
     };
 
     // Each phase names what it was working on when it failed. A message that
@@ -580,6 +585,8 @@ struct Cx<'ctx, 'u> {
     types: Vec<StructType<'ctx>>,
     globals: Vec<GlobalValue<'ctx>>,
     funcs: Vec<FunctionValue<'ctx>>,
+    /// The shadow stack's frame maps emitted so far, by contents (`roots.rs`).
+    frame_maps: std::cell::RefCell<std::collections::HashMap<Vec<u32>, GlobalValue<'ctx>>>,
 }
 
 // ===< Types >===
@@ -1669,6 +1676,8 @@ struct FnCx<'ctx> {
     /// at that than this file would be.
     slots: Vec<PointerValue<'ctx>>,
     blocks: Vec<BasicBlock<'ctx>>,
+    /// The shadow-stack frame, when the function has one (`roots.rs`).
+    gc: Option<roots::Frame<'ctx>>,
 }
 
 impl<'ctx> Cx<'ctx, '_> {
@@ -1747,6 +1756,12 @@ impl<'ctx> Cx<'ctx, '_> {
                 }
             }
         }
+        // The shadow-stack frame, pushed before the first statement can reach
+        // a safepoint.
+        let gc = match &f.attrs.frame {
+            Some(spec) => Some(self.frame_enter(f, spec, &mut slots)?),
+            None => None,
+        };
         // The stack check, for a function that can reach itself (§7d). Its
         // frame is already allocated by this point — the `alloca`s above are it
         // — so comparing this frame's address against the floor is asking
@@ -1768,11 +1783,16 @@ impl<'ctx> Cx<'ctx, '_> {
             value,
             slots,
             blocks,
+            gc,
         };
         for (i, b) in f.blocks.iter().enumerate() {
             self.builder.position_at_end(fx.blocks[i]);
             for stmt in &b.stmts {
+                if let Some(sp) = &stmt.safepoint {
+                    self.frame_spill(&fx, f, sp)?;
+                }
                 self.stmt(&fx, f, &stmt.kind)?;
+                self.settle(&fx, f)?;
             }
             self.terminator(&fx, f, &b.term.kind)?;
         }
@@ -2813,14 +2833,10 @@ impl<'ctx> Cx<'ctx, '_> {
                 // there is one, or scratch storage a discarded result still
                 // needs — `build_call` requires *some* address.
                 let ret_indirect = matches!(crossing.ret, Class::Indirect);
+                let mut sret = None;
                 if ret_indirect {
-                    let ptr = match dest {
-                        Some(place) => self.place(fx, f, place)?.0,
-                        None => self
-                            .builder
-                            .build_alloca(self.llty(&target.ret)?, "")
-                            .map_err(failed)?,
-                    };
+                    let ptr = self.sret(fx, f, dest, &target.ret)?;
+                    sret = Some(ptr);
                     built.push(ptr.into());
                 }
                 for (i, a) in args.iter().enumerate() {
@@ -2865,11 +2881,11 @@ impl<'ctx> Cx<'ctx, '_> {
                 // and the callee would read them another.
                 site.set_call_convention(value.get_call_conventions());
                 self.apply_c_abi_attrs(target, |loc, attr| site.add_attribute(loc, attr))?;
-                if ret_indirect {
+                if let Some(ptr) = sret {
                     // Already written straight into `dest` (or discarded) by
                     // the hidden pointer above; the call's own LLVM return is
                     // `void`.
-                    return Ok(());
+                    return self.sret_done(fx, f, dest, ptr, &target.ret);
                 }
                 self.take(fx, f, dest, basic(site))
             }
@@ -2961,14 +2977,10 @@ impl<'ctx> Cx<'ctx, '_> {
         let pointer = self.operand(fx, f, operand, ty)?.into_pointer_value();
         let mut built: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let ret_indirect = matches!(crossing.ret, Class::Indirect);
+        let mut sret = None;
         if ret_indirect {
-            let ptr = match dest {
-                Some(place) => self.place(fx, f, place)?.0,
-                None => self
-                    .builder
-                    .build_alloca(self.llty(&shape.ret)?, "")
-                    .map_err(failed)?,
-            };
+            let ptr = self.sret(fx, f, dest, &shape.ret)?;
+            sret = Some(ptr);
             built.push(ptr.into());
         }
         for (i, a) in args.iter().enumerate() {
@@ -2987,10 +2999,53 @@ impl<'ctx> Cx<'ctx, '_> {
             .build_indirect_call(sig, pointer, &built, "")
             .map_err(failed)?;
         self.apply_c_abi_attrs(&shape, |loc, attr| site.add_attribute(loc, attr))?;
-        if ret_indirect {
-            return Ok(());
+        if let Some(ptr) = sret {
+            return self.sret_done(fx, f, dest, ptr, &shape.ret);
         }
         self.take(fx, f, dest, basic(site))
+    }
+
+    /// The hidden result pointer of an indirect return: `dest`'s own place,
+    /// or scratch storage when there is none — or when a safepoint's roots
+    /// are waiting to be copied back, which must happen before the result
+    /// lands (it may land inside one of them; see [`Cx::sret_done`]).
+    fn sret(
+        &self,
+        fx: &FnCx<'ctx>,
+        f: &Function,
+        dest: Option<&Place>,
+        ret: &Ty,
+    ) -> Result<PointerValue<'ctx>> {
+        match dest {
+            Some(place) if !self.frame_pending(fx) => Ok(self.place(fx, f, place)?.0),
+            _ => self
+                .builder
+                .build_alloca(self.llty(ret)?, "")
+                .map_err(failed),
+        }
+    }
+
+    /// After an indirect return: if [`Cx::sret`] chose scratch storage for a
+    /// result somebody wants, copy it to `dest` once the roots are back.
+    fn sret_done(
+        &self,
+        fx: &FnCx<'ctx>,
+        f: &Function,
+        dest: Option<&Place>,
+        ptr: PointerValue<'ctx>,
+        ret: &Ty,
+    ) -> Result<()> {
+        let scratch = self.frame_pending(fx);
+        self.settle(fx, f)?;
+        if let (true, Some(place)) = (scratch, dest) {
+            let (to, _) = self.place(fx, f, place)?;
+            let align = self.align_of(ret);
+            let bytes = self.word().const_int(self.size_of(ret), false);
+            self.builder
+                .build_memcpy(to, align, ptr, align, bytes)
+                .map_err(failed)?;
+        }
+        Ok(())
     }
 
     /// Put a call's result where it goes, if it has one and anybody wanted it.
@@ -3001,6 +3056,7 @@ impl<'ctx> Cx<'ctx, '_> {
         dest: Option<&Place>,
         value: Option<BasicValueEnum<'ctx>>,
     ) -> Result<()> {
+        self.settle(fx, f)?;
         let (Some(place), Some(value)) = (dest, value) else {
             return Ok(());
         };
@@ -3034,7 +3090,7 @@ impl<'ctx> Cx<'ctx, '_> {
             Intrinsic::New => {
                 let place =
                     dest.ok_or_else(|| failed(format!("{}: `new` with no destination", f.name)))?;
-                let (ptr, ty) = self.place(fx, f, place)?;
+                let (_, ty) = self.place(fx, f, place)?;
                 let Ty::Ptr(inner) = &ty else {
                     return Err(failed(format!("{}: `new` assigns to a {ty:?}", f.name)));
                 };
@@ -3042,13 +3098,17 @@ impl<'ctx> Cx<'ctx, '_> {
                 let align = word.const_int(self.align_of(inner) as u64, false);
                 let desc = self.descriptor(fx, f, args)?;
                 let value = self.alloc(desc, size, align)?;
+                // The destination's address again once the roots are back: it
+                // may be inside one of them.
+                self.settle(fx, f)?;
+                let (ptr, _) = self.place(fx, f, place)?;
                 self.store(ptr, value.into(), &ty)
             }
             // `make.<[]T>(n)` — `n` elements, and the slice header over them.
             Intrinsic::Make => {
                 let place =
                     dest.ok_or_else(|| failed(format!("{}: `make` with no destination", f.name)))?;
-                let (ptr, ty) = self.place(fx, f, place)?;
+                let (_, ty) = self.place(fx, f, place)?;
                 let (elem, ptr_member, len_member) = self.slice_shape(&ty, &f.name)?;
                 let desc = self.descriptor(fx, f, args)?;
                 let len = self
@@ -3061,6 +3121,8 @@ impl<'ctx> Cx<'ctx, '_> {
                     .map_err(failed)?;
                 let align = word.const_int(self.align_of(&elem) as u64, false);
                 let data = self.alloc(desc, bytes, align)?;
+                self.settle(fx, f)?;
+                let (ptr, _) = self.place(fx, f, place)?;
                 self.store(
                     self.at(ptr, ptr_member.offset)?,
                     data.into(),
@@ -3251,6 +3313,9 @@ impl<'ctx> Cx<'ctx, '_> {
     }
 
     fn terminator(&self, fx: &FnCx<'ctx>, f: &Function, kind: &TermKind) -> Result<()> {
+        if matches!(kind, TermKind::Return(_)) {
+            self.frame_leave(fx)?;
+        }
         match kind {
             TermKind::Goto(b) => {
                 self.builder

@@ -107,6 +107,7 @@ pub fn lower(
         sources,
         &[],
         &|_| false,
+        &super::gc_desc::RootTables::default(),
     )
 }
 
@@ -129,6 +130,7 @@ pub fn lower_against_libraries(
     sources: &SourceMap,
     tests: &[crate::sema::session::TestCase],
     foreign: &dyn Fn(DefId) -> bool,
+    roots: &super::gc_desc::RootTables,
 ) -> Program {
     let mut cx = Cx {
         defs,
@@ -324,7 +326,27 @@ pub fn lower_against_libraries(
     // Every allocation's type descriptor, which the global allocator is
     // handed with the size (§6, `docs/.../internals/gc.md`).
     super::gc_desc::annotate(&mut unit, options.target.pointer_bits as u64 / 8);
-    super::safepoint::annotate(&mut unit);
+    // The collector's static roots: this build's table, and in a program the
+    // list of every table and the head of the shadow stack, which the runtime
+    // reads by name.
+    let precise = options.gc == crate::common::options::GcMode::Precise;
+    let own = precise.then(|| {
+        super::gc_desc::static_roots(
+            &mut unit,
+            &roots.own,
+            options.target.pointer_bits as u64 / 8,
+        )
+    });
+    // Defined whenever something will read them: code with frames names the
+    // head, and `std`'s runtime names both.
+    if !options.library && (precise || options.std_runtime) {
+        let libraries: &[String] = if precise { &roots.libraries } else { &[] };
+        super::entry::define_gc(&mut unit, own, libraries);
+    }
+    super::safepoint::annotate(
+        &mut unit,
+        options.gc == crate::common::options::GcMode::Precise,
+    );
     // Which functions can reach themselves, and so need a stack check in their
     // prologue. After the entry point is in, because it is a function like any
     // other and its calls are edges like any others.

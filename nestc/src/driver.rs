@@ -91,6 +91,8 @@ settings (-C):
                          beside this compiler
   overflow=trap|wrap     what a run-time integer overflow does (default: trap)
   opt-level=0|1|2|3|s|z  how hard the backend optimizes (default: 0)
+  gc=precise|none        keep a shadow stack and static root tables for a
+                         precise collector, or not (default: precise)
   target-cpu=<name>      the processor the code may assume: generic (default),
                          native for this one, or any name the backend knows
   pointer-width=16|32|64 override the target's pointer width
@@ -696,6 +698,10 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<ExitCode, String> {
             &session.sources,
             &tests,
             &|def| session.is_foreign_def(def),
+            &lir::gc_desc::RootTables {
+                own: session.pkg_of.get(&file).cloned().unwrap_or_default(),
+                libraries: session.libraries.iter().map(|l| l.name.clone()).collect(),
+            },
         );
         if emit.lir {
             let text = lir::pretty::program_to_string(Some(&session.sources), &program);

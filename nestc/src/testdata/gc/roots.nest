@@ -1,0 +1,74 @@
+// roots.nest — the shadow stack holds every kind of root across safepoints:
+// plain pointers, slices and strs, a `dyn`, an enum carrying a pointer, a
+// struct of them, an address-taken local, a static, and roots held down a
+// recursion. Run with `NEST_GC_VERIFY=1`, which checks every frame and static
+// root table at every allocation. Exits 0 when every value read back is the
+// one written, or the case that disagreed.
+
+{ new, make } :: import <core/mem>
+{ gc_collect } :: import <core/gc>
+
+Node :: struct { next: *Node, value: i64 }
+Shape :: enum { none, one(*Node), two(*Node, []mut i64) }
+Bag :: struct { n: *Node, s: []i64, t: str, k: i64 }
+
+#static mut KEPT: []mut i64 := .{}
+
+node :: func (value: i64, next: *Node) -> *Node {
+    let n := new.<Node>()
+    n.*.next = next
+    n.*.value = value
+    return n
+}
+
+// A chain of `depth` nodes built on the way down, each frame holding its own
+// slice and node across the recursive call.
+deep :: func (depth: i64, below: *Node) -> i64 {
+    const mine := make.<[]i64>(4)
+    mine[0] = depth
+    const here := node(depth, below)
+    if depth == 0 { return here.value + mine[0] }
+    const rest := deep(depth - 1, here)
+    return rest + here.value + mine[0]
+}
+
+sum :: func (shape: Shape) -> i64 {
+    return match shape {
+        .none => 0,
+        .one(n) => n.value,
+        .two(n, s) => n.value + s[0],
+    }
+}
+
+bump :: func (b: *mut Bag) {
+    const extra := node(100, b.n)
+    b.n = extra
+    b.k = b.k + 1
+}
+
+main :: func () -> i32 {
+    const first := node(1, node(0, node(0, node(0, node(0, node(0, node(0, node(0, node(0, node(0, node(0, new.<Node>())))))))))))
+    const xs := make.<[]i64>(3)
+    xs[0] = 5
+    const name: str := "roots"
+    const f := &{ x: i64 in x + xs[0] }
+    const a: Shape := .one(node(7, first))
+    const b: Shape := .two(node(8, first), xs)
+    let bag := Bag { n: first, s: xs, t: name, k: 0 }
+    bump(&mut bag)
+    KEPT = make.<[]i64>(2)
+    KEPT[1] = 9
+    gc_collect()
+    const d := deep(20, first)
+    gc_collect()
+    if first.value != 1 { return 1 }
+    if xs[0] != 5 { return 2 }
+    if f(1) != 6 { return 3 }
+    if sum(a) != 7 { return 4 }
+    if sum(b) != 13 { return 5 }
+    if bag.n.value != 100 || bag.k != 1 || bag.n.next.value != 1 { return 6 }
+    if KEPT[1] != 9 { return 7 }
+    if d != 420 { return 8 }
+    if name.len() != 5 { return 9 }
+    return 0
+}

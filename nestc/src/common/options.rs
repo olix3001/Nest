@@ -232,6 +232,40 @@ impl OptLevel {
     }
 }
 
+/// Whether the compiled code keeps the precise collector's books
+/// (`docs/src/content/docs/internals/gc.md`).
+///
+/// `precise` emits a shadow-stack frame for every function that holds a
+/// reference across a safepoint, and a static root table per package; `none`
+/// emits neither, for code that never runs under a collector — a no-std
+/// program with a bump allocator, or the collector itself. Every library
+/// records it, and loading one built the other way is an error: a frame
+/// missing from the chain is a root the collector never sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GcMode {
+    #[default]
+    Precise,
+    None,
+}
+
+impl GcMode {
+    fn parse(value: &str) -> Option<GcMode> {
+        match value {
+            "precise" => Some(GcMode::Precise),
+            "none" => Some(GcMode::None),
+            _ => None,
+        }
+    }
+
+    /// The spelling `-C gc=` accepts.
+    pub fn name(self) -> &'static str {
+        match self {
+            GcMode::Precise => "precise",
+            GcMode::None => "none",
+        }
+    }
+}
+
 /// Everything a build decides for the compiler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -292,6 +326,9 @@ pub struct Options {
     /// compiling. Free text, because the list is the backend's, not this
     /// compiler's.
     pub target_cpu: &'static str,
+    /// Whether the code keeps a shadow stack and static root tables; see
+    /// [`GcMode`].
+    pub gc: GcMode,
 }
 
 impl Default for Options {
@@ -308,6 +345,7 @@ impl Default for Options {
             std_runtime: false,
             opt_level: OptLevel::default(),
             target_cpu: "generic",
+            gc: GcMode::default(),
         }
     }
 }
@@ -362,6 +400,10 @@ impl Options {
                     format!("`opt-level` must be 0, 1, 2, 3, s or z, not `{value}`")
                 })?;
             }
+            "gc" => {
+                self.gc = GcMode::parse(value)
+                    .ok_or_else(|| format!("`gc` must be `precise` or `none`, not `{value}`"))?;
+            }
             "target-cpu" => {
                 if value.is_empty() {
                     return Err("`target-cpu` wants a processor name".to_string());
@@ -380,10 +422,11 @@ impl Options {
     /// prints, so a build tool can check what its profile actually resolved to.
     pub fn render(&self) -> String {
         format!(
-            "arch={}\ncodegen-units={}\nentry={}\nopt-level={}\noverflow={}\nos={}\npointer-width={}\nprofile={}\ntarget-cpu={}\n",
+            "arch={}\ncodegen-units={}\nentry={}\ngc={}\nopt-level={}\noverflow={}\nos={}\npointer-width={}\nprofile={}\ntarget-cpu={}\n",
             self.target.arch,
             self.codegen_units,
             self.entry.name(),
+            self.gc.name(),
             self.opt_level.name(),
             self.overflow.name(),
             self.target.os,
@@ -410,5 +453,15 @@ mod tests {
         assert!(o.render().contains("target-cpu=native\n"));
         assert!(o.set("opt-level", "4").is_err());
         assert!(o.set("target-cpu", "").is_err());
+    }
+
+    #[test]
+    fn gc_is_a_setting_and_is_rendered() {
+        let mut o = Options::default();
+        assert!(o.render().contains("gc=precise\n"));
+        o.set("gc", "none").unwrap();
+        assert_eq!(o.gc, GcMode::None);
+        assert!(o.render().contains("gc=none\n"));
+        assert!(o.set("gc", "boehm").is_err());
     }
 }

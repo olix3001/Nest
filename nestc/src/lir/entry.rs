@@ -1031,3 +1031,62 @@ pub fn define_stack(unit: &mut Unit, std_runtime: bool, target: Target) {
         },
     });
 }
+
+// ===< The collector's roots >===
+
+/// The head of the shadow stack: the innermost frame of a function waiting at
+/// a safepoint, or null (`docs/src/content/docs/internals/gc.md`). Every
+/// function with a [`super::GcFrame`] pushes onto it on entry and pops on
+/// return; the program defines it, and the runtime reads it.
+pub const GC_TOP: &str = "nest_gc_top";
+
+/// The program's list of static root tables: a null-terminated array of
+/// pointers to each package's `_NEroots.<package>`.
+pub const GC_ROOTS: &str = "_NEroots";
+
+/// Define [`GC_TOP`] and [`GC_ROOTS`] in a program. `own` is this build's root
+/// table, if it emitted one (`-C gc=precise`); `libraries` names the tables
+/// the linked libraries emitted. Under `-C gc=none` both are empty and the
+/// list is a lone null, so the runtime links either way.
+pub fn define_gc(unit: &mut Unit, own: Option<GlobalId>, libraries: &[String]) {
+    let byte_ptr = Ty::ptr(Ty::Int {
+        bits: 8,
+        signed: false,
+    });
+    unit.globals.push(Global {
+        name: "gc.top".to_string(),
+        symbol: Symbol::new(GC_TOP),
+        ty: byte_ptr.clone(),
+        init: None,
+        mutable: true,
+        linkage: Linkage::External,
+        span: None,
+    });
+    let mut items: Vec<Constant> = own.into_iter().map(Constant::Global).collect();
+    for name in libraries {
+        let id = GlobalId(unit.globals.len() as u32);
+        unit.globals.push(Global {
+            name: format!("gc.roots.{name}"),
+            symbol: Symbol::new(&super::gc_desc::roots_symbol(name)),
+            ty: byte_ptr.clone(),
+            init: None,
+            mutable: false,
+            linkage: Linkage::Imported,
+            span: None,
+        });
+        items.push(Constant::Global(id));
+    }
+    items.push(Constant::Zero);
+    unit.globals.push(Global {
+        name: "gc.roots".to_string(),
+        symbol: Symbol::new(GC_ROOTS),
+        ty: Ty::Array {
+            len: items.len() as u64,
+            elem: Box::new(byte_ptr),
+        },
+        init: Some(Constant::Aggregate(items)),
+        mutable: false,
+        linkage: Linkage::External,
+        span: None,
+    });
+}

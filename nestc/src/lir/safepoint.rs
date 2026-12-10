@@ -50,14 +50,70 @@ use super::{
     StmtKind, TermKind, Ty, TypeDef, Unit,
 };
 
-/// Annotate every safepoint in the program with its live set.
-pub fn annotate(unit: &mut Unit) {
+/// Annotate every safepoint in the program with its live set, and — when
+/// `frames` (`-C gc=precise`) — give every function that holds a root across
+/// one its shadow-stack frame ([`super::GcFrame`]).
+pub fn annotate(unit: &mut Unit, frames: bool) {
     let types = std::mem::take(&mut unit.types);
     let cx = Roots { defined: &types };
     for f in &mut unit.funcs {
         annotate_function(&cx, f);
+        if frames {
+            f.attrs.frame = frame(&cx, f);
+        }
     }
     unit.types = types;
+}
+
+/// The shadow-stack frame `f` needs: every root some safepoint finds live,
+/// and every root whose address is taken. `None` when that is nobody.
+fn frame(cx: &Roots, f: &Function) -> Option<super::GcFrame> {
+    let roots: HashSet<LocalId> = f
+        .locals
+        .iter()
+        .filter(|l| cx.is_root(&l.ty, 0))
+        .map(|l| l.id)
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    let mut memory: HashSet<LocalId> = HashSet::new();
+    let mut all: HashSet<LocalId> = HashSet::new();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let Some(p) = &s.safepoint {
+                all.extend(p.live.iter().copied());
+            }
+            if let StmtKind::Assign {
+                value: Rvalue::Ref(place),
+                ..
+            } = &s.kind
+                && let Base::Local(l) = place.base
+                && roots.contains(&l)
+                && !place
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, super::Projection::Deref))
+            {
+                // `&x`, `&x.f`, `&x[i]`: the slot itself escapes into a
+                // value, and whoever holds that value may write the root
+                // behind the frame's back. Through a `.*` the address is the
+                // pointee's, and the local is only read.
+                memory.insert(l);
+            }
+        }
+        // A back edge collects nothing yet (no polls before the collector
+        // exists), so its live set is not a frame slot of its own.
+    }
+    all.extend(memory.iter().copied());
+    if all.is_empty() {
+        return None;
+    }
+    let mut roots: Vec<LocalId> = all.into_iter().collect();
+    roots.sort_by_key(|l| l.0);
+    let mut memory: Vec<LocalId> = memory.into_iter().collect();
+    memory.sort_by_key(|l| l.0);
+    Some(super::GcFrame { roots, memory })
 }
 
 /// What the root question needs: the flattened definitions, which is where a

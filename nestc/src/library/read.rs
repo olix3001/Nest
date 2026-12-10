@@ -59,6 +59,23 @@ pub fn load(
     if header.target != session.target_module_source() {
         return Err("it was compiled for a different target or profile; rebuild it".to_string());
     }
+    // A library built without the collector's books cannot be linked into code
+    // that keeps them, nor the other way round: a frame missing from the shadow
+    // stack is a root the collector never sees (`-C gc`).
+    let gc = |settings: &str| {
+        settings
+            .lines()
+            .find_map(|l| l.strip_prefix("gc="))
+            .unwrap_or("precise")
+            .to_string()
+    };
+    let want = session.options.gc.name();
+    let have = gc(&header.settings);
+    if have != want {
+        return Err(format!(
+            "it was compiled with `-C gc={have}`, and this build uses `-C gc={want}`; rebuild it"
+        ));
+    }
     if let Some(existing) = session.libraries.iter_mut().find(|l| l.name == header.name) {
         // The same library named twice — once directly, once as another's
         // dependency — is one library, importable if either said so.
