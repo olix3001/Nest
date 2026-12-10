@@ -274,6 +274,15 @@ barriers is a build setting, `-C gc=precise|none`, recorded in every `.nlib` and
 checked at link (mixing is an error): a no-std program with a bump allocator
 pays nothing.
 
+As implemented (after 1d): a `--no-std` *program* defaults to `gc=none`
+(`-C gc=precise` opts in); a library defaults to `precise` either way, since a
+collecting program may link it. The link check is one-way: a `precise` build
+refuses a `none` library (its frames would be missing), but a `none` build may
+read a `precise` library (`Session::precise_libraries`) and then still defines
+`nest_gc_top` and `_NEbarrier` for it — that is how a `--no-std` program uses
+a `core` built as a library. The 1e collector package (`gc=none`, linked into
+precise programs) still needs its `#lang("collector")` exemption.
+
 ### `drop`, frees and finalizers
 
 `drop(p)` and escape-analysis frees stay hints. In the nursery a free is ignored

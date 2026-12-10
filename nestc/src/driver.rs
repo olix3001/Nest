@@ -91,8 +91,9 @@ settings (-C):
                          beside this compiler
   overflow=trap|wrap     what a run-time integer overflow does (default: trap)
   opt-level=0|1|2|3|s|z  how hard the backend optimizes (default: 0)
-  gc=precise|none        keep a shadow stack and static root tables for a
-                         precise collector, or not (default: precise)
+  gc=precise|none        keep a shadow stack, static root tables and write
+                         barriers for a precise collector, or not (default:
+                         precise; none for a --no-std program)
   target-cpu=<name>      the processor the code may assume: generic (default),
                          native for this one, or any name the backend knows
   pointer-width=16|32|64 override the target's pointer width
@@ -504,6 +505,13 @@ impl Invocation {
             target: info.target(),
             ..Options::default()
         };
+        // A program built without `std` has no collector unless it brings one,
+        // so it keeps no books for one unless `-C gc=precise` asks. A library
+        // keeps them whatever: it may be linked into a program that collects.
+        let library = self.emit.as_ref().is_some_and(|e| e.nlib);
+        if self.no_std && !library {
+            options.gc = crate::common::options::GcMode::None;
+        }
         // And the `-C` overrides land on top, which is the order that makes them
         // overrides: `-C pointer-width=32` is a person saying they know better than
         // the triple, and it is allowed to.
@@ -701,6 +709,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<ExitCode, String> {
             &lir::gc_desc::RootTables {
                 own: session.pkg_of.get(&file).cloned().unwrap_or_default(),
                 libraries: session.libraries.iter().map(|l| l.name.clone()).collect(),
+                precise_libraries: session.precise_libraries,
             },
         );
         if emit.lir {
@@ -1271,6 +1280,28 @@ mod tests {
         assert!(e.link);
         assert!(!e.ast && !e.ir && !e.mono && !e.lir);
         assert!(e.backend.is_empty());
+    }
+
+    /// A `--no-std` program keeps no collector's books unless `-C gc=precise`
+    /// asks; a `--no-std` library keeps them, since a program that collects
+    /// may link it.
+    #[test]
+    fn a_no_std_program_defaults_to_gc_none() {
+        use crate::common::options::GcMode;
+        let gc = |args: &[&str]| {
+            let inv = Invocation::parse(args.iter().map(|s| s.to_string())).expect("parses");
+            inv.backend().expect("a backend").1.gc
+        };
+        assert_eq!(gc(&["--no-std", "a.nest"]), GcMode::None);
+        assert_eq!(
+            gc(&["--no-std", "-C", "gc=precise", "a.nest"]),
+            GcMode::Precise
+        );
+        assert_eq!(
+            gc(&["--no-std", "--emit", "nlib", "a.nest"]),
+            GcMode::Precise
+        );
+        assert_eq!(gc(&["a.nest"]), GcMode::Precise);
     }
 
     /// An `--emit` list names **only** what it names: asking for the LIR is not

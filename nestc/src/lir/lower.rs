@@ -324,7 +324,7 @@ pub fn lower_against_libraries(
             &mut unit,
             allocator,
             options.target,
-            options.gc == crate::common::options::GcMode::Precise,
+            options.gc == crate::common::options::GcMode::Precise || roots.precise_libraries,
         );
         super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
@@ -344,7 +344,8 @@ pub fn lower_against_libraries(
     });
     // Defined whenever something will read them: code with frames names the
     // head, and `std`'s runtime names both.
-    if !options.library && (precise || options.std_runtime) {
+    // A precise library in a `gc=none` program names the head too.
+    if !options.library && (precise || options.std_runtime || roots.precise_libraries) {
         let libraries: &[String] = if precise { &roots.libraries } else { &[] };
         super::entry::define_gc(&mut unit, own, libraries);
     }

@@ -44,7 +44,9 @@ twig then passes `nestc --no-std`, and does not build or hand over `std` at all.
 With `nestc` directly, pass `--no-std` yourself. Either way:
 
 - any `import <std/...>` is an error;
-- the program is linked **without** `std`'s runtime and the collector;
+- the program is linked **without** `std`'s runtime and the collector, and
+  defaults to `-C gc=none` (no shadow stack, root tables or write barriers;
+  `-C gc=precise` opts back in for a program that brings a precise collector);
 - the program must claim `#lang("panic_handler")`, and a global allocator if it
   allocates.
 

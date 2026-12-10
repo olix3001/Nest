@@ -60,8 +60,10 @@ pub fn load(
         return Err("it was compiled for a different target or profile; rebuild it".to_string());
     }
     // A library built without the collector's books cannot be linked into code
-    // that keeps them, nor the other way round: a frame missing from the shadow
-    // stack is a root the collector never sees (`-C gc`).
+    // that keeps them: a frame missing from the shadow stack is a root the
+    // collector never sees (`-C gc`). The other way round is only wasted work —
+    // nothing collects in a `gc=none` program — and it is how a `--no-std`
+    // program (`gc=none` by default) uses a `core` built as a library.
     let gc = |settings: &str| {
         settings
             .lines()
@@ -71,7 +73,9 @@ pub fn load(
     };
     let want = session.options.gc.name();
     let have = gc(&header.settings);
-    if have != want {
+    if have == "precise" && want == "none" {
+        session.precise_libraries = true;
+    } else if have != want {
         return Err(format!(
             "it was compiled with `-C gc={have}`, and this build uses `-C gc={want}`; rebuild it"
         ));

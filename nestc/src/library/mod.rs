@@ -866,6 +866,19 @@ main :: func () {
         );
     }
 
+    /// A `gc=none` build may read a library that keeps the collector's books
+    /// (a `--no-std` program over `core`), and is told so, so the program
+    /// still defines what the library's code refers to.
+    #[test]
+    fn a_gc_none_build_reads_a_precise_library() {
+        use crate::common::options::GcMode;
+        let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", "")));
+        session.options.gc = GcMode::None;
+        let path = std::path::Path::new(NOWHERE);
+        super::read::load(&mut session, &core().0, &core().1, path, true).expect("core loads");
+        assert!(session.precise_libraries);
+    }
+
     /// Metadata of another format is refused by name rather than misread.
     #[test]
     fn metadata_of_another_format_is_refused() {

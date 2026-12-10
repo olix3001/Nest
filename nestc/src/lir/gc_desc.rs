@@ -65,6 +65,9 @@ pub struct RootTables {
     pub own: String,
     /// The libraries the program links, each of which emitted its own table.
     pub libraries: Vec<String>,
+    /// One of those libraries was built with `-C gc=precise` though this
+    /// build is not, so a program still defines what its code refers to.
+    pub precise_libraries: bool,
 }
 
 /// The descriptor's `flags` bit for a `make`: the object is an array.

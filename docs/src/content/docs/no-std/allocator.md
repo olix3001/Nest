@@ -36,11 +36,18 @@ is then one element's. A collector traces objects with it; an allocator that
 does not trace (a bump pointer, an arena) ignores it. The format is described
 in [The precise collector](../../internals/gc/#object-header-and-type-descriptors).
 
-By default (`-C gc=precise`) the compiled code also keeps a precise collector's
-books: a shadow-stack frame in every function that holds a reference across a
-call, and a table of the statics that hold references. A program whose
-allocator never traces can be built with `-C gc=none` and pays for none of it;
-every library it links must then be built the same way.
+A program built with `--no-std` defaults to `-C gc=none`: there is no
+collector unless it brings one, so the compiled code keeps no books for one.
+A program whose allocator is a precise collector opts in with
+`-C gc=precise`, and the compiled code then keeps that collector's books: a
+shadow-stack frame in every function that holds a reference across a call, a
+table of the statics that hold references, and a write barrier
+(`_NEbarrier`, a no-op the compiler defines for now) after every store of a
+reference into memory that may be in the heap. Every library such a program
+links must be built with `gc=precise` too. Libraries keep the books by
+default even with `--no-std` (a collecting program may link them); a
+`gc=none` program may still link one, and only pays for the books it does
+not use.
 
 `free` is what the compiler's escape analysis calls when it can prove an
 allocation is no longer reachable, and what `drop(p)` calls. The collector

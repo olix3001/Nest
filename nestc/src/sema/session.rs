@@ -343,6 +343,10 @@ pub struct Session {
     /// Packages read in from a library's metadata rather than compiled here, in
     /// the order they were read (`crate::library`).
     pub libraries: Vec<crate::library::Loaded>,
+    /// A loaded library keeps the collector's books (`-C gc=precise`) though
+    /// this build does not: the program then still defines the shadow-stack
+    /// head and the write barrier it calls (`crate::library::read`).
+    pub precise_libraries: bool,
     /// The first IR id this session's own lowering allocated: every id below it
     /// belongs to a library.
     pub own_ir_base: u32,
@@ -470,6 +474,7 @@ impl Session {
             entry_dir: None,
             entry_base: None,
             libraries: Vec::new(),
+            precise_libraries: false,
             own_ir_base: 0,
             ir_before_mono: 0,
             defs_before_mono: 0,
