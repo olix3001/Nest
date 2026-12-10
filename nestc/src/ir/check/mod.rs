@@ -72,7 +72,7 @@ pub fn run(
 /// children" and "does control pass through" are different questions. They are
 /// still covered here so that this stays a complete traversal on its own rather
 /// than one that depends on its callers to be correct.
-pub(super) fn children_of(e: &Expr, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn children_of(e: &Expr, f: &mut impl FnMut(&Expr)) {
     match &e.kind {
         ExprKind::Lit(_)
         | ExprKind::Local(_)
@@ -118,7 +118,7 @@ pub(super) fn children_of(e: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
-pub(super) fn block_children(b: &Block, f: &mut impl FnMut(&Expr)) {
+pub(crate) fn block_children(b: &Block, f: &mut impl FnMut(&Expr)) {
     b.stmts.iter().for_each(|s| stmt_children(s, f));
     if let Some(t) = &b.tail {
         f(t);

@@ -429,7 +429,13 @@ global allocator) with `std/rt/alloc.nest` claiming it by default.
 - **Compiled frameless.** Every function declared in the directory of the
   `#lang("collector")` claim gets no shadow-stack frame and no write barrier
   (`FunctionAttrs::collector`, `lir::lower::mark_collector`), whatever the
-  build's mode: `core` stays one precise library.
+  build's mode: `core` stays one precise library. Since nothing it allocated
+  would be seen, the directory may not allocate: a `new`, a `make`, a
+  closure that captures, a local a closure shares, or an address that
+  outlives its frame there is a compile error
+  (`sema::report_collector_allocations`). A collector built as its own
+  `gc=none` library records `collector=true` and still links into precise
+  programs.
 - **The floor** is a `core.gc.Floor` of `*extern("c")` functions (pages, the
   shadow stack's head, the root tables, options, a failure report, a verify
   counter) the program installs with `gc_install` before its first

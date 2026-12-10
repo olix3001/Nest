@@ -3727,11 +3727,32 @@ fn only_an_escaping_address_is_promoted() {
 /// Every program-wide lowering of `src`, with `options`: every unit, not only
 /// the entry file's.
 fn lir_units(src: &str, options: crate::common::options::Options) -> Vec<crate::lir::Unit> {
-    let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    lir_units_of(&[("main", src)], options)
+}
+
+/// [`lir_units`] of a program in several in-memory files, the entry first.
+fn lir_units_of(
+    files: &[(&str, &str)],
+    options: crate::common::options::Options,
+) -> Vec<crate::lir::Unit> {
+    let mut session = collector_session(files, options);
+    let file = session.load_entry(files[0].0).expect("entry loads");
+    analyze(&mut session, file);
+    lowered_units(&session)
+}
+
+/// A session over in-memory `files` with `core` loaded.
+fn collector_session(files: &[(&str, &str)], options: crate::common::options::Options) -> Session {
+    let loader = files
+        .iter()
+        .fold(MemLoader::new(), |l, (name, src)| l.with(name, src));
+    let mut session = Session::with_loader(Box::new(loader));
     session.options = options;
     crate::testing::with_core(&mut session);
-    let file = session.load_entry("main").expect("entry loads");
-    analyze(&mut session, file);
+    session
+}
+
+fn lowered_units(session: &Session) -> Vec<crate::lir::Unit> {
     assert!(!session.has_errors(), "{:#?}", session.diagnostics);
     let layouts = crate::ir::layout::Layouts::new(
         &session.defs,
@@ -3933,6 +3954,126 @@ fn a_root_live_across_a_call_gets_a_frame_slot() {
         ..options
     };
     assert!(frame_names(&lir_units(src, none), "keep").is_none());
+}
+
+/// The collector's directory (that of the file claiming `#lang("collector")`)
+/// is compiled with no shadow-stack frame and no write barrier, whatever the
+/// build's mode; the same function anywhere else gets both.
+#[test]
+fn the_collectors_directory_gets_no_frames_or_barriers() {
+    let body = "@public(all) Node :: struct { next: *Node, n: i32 }\n\
+                other :: func () { }\n\
+                @public link :: func (a: *mut Node, b: *Node) -> i32 {\n\
+                    other()\n\
+                    a.*.next = b\n\
+                    return b.n\n\
+                }\n";
+    let claim = "@public Books :: #lang(\"collector\") struct {}\n";
+    let main = format!(
+        "{HALT}{{ Books }} :: import \"gc/claim.nest\"\n\
+         gc :: import \"gc/heap.nest\"\n\
+         drive :: func (a: *mut gc.Node, b: *gc.Node, c: *mut Node, d: *Node) -> i32 {{ return gc.link(a, b) + link(c, d) }}\n\
+         main :: func () {{ }}\n{body}"
+    );
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let units = lir_units_of(
+        &[("main", &main), ("gc/claim", claim), ("gc/heap", body)],
+        options,
+    );
+    let funcs: Vec<&crate::lir::Function> = units
+        .iter()
+        .flat_map(|u| u.funcs.iter())
+        .filter(|f| (f.name == "link" || f.name.ends_with(".link")) && !f.blocks.is_empty())
+        .collect();
+    assert_eq!(funcs.len(), 2, "both `link`s are compiled");
+    let barriers = |f: &crate::lir::Function| {
+        f.blocks
+            .iter()
+            .flat_map(|b| b.stmts.iter())
+            .filter(|s| s.barrier)
+            .count()
+    };
+    for f in funcs {
+        let collector = f.attrs.collector;
+        let frame = f.attrs.frame.is_some();
+        if collector {
+            assert!(!frame, "the collector's `link` has a frame");
+            assert_eq!(barriers(f), 0, "the collector's `link` has a barrier");
+        } else {
+            assert!(frame, "the program's `link` has no frame");
+            assert_eq!(barriers(f), 1, "the program's `link` has no barrier");
+        }
+    }
+}
+
+/// The collector allocates nothing: a `new`, a `make`, a closure that
+/// captures or an address that outlives its frame in the collector's
+/// directory is an error, and the same code outside it is not.
+#[test]
+fn the_collector_allocates_nothing() {
+    let claim = "@public Books :: #lang(\"collector\") struct {}\n";
+    let body = "{ new, make } :: import <core/mem>\n\
+                Node :: struct { n: i32 }\n\
+                @public one :: func () -> *Node { return new.<Node>() }\n\
+                @public many :: func () -> []mut i32 { return make.<i32>(4) }\n\
+                @public closes :: func (k: i32) -> i32 {\n\
+                    const f := { x: i32 in x + k }\n\
+                    return f(1)\n\
+                }\n\
+                @public escapes :: func () -> *i32 {\n\
+                    let x: i32 := 1\n\
+                    return &x\n\
+                }\n\
+                @public plain :: func (k: i32) -> i32 {\n\
+                    const f := { x: i32 in x + 1 }\n\
+                    return f(k)\n\
+                }\n";
+    let main = format!(
+        "{HALT}{{ Books }} :: import \"gc/claim.nest\"\n\
+         gc :: import \"gc/heap.nest\"\n\
+         elsewhere :: import \"heap.nest\"\n\
+         main :: func () {{ }}\n"
+    );
+    let options = crate::common::options::Options {
+        no_std: true,
+        ..Default::default()
+    };
+    let mut session = collector_session(
+        &[
+            ("main", &main),
+            ("gc/claim", claim),
+            ("gc/heap", body),
+            ("heap", body),
+        ],
+        options,
+    );
+    // A global allocator, so that the code outside the collector may allocate.
+    let file = session.load_entry("main").expect("entry loads");
+    analyze(&mut session, file);
+    let errors: Vec<(String, String)> = session
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.starts_with("the collector allocates nothing"))
+        .map(|d| {
+            let at = d.labels.first().map(|l| l.span);
+            let name = at
+                .and_then(|at| session.sources.file(at.file))
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            (name, d.message.clone())
+        })
+        .collect();
+    assert!(
+        errors.iter().all(|(file, _)| file.ends_with("gc/heap")),
+        "only the collector's directory is held to it: {errors:#?}"
+    );
+    let has = |what: &str| errors.iter().filter(|(_, m)| m.contains(what)).count();
+    assert_eq!(has("and this does"), 2, "`new` and `make`: {errors:#?}");
+    assert_eq!(has("a closure that captures"), 1, "{errors:#?}");
+    assert_eq!(has("outlives"), 1, "{errors:#?}");
 }
 
 /// A build's static root table lists the statics that hold a reference, each

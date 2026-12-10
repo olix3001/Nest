@@ -374,30 +374,50 @@ pub fn lower_against_libraries(
 /// `#lang("collector")`, or below it. A directory rather than one file, so the
 /// collector may be split into files that import each other.
 fn mark_collector(unit: &mut super::Unit, defs: &DefTable, lang: &LangItems, sources: &SourceMap) {
-    let Some(file) = lang
-        .get("collector")
-        .map(|d| defs.resolve_alias(d))
-        .and_then(|d| defs.get(d).file)
-    else {
+    let Some(dir) = CollectorDir::of(defs, lang, sources) else {
         return;
     };
-    let Some(name) = sources.file(file).map(|f| f.name.replace('\\', "/")) else {
-        return;
-    };
-    // A file at the root of nothing (an in-memory entry) is a directory of one.
-    let dir = name.rfind('/').map(|i| &name[..=i]);
     for f in &mut unit.funcs {
         let Some(span) = f.span else { continue };
-        let inside = sources.file(span.file).is_some_and(|s| {
-            let path = s.name.replace('\\', "/");
-            match dir {
-                Some(dir) => path.starts_with(dir),
-                None => path == name,
-            }
-        });
-        if inside {
+        if dir.contains(sources, span.file) {
             f.attrs.collector = true;
         }
+    }
+}
+
+/// The files that make up the collector: the directory of the file that
+/// claims `#lang("collector")`, and everything below it.
+pub(crate) struct CollectorDir {
+    /// The claiming file's name, `/`-separated.
+    name: String,
+    /// Its directory, with the trailing `/`; `None` for a file at the root of
+    /// nothing (an in-memory entry), which is a directory of one.
+    dir: Option<String>,
+}
+
+impl CollectorDir {
+    pub(crate) fn of(defs: &DefTable, lang: &LangItems, sources: &SourceMap) -> Option<Self> {
+        let file = lang
+            .get("collector")
+            .map(|d| defs.resolve_alias(d))
+            .and_then(|d| defs.get(d).file)?;
+        let name = sources.file(file)?.name.replace('\\', "/");
+        let dir = name.rfind('/').map(|i| name[..=i].to_string());
+        Some(CollectorDir { name, dir })
+    }
+
+    pub(crate) fn contains(
+        &self,
+        sources: &SourceMap,
+        file: crate::common::source::FileId,
+    ) -> bool {
+        sources.file(file).is_some_and(|s| {
+            let path = s.name.replace('\\', "/");
+            match &self.dir {
+                Some(dir) => path.starts_with(dir.as_str()),
+                None => path == self.name,
+            }
+        })
     }
 }
 

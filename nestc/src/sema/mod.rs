@@ -550,6 +550,7 @@ pub fn analyze(session: &mut Session, entry: FileId) {
     session.diagnostics.extend(diags);
     check_lang_hooks(session);
     resolve_global_allocator(session, entry_pkg.as_deref());
+    report_collector_allocations(session);
 
     // The backstop, and it runs **only when nothing else spoke**: an error type
     // that reached here with no diagnostic behind it is a defect in this
@@ -1616,6 +1617,116 @@ fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
             );
         }
     }
+}
+
+/// The collector allocates nothing (`docs/.../internals/gc.md`): every function
+/// in the directory of the `#lang("collector")` claim is compiled with no
+/// shadow-stack frame and no write barrier, so an object it made would be
+/// invisible to the collection it may be running. Each such function compiled
+/// here is reported at its first `new` or `make`, its first closure that
+/// captures, or the first address it takes that outlives its frame.
+fn report_collector_allocations(session: &mut Session) {
+    let Some(dir) =
+        crate::lir::lower::CollectorDir::of(&session.defs, &session.lang_items, &session.sources)
+    else {
+        return;
+    };
+    let inside = |session: &Session, f: &crate::ir::Function| {
+        session.defs.get(f.def).file.is_some_and(|file| {
+            !session.is_foreign_file(file) && dir.contains(&session.sources, file)
+        })
+    };
+    let funcs: Vec<&crate::ir::Function> = session
+        .linked
+        .funcs()
+        .filter(|f| inside(session, f))
+        .collect();
+    if funcs.is_empty() {
+        return;
+    }
+    let mut found: Vec<(FileSpan, &str)> = Vec::new();
+    for f in &funcs {
+        if let Some(at) =
+            crate::ir::check::first_allocation(f).and_then(|id| session.ir_meta.span(id))
+        {
+            found.push((at, "the collector allocates nothing, and this does"));
+        }
+        if let Some(at) = first_capturing_closure(&session.defs, &session.ir_meta, f) {
+            found.push((
+                at,
+                "the collector allocates nothing, and a closure that captures may: pass what it \
+                 needs as an argument instead",
+            ));
+        }
+        let shares = session
+            .ir_meta
+            .get::<crate::ir::Boxed>(f.id)
+            .is_some_and(|b| !b.0.is_empty());
+        if shares && let Some(at) = session.ir_meta.span(f.id) {
+            found.push((
+                at,
+                "the collector allocates nothing, and a local a closure shares lives in a cell \
+                 on the heap",
+            ));
+        }
+    }
+    let promoted = crate::lir::promote::analyze(session.linked.funcs());
+    for f in &funcs {
+        if promoted.locals.get(&f.id).is_some_and(|l| !l.is_empty())
+            && let Some(at) = session.ir_meta.span(f.id)
+        {
+            found.push((
+                at,
+                "the collector allocates nothing, and an address taken in this function outlives \
+                 it and so is moved to the heap",
+            ));
+        }
+    }
+    for t in &promoted.temps {
+        if let Some(at) = session.ir_meta.span(*t)
+            && !session.is_foreign_file(at.file)
+            && dir.contains(&session.sources, at.file)
+        {
+            found.push((
+                at,
+                "the collector allocates nothing, and the address of this temporary outlives the \
+                 function and so is moved to the heap",
+            ));
+        }
+    }
+    found.sort_by_key(|(at, _)| (at.file, at.span.start));
+    found.dedup_by_key(|(at, _)| (at.file, at.span.start));
+    for (at, msg) in found {
+        session.error(at.file, at.span, msg);
+    }
+}
+
+/// The first closure in `f` that captures something: a value of a closure's
+/// type built with at least one field.
+fn first_capturing_closure(
+    defs: &DefTable,
+    meta: &crate::ir::Meta,
+    f: &crate::ir::Function,
+) -> Option<FileSpan> {
+    fn walk(defs: &DefTable, e: &crate::ir::Expr, found: &mut Option<crate::ir::IrId>) {
+        if found.is_some() {
+            return;
+        }
+        if let crate::ir::ExprKind::Construct {
+            def: Some(d),
+            fields,
+        } = &e.kind
+            && !fields.is_empty()
+            && defs.get(*d).kind == def::DefKind::Closure
+        {
+            *found = Some(e.id);
+            return;
+        }
+        crate::ir::check::children_of(e, &mut |c| walk(defs, c, found));
+    }
+    let mut found = None;
+    crate::ir::check::block_children(f.body.as_ref()?, &mut |e| walk(defs, e, &mut found));
+    found.and_then(|id| meta.span(id))
 }
 
 /// With no global allocator, the first place the program's own code
