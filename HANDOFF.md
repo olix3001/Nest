@@ -62,11 +62,46 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   sockets, no WSAStartup); `--no-std` own-entry link uses GNU flags; re-check
   `nestc --emit ast`.
 
+## Resume here (session ended mid-1e, 2026-12-10)
+
+The orchestrating session ran out of budget and stopped the 1e agent mid-task.
+Its uncommitted work is parked on branch **`wip/1e-collector`** (one commit,
+`9512128 wip: nest collector`, on top of main). It is **untested and probably
+does not build**; `main` is clean and green (861 pass / 4 known failures).
+
+What the branch holds:
+- `packages/core/gc/`: `gc.nest` (moved from `core/mem/gc.nest`), `floor.nest`,
+  `heap.nest`, `mark.nest`, `table.nest` (~950 lines, the agent was still
+  writing them — review before trusting).
+- Partial edits in `nestc/build.rs`, `codegen/link.rs`, `runtime/nest_runtime.c`
+  (Boehm removal started: ~580 lines deleted), `common/install.rs`,
+  `library/read.rs` (likely the `#lang("collector")` exemption),
+  `lir/barrier.rs`, `lir/entry.rs`, `lir/lower.rs`, `lir/mod.rs`,
+  `lir/safepoint.rs`.
+
+Still to do for 1e (full list in the gc.md 1e row and "Step 1c/1d notes"):
+1. Finish/verify the collector (non-moving mark-sweep, descriptors, shadow
+   stack + `_NEroots` + leak-set roots, `free`, poison mode); claim it from
+   `std/rt/alloc.nest`; `_NEbarrier` forwards to it; non-nursery objects start
+   remembered.
+2. Tolerate dead memory roots pointing at freed objects (object-start bitmap).
+3. `#lang("collector")` package exempt from the gc-mode library check.
+4. Remove Boehm everywhere (build.rs, link.rs, justfile/`BDW_GC_PREFIX`,
+   nest_runtime.c, README, `.github/`, docs) and `NEST_NO_GC`.
+5. Un-ignore `memory_nothing_reaches_is_collected`; add a stress env (collect at
+   every allocation); run the suite under it and under `NEST_GC_VERIFY=1`.
+6. Run the suite on Linux in Docker.
+7. Update gc.md status, memory docs, this file; commit in small pieces.
+
+Next agent: start from `wip/1e-collector` (rebase/squash its WIP into proper
+commits on main, or cherry-pick what is sound). Then 1f (moving nursery), 1g
+(`Pin` + FFI lint), 1h (performance), then steps 2–7 below.
+
 ## Plan and status
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors), 1c done (shadow stack, root tables, `-C gc`, `NEST_GC_VERIFY`), 1d done (write barrier, spec text, `--no-std` → `gc=none`). Next 1e per the plan in `docs/src/content/docs/internals/gc.md`. |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a–1d done. **1e in progress, unfinished** — see "Resume here". Then 1f–1h per gc.md. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
