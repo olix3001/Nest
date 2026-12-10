@@ -11,6 +11,11 @@ with the step it describes (`docs: update handoff`).
   mechanical ones (docs sweeps, renames). Keep each subagent under ~200k tokens of
   context: split a step into sub-steps when it is big, and give the subagent this
   file plus the exact paths it needs instead of having it re-explore everything.
+  Tell every subagent to wrap up (commit, update this file, report) at ~150k
+  tokens. Step 1a overran (228k) by mixing Windows fixes with design work: scope
+  each agent to one sub-step.
+- Subagents may be blocked from editing/committing HANDOFF.md by the permission
+  classifier; the orchestrator then applies the update from the agent's report.
 - Commits: a plain conventional-commits title (`feat: ...`, `fix: ...`,
   `docs: ...`), **no body, no co-author trailer**. Commit as you go, small.
 - Update the docs (`docs/src/content/docs/**`) and the spec (`spec/*.md`) in the
@@ -27,24 +32,76 @@ with the step it describes (`docs: update handoff`).
   21. There is no `cc` on PATH. Docker is available (useful for checking Linux
   builds); WSL has no Linux distro.
 
+## Windows status (after 4515936)
+
+Build and test (Git Bash):
+```
+export LLVM_SYS_211_PREFIX='C:\Users\olimi\Documents\software\llvm-21'
+cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --no-fail-fast
+```
+`just` does not work on Windows yet (`tools` recipe wants `cc` and Boehm).
+
+- nestc links `LLVM-C.dll` on Windows (static LLVM libs use static CRT + rpmalloc
+  and crashed against Rust's CRT); `build.rs::link_llvm_dll` copies the DLL next to
+  `nestc.exe`. inkwell feature `llvm21-1-no-llvm-linking` on Windows only.
+- C compiler: `CC` → `cc` → `clang`; archiver `AR` → `ar` → `llvm-ar`.
+- Temporary no-collector runtime (`NEST_NO_GC`, calloc/free) on Windows or with
+  `NEST_GC=none`; removed in step 1e.
+- `nest_runtime.c` has Windows stand-ins (stack limit, environ, dir listing,
+  binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS; links ws2_32).
+- Program link driver defaults to `clang` + `-rtlib=compiler-rt` on Windows;
+  compiler runs on a 64 MiB thread; source paths normalized to `/`.
+- Tests: 852 pass / 4 fail / 4 ignored of 860 (`cargo test -p nestc --lib`).
+  Failing: 3 × `extern("c")` aggregates (Win64 C ABI not implemented), and
+  `f128_computes_compares_converts_and_prints` (Win64 fp128/i128 convention into
+  `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
+  `the_std_floor_…` (fork), `memory_nothing_reaches_is_collected` (no GC),
+  `recursion_past_the_end_of_the_stack_traps` (ulimit).
+- Not yet run: nest-lsp, twig, core/std suites; Linux not re-checked in Docker.
+- Open for step 3: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int
+  sockets, no WSAStartup); `--no-std` own-entry link uses GNU flags; re-check
+  `nestc --emit ast`.
+
 ## Plan and status
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | pending |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design). Next 1b per the plan in `docs/src/content/docs/internals/gc.md`. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
-| 3 | Windows support (build + tests). | pending |
-| 4 | Comptime/reflection design (proposal for the user first), make `#when` placement consistent. | pending |
+| 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
+| 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 
 ## Decisions so far
 
-- GC: user wants **moving/copying**. LIR already computes precise live sets per
-  safepoint with reloc semantics (`nestc/src/lir/safepoint.rs`,
-  `Safepoint` in `nestc/src/lir/mod.rs`); codegen currently emits nothing for
-  them (`nestc/src/codegen/llvm/unit.rs` header). The lowering (shadow stack vs
-  LLVM statepoints) is the step-1 agent's call; record which and why here.
+- GC design: `docs/src/content/docs/internals/gc.md` (sub-steps 1b–1h with the
+  files per step; 1g needs only 1b, the rest is a chain). In brief: precise
+  **shadow stack** lowered from the LIR live sets (not LLVM statepoints: no stack
+  walker / stackmap parsing, works on wasm32); statics as roots via per-package
+  tables; evacuating nursery of 32 KiB blocks + non-moving mark-sweep mature space
+  + large-object space; one-word header → type descriptor; card-marking barrier;
+  `-C gc=precise|none`; `Pin.<T>` in `core/mem`; collector written in Nest
+  (`packages/core/gc/`, compiled with `gc=none`) plus a tiny C page source.
+- Step 4 (comptime), decided with the user — between C++26 reflection and Zig
+  comptime, **no quoting/codegen** (future):
+  - `comptime` keyword: `comptime for`, `comptime if`, `comptime match`,
+    replacing the parser-level `#comptime for` (`parse_comptime_for` in
+    `nestc/src/parser/expr.rs`, literal ranges only). Expanded/pruned per
+    instantiation during monomorphization; comptime bodies type-checked per copy,
+    dead branches never checked.
+  - Typed member access in an unrolled loop: `v.[m]` (`m` a comptime `Member`).
+  - `comptime for` iterates: const ranges with any const bounds, const
+    arrays/slices, `type_info.<T>().members` / `.variants`; tuples of types later.
+  - Const generics extended to structs and enums (structural equality: ints,
+    bool, char, enums, structs/tuples/arrays of those, `str` by content, floats by
+    bit pattern); any compile-time-known constant may be passed as a generic
+    argument. Rewrite spec §5 (currently forbids aggregate const params). If this
+    proves hard, stop and propose alternatives to the user.
+  - const_eval gets a read-only comptime heap (frozen into rodata) for reflection
+    data (`Member`/`TypeInfo` hold slices and strings).
+  - Runtime reflection (`core/reflect`, `member_dyn`) stays; rewrite std users of
+    it (serialize encode/decode, fmt, …) to the comptime system.
 - `#when`: make placement consistent with the other directives (after `::`, as
   in `tests :: #when(test) namespace {...}`), and document the semantics: a false
   condition removes the declaration entirely (it does not become null).
