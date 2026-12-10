@@ -864,7 +864,8 @@ pub const COLLECT: &str = "_NEcollect";
 pub const LEAK: &str = "_NEleak";
 /// The write barrier (`lir::barrier`): `(slot: *u8, bytes: usize)`, called
 /// after a store of references into memory that may be in the heap.
-/// Defined only under `-C gc=precise`, as a no-op until the collector exists.
+/// Defined only under `-C gc=precise`: a forward to the function claiming
+/// `#lang("gc_barrier")`, or a no-op when nothing claims it.
 pub const BARRIER: &str = "_NEbarrier";
 
 /// Define the allocator's four slots in a program: each a call to the global
@@ -874,11 +875,14 @@ pub const BARRIER: &str = "_NEbarrier";
 /// its own code does not allocate — analysis refuses it otherwise — so an
 /// allocation that arrives here is a library's, and stops the program. The
 /// other three have nothing to do.
+///
+/// `barrier` is `Some` when the program defines [`BARRIER`], holding the
+/// `#lang("gc_barrier")` claim it forwards to, if any.
 pub fn forward_allocator(
     unit: &mut Unit,
     allocator: Option<(GlobalId, [FuncId; 4])>,
     target: Target,
-    barrier: bool,
+    barrier: Option<Option<FuncId>>,
 ) {
     let word = Ty::Int {
         bits: target.pointer_bits as u16,
@@ -959,9 +963,9 @@ pub fn forward_allocator(
             },
         });
     }
-    // The write barrier: nothing to record until a collector moves objects
-    // between generations (step 1e of `docs/.../internals/gc.md`).
-    if barrier {
+    // The write barrier: a forward to the claim of `#lang("gc_barrier")`
+    // (`std`'s: the collector's card marking), or nothing when none is made.
+    if let Some(target) = barrier {
         let ptr = Ty::Ptr(Box::new(Ty::Int {
             bits: 8,
             signed: false,
@@ -977,7 +981,21 @@ pub fn forward_allocator(
             ret: Ty::Void,
             blocks: vec![Block {
                 id: BlockId(0),
-                stmts: Vec::new(),
+                stmts: target
+                    .map(|f| {
+                        vec![Stmt::new(
+                            StmtKind::Call {
+                                dest: None,
+                                callee: Callee::Static(f),
+                                args: vec![
+                                    Operand::Copy(Place::local(LocalId(0))),
+                                    Operand::Copy(Place::local(LocalId(1))),
+                                ],
+                            },
+                            None,
+                        )]
+                    })
+                    .unwrap_or_default(),
                 term: Terminator::new(TermKind::Return(None), None),
                 label: Some("allocator".to_string()),
             }],

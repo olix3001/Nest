@@ -427,6 +427,13 @@ pub struct FunctionAttrs {
     ///
     /// Set by [`safepoint::annotate`]; a backend lowers it.
     pub frame: Option<GcFrame>,
+    /// Part of the collector: declared in the directory of the namespace that
+    /// claims `#lang("collector")`. Compiled as under `-C gc=none` whatever
+    /// the build's mode — no shadow-stack frame, no write barrier — because
+    /// the collector walks the shadow stack and must not be on it, and its
+    /// stores are into memory it manages by hand
+    /// (`docs/src/content/docs/internals/gc.md`).
+    pub collector: bool,
 }
 
 /// Which locals a function's shadow-stack frame holds.

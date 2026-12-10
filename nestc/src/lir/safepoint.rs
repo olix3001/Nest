@@ -58,7 +58,7 @@ pub fn annotate(unit: &mut Unit, frames: bool) {
     let cx = Roots { defined: &types };
     for f in &mut unit.funcs {
         annotate_function(&cx, f);
-        if frames {
+        if frames && !f.attrs.collector {
             f.attrs.frame = frame(&cx, f);
         }
     }

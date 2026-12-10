@@ -42,7 +42,8 @@ pub fn annotate(unit: &mut Unit) {
         roots: Roots { defined: &types },
         globals: &globals,
     };
-    for f in &mut unit.funcs {
+    // The collector's own stores are into memory it manages by hand.
+    for f in unit.funcs.iter_mut().filter(|f| !f.attrs.collector) {
         annotate_function(&cx, f);
     }
     unit.types = types;

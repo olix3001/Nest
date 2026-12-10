@@ -320,12 +320,16 @@ pub fn lower_against_libraries(
             let m = |d: DefId| cx.func_of.get(&defs.resolve_alias(d)).copied();
             Some((global, [m(a.alloc)?, m(a.free)?, m(a.collect)?, m(a.leak)?]))
         });
-        super::entry::forward_allocator(
-            &mut unit,
-            allocator,
-            options.target,
-            options.gc == crate::common::options::GcMode::Precise || roots.precise_libraries,
-        );
+        // The write barrier goes to whichever function claims
+        // `#lang("gc_barrier")` (`std`'s: the collector's), else nowhere.
+        let precise =
+            options.gc == crate::common::options::GcMode::Precise || roots.precise_libraries;
+        let barrier = precise.then(|| {
+            lang.get("gc_barrier")
+                .map(|d| defs.resolve_alias(d))
+                .and_then(|d| cx.func_of.get(&d).copied())
+        });
+        super::entry::forward_allocator(&mut unit, allocator, options.target, barrier);
         super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
     // Every allocation's type descriptor, which the global allocator is
@@ -349,6 +353,7 @@ pub fn lower_against_libraries(
         let libraries: &[String] = if precise { &roots.libraries } else { &[] };
         super::entry::define_gc(&mut unit, own, libraries);
     }
+    mark_collector(&mut unit, defs, lang, sources);
     super::safepoint::annotate(
         &mut unit,
         options.gc == crate::common::options::GcMode::Precise,
@@ -362,6 +367,38 @@ pub fn lower_against_libraries(
     // other and its calls are edges like any others.
     super::recursion::mark(&mut unit);
     super::unit::split(unit, options.codegen_units, sources, !options.library)
+}
+
+/// Mark the collector's functions ([`super::FunctionAttrs::collector`]):
+/// every function declared in the directory of the file namespace that claims
+/// `#lang("collector")`, or below it. A directory rather than one file, so the
+/// collector may be split into files that import each other.
+fn mark_collector(unit: &mut super::Unit, defs: &DefTable, lang: &LangItems, sources: &SourceMap) {
+    let Some(file) = lang
+        .get("collector")
+        .map(|d| defs.resolve_alias(d))
+        .and_then(|d| defs.get(d).file)
+    else {
+        return;
+    };
+    let Some(name) = sources.file(file).map(|f| f.name.replace('\\', "/")) else {
+        return;
+    };
+    // A file at the root of nothing (an in-memory entry) is a directory of one.
+    let dir = name.rfind('/').map(|i| &name[..=i]);
+    for f in &mut unit.funcs {
+        let Some(span) = f.span else { continue };
+        let inside = sources.file(span.file).is_some_and(|s| {
+            let path = s.name.replace('\\', "/");
+            match dir {
+                Some(dir) => path.starts_with(dir),
+                None => path == name,
+            }
+        });
+        if inside {
+            f.attrs.collector = true;
+        }
+    }
 }
 
 /// State shared by every function's lowering: the tables that answer questions
