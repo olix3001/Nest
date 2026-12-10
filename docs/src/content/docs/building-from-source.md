@@ -49,6 +49,29 @@ export PATH="$PWD/nestc/target/release:$PWD/twig/build/release:$PATH"
 
 `just test` runs every test suite, and `just` alone lists the other recipes.
 
+## Windows
+
+Windows support is partial. Run `just` from Git Bash, which provides the `sh`
+its recipes run in. You need:
+
+- Rust through rustup, with the MSVC toolchain (Visual Studio's C++ build
+  tools).
+- `clang` (or a `cc`) on `PATH`, for the runtime and as the program linker.
+- An LLVM 21 build with `llvm-config` and the static libraries, such as the
+  `clang+llvm-21.*-x86_64-pc-windows-msvc` archive from
+  [LLVM's releases](https://github.com/llvm/llvm-project/releases), with
+  `LLVM_SYS_211_PREFIX` set to where it is unpacked.
+
+There is no Boehm collector on Windows: the runtime is built without a
+collector there, so memory a program stops reaching is not reclaimed.
+
+`just build` and `just test` build and test `nestc`, `nest-lsp` and the
+tree-sitter grammar. Everything that builds or runs twig (its bootstrap,
+`build-twig`, and the `core`, `std` and twig suites) says it is skipped,
+because twig does not run on Windows yet: `std` cannot spawn processes there.
+A few compiler tests are ignored on Windows for the same kind of gap, such as
+`extern("c")` aggregates, which do not follow the Win64 calling convention yet.
+
 ## Keep the checkout where you built it
 
 A build **records paths into its checkout** when it is compiled:

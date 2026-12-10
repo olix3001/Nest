@@ -8,6 +8,12 @@
 # nestc/rust-toolchain.toml installs on first use), a C compiler (`cc`), the
 # Boehm collector (bdw-gc), and LLVM 21.
 #
+# On Windows (from Git Bash): `cc` or `clang`, and no Boehm, since the runtime
+# is built without a collector there. nestc, nest-lsp and the grammar build and
+# test; twig does not run on Windows yet (`std` cannot spawn processes there),
+# so everything that builds or runs twig (its bootstrap, `build-twig`, and the
+# `core`, `std` and twig suites) says so and is skipped.
+#
 #   just bootstrap     a fresh machine: everything, twig included
 #   just build         everything, incrementally, once bootstrapped
 #   just test          every test suite there is
@@ -23,8 +29,13 @@ twig_profile := if profile == "release" { "--release" } else { "" }
 
 root := replace(justfile_directory(), '\', '/') # Weird windows stuff...
 bin := root / "nestc/target" / profile
-nestc := bin / "nestc"
-twig := root / "twig/build" / profile / "twig"
+exe := if os_family() == "windows" { ".exe" } else { "" }
+nestc := bin / "nestc" + exe
+twig := root / "twig/build" / profile / "twig" + exe
+
+# Why twig is skipped on this system, or empty where it runs. Every recipe that
+# builds or runs twig checks it first.
+no_twig := if os_family() == "windows" { "twig does not run on Windows yet (std cannot spawn processes there)" } else { "" }
 
 export NESTC := nestc
 
@@ -63,6 +74,7 @@ default:
 # then builds twig the way every other package is built. Once one exists,
 # `build` uses it and this is not needed again.
 [doc("A fresh machine: the compiler, the server, and twig from nothing.")]
+[unix]
 bootstrap: tools build-nestc build-lsp
     @just _step "Bootstrapping twig"
     mkdir -p {{ root }}/twig/build/bootstrap
@@ -70,6 +82,13 @@ bootstrap: tools build-nestc build-lsp
     @just _step "Building twig with itself ({{ profile }})"
     cd {{ root }}/twig && {{ root }}/twig/build/bootstrap/twig build {{ twig_profile }}
     @{{ twig }} --help >/dev/null || (echo "error: the built twig does not run" >&2; exit 1)
+    @just profile={{ profile }} _where
+
+[doc("A fresh machine: the compiler and the server; twig is skipped on Windows.")]
+[windows]
+bootstrap: tools build-nestc build-lsp
+    @just _step "Bootstrapping twig"
+    @echo "skipping: {{ no_twig }}"
     @just profile={{ profile }} _where
 
 # Everything, incrementally. Falls back to a bootstrap if twig is not built yet.
@@ -94,7 +113,9 @@ build-lsp: tools
 [doc("The build tool. Bootstraps first if there is no twig yet.")]
 build-twig: build-nestc
     @just _step "Building twig ({{ profile }})"
-    @if [ -x "{{ twig }}" ]; then \
+    @if [ -n "{{ no_twig }}" ]; then \
+        echo "skipping: {{ no_twig }}"; \
+    elif [ -x "{{ twig }}" ]; then \
         cd {{ root }}/twig && {{ twig }} build {{ twig_profile }}; \
     elif [ -x "{{ root }}/twig/build/bootstrap/twig" ]; then \
         cd {{ root }}/twig && {{ root }}/twig/build/bootstrap/twig build {{ twig_profile }}; \
@@ -143,7 +164,9 @@ test-grammar:
 [doc("`core`'s own tests, through `twig test`.")]
 test-core:
     @just _step "Testing core"
-    @if [ -x "{{ twig }}" ]; then \
+    @if [ -n "{{ no_twig }}" ]; then \
+        echo "skipping core's tests: {{ no_twig }}"; \
+    elif [ -x "{{ twig }}" ]; then \
         cd {{ root }}/packages/core && {{ twig }} test --build-dir {{ root }}/twig/build/tests/core; \
     else \
         echo "twig is not built — skipping core's tests"; \
@@ -156,7 +179,9 @@ test-core:
 [doc("`std`'s own tests, through `twig test`.")]
 test-std:
     @just _step "Testing std"
-    @if [ -x "{{ twig }}" ]; then \
+    @if [ -n "{{ no_twig }}" ]; then \
+        echo "skipping std's tests: {{ no_twig }}"; \
+    elif [ -x "{{ twig }}" ]; then \
         cd {{ root }}/packages/std && {{ twig }} test --build-dir {{ root }}/twig/build/tests/std; \
     else \
         echo "twig is not built — skipping std's tests"; \
@@ -170,7 +195,9 @@ test-std:
 [doc("twig's own tests, through `twig test`.")]
 test-twig:
     @just _step "Testing twig"
-    @if [ -x "{{ twig }}" ] && {{ twig }} --help 2>/dev/null | grep -q '^  test\b'; then \
+    @if [ -n "{{ no_twig }}" ]; then \
+        echo "skipping twig's tests: {{ no_twig }}"; \
+    elif [ -x "{{ twig }}" ] && {{ twig }} --help 2>/dev/null | grep -q '^  test\b'; then \
         cd {{ root }}/twig && {{ twig }} test; \
     else \
         echo "twig is not built — skipping its tests"; \
@@ -194,8 +221,9 @@ docs-build:
 [doc("Check the tools a build needs, and say which is missing.")]
 tools:
     @command -v cargo >/dev/null || (echo "error: cargo not found; install Rust with rustup (https://rustup.rs)" >&2; exit 1)
-    @command -v cc >/dev/null || (echo "error: cc not found; install a C compiler (Xcode command line tools, or gcc/clang)" >&2; exit 1)
-    @test -n "{{ BDW_GC_PREFIX }}" -o -f /usr/include/gc.h -o -f /usr/local/include/gc.h \
+    @command -v cc >/dev/null || { [ "{{ os_family() }}" = windows ] && command -v clang >/dev/null; } \
+        || (echo "error: cc not found; install a C compiler (Xcode command line tools, or gcc/clang; clang on Windows)" >&2; exit 1)
+    @[ "{{ os_family() }}" = windows ] || test -n "{{ BDW_GC_PREFIX }}" -o -f /usr/include/gc.h -o -f /usr/local/include/gc.h \
         || (echo "error: the Boehm collector was not found; install it (\`brew install bdw-gc\`, or your distribution's libgc-dev) or set BDW_GC_PREFIX" >&2; exit 1)
     @test -n "{{ LLVM_SYS_211_PREFIX }}" \
         || (echo "error: LLVM 21 not found; install it (\`brew install llvm@21\`, or your distribution's llvm-21) or set LLVM_SYS_211_PREFIX" >&2; exit 1)
@@ -231,7 +259,7 @@ _step message:
 _where:
     @just _step "Done"
     @printf '  nestc     %s\n  nest-lsp  %s\n  twig      %s\n\n' \
-        "{{ nestc }}" "{{ bin }}/nest-lsp" "{{ twig }}"
-    @printf 'Put them on PATH, for example in your shell profile:\n\n  export PATH="%s:%s:$PATH"\n\n' \
-        "{{ bin }}" "{{ root }}/twig/build/{{ profile }}"
+        "{{ nestc }}" "{{ bin }}/nest-lsp{{ exe }}" "{{ if no_twig == "" { twig } else { "not built: " + no_twig } }}"
+    @printf 'Put them on PATH, for example in your shell profile:\n\n  export PATH="%s:$PATH"\n\n' \
+        "{{ if os_family() == "windows" { "$(cygpath -u '" + bin + "')" } else { bin + ":" + root / "twig/build" / profile } }}"
     @printf 'For Zed, install the dev extension from editors/zed (see editors/README.md).\n'
