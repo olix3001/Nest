@@ -136,6 +136,15 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   re-resolves). Every package keeps its sources under `src/` (like Rust) —
   this includes moving `packages/core` and `packages/std` sources (coordinate
   with step 6). Then write a full `nest.toml` reference page in the docs.
+- Step 7 also adds **workspaces**, Cargo-like and simple: a root `nest.toml`
+  with `[workspace] members = ["packages/*", ...]`; shared values in
+  `[workspace.package]` (version, authors, … — whatever package fields exist) and
+  `[workspace.dependencies]`; a member references them with
+  `version.workspace = true` / `json = { workspace = true }` (or the inline-table
+  equivalent if twig's TOML reader lacks dotted keys — add them if cheap). One
+  `nest.lock` and one build dir at the workspace root; `twig build`/`test` at the
+  root acts on every member, inside a member on that member. Candidate to dogfood:
+  the repo's own `packages/*` + `twig`.
 - `#when`: make placement consistent with the other directives (after `::`, as
   in `tests :: #when(test) namespace {...}`), and document the semantics: a false
   condition removes the declaration entirely (it does not become null).
