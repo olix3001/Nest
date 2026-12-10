@@ -92,7 +92,16 @@ after `nest_init()`. Keeps core free of C declarations; `--no-std` programs
 install their own floor. Boehm removed everywhere (build.rs, link.rs,
 install.rs, nest_runtime.c, justfile, CI, release, README, docs).
 
-Still to do for 1e (sub-step 1e-ii):
+1e-ii **stopped mid-way** (session out of budget). Committed on `gc-1e`
+(601bf24..b21e98e): 1 MiB mmap/VirtualAlloc page chunks; allocation rejected in
+the collector directory; test for the `collector=true` exemption; a test hook
+running nestc's tests under `NEST_GC_STRESS`/`NEST_GC_VERIFY`, and the bugs it
+found (C strings / argv kept reachable across C calls, `parse_f64`, C string
+address without heap move). An uncommitted edit to `internals/gc.md` was left in
+the tree — review it. The agent was about to run Linux (Docker, full + stress)
+and Windows `just test` on HEAD: **neither has been run on b21e98e.**
+
+Still to do for 1e (sub-step 1e-ii), re-check each against the commits above:
 1. Linux (and the POSIX page path) in Docker: `just build` + `just test` incl.
    core/std/twig suites and examples. macOS unchecked (CI will cover it).
 2. Run the whole codegen suite under `NEST_GC_STRESS` and `NEST_GC_VERIFY=1`
