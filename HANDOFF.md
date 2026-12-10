@@ -45,8 +45,8 @@ are `#[cfg_attr(windows, ignore)]`; nest-lsp 41/41 pass.
   and crashed against Rust's CRT); `build.rs::link_llvm_dll` copies the DLL next to
   `nestc.exe`. inkwell feature `llvm21-1-no-llvm-linking` on Windows only.
 - C compiler: `CC` → `cc` → `clang`; archiver `AR` → `ar` → `llvm-ar`.
-- Temporary no-collector runtime (`NEST_NO_GC`, calloc/free) on Windows or with
-  `NEST_GC=none`; removed in step 1e.
+- The core collector (1e) runs on Windows too; `NEST_NO_GC` and Boehm are gone
+  (branch `gc-1e`).
 - `nest_runtime.c` has Windows stand-ins (stack limit, environ, dir listing,
   binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS; links ws2_32).
 - Program link driver defaults to `clang` + `-rtlib=compiler-rt` on Windows;
@@ -56,55 +56,63 @@ are `#[cfg_attr(windows, ignore)]`; nest-lsp 41/41 pass.
   `f128_computes_compares_converts_and_prints` (Win64 fp128/i128 convention into
   `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
   `the_std_floor_…` (fork), `memory_nothing_reaches_is_collected` (no GC),
-  `recursion_past_the_end_of_the_stack_traps` (ulimit).
+  `recursion_past_the_end_of_the_stack_traps` (ulimit). On `gc-1e`: 862 pass /
+  0 fail / 7 ignored (the 4 failures above are now `cfg_attr(windows, ignore)`,
+  `memory_nothing_reaches_is_collected` un-ignored).
 - Not yet run on Windows: twig, core/std suites (twig needs process spawning).
   Linux (Boehm path) re-checked in Docker on 2026-12-10: `just test` all green.
 - Open for step 3: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int
   sockets, no WSAStartup); `--no-std` own-entry link uses GNU flags; re-check
   `nestc --emit ast`.
 
-## Resume here (session ended mid-1e, 2026-12-10)
+## Resume here (1e in progress, 2026-12-10)
 
-The orchestrating session ran out of budget and stopped the 1e agent mid-task.
-Its uncommitted work is parked on branch **`wip/1e-collector`** (one commit,
-`9512128 wip: nest collector`, on top of main). It is **untested and probably
-does not build**; `main` is clean and green (861 pass / 4 known failures).
+Work is on branch **`gc-1e`** (not merged into main, not pushed; main is 9 ahead
+of origin, unpushed — ask the user before pushing). `wip/1e-collector` and
+`git stash@{0}` hold the old WIP and can be dropped once 1e is merged.
 
-What the branch holds:
-- `packages/core/gc/`: `gc.nest` (moved from `core/mem/gc.nest`), `floor.nest`,
-  `heap.nest`, `mark.nest`, `table.nest` (~950 lines, the agent was still
-  writing them — review before trusting).
-- Partial edits in `nestc/build.rs`, `codegen/link.rs`, `runtime/nest_runtime.c`
-  (Boehm removal started: ~580 lines deleted), `common/install.rs`,
-  `library/read.rs` (likely the `#lang("collector")` exemption),
-  `lir/barrier.rs`, `lir/entry.rs`, `lir/lower.rs`, `lir/mod.rs`,
-  `lir/safepoint.rs`.
+1e-i done (commits aca67ce..fc28708): non-moving mark-sweep collector in
+`packages/core/gc/` (`collector.nest` is the `#lang("collector")` +
+`#lang("gc_barrier")` claim; `heap`, `mark`, `table`, `floor`, `gc`). 16-byte
+header (descriptor, count); 32 KiB blocks per size class (31 classes, ≤ 8 KiB)
+with object-start + mark bitmaps; large objects block-aligned on their own;
+address hash table → owner for interior pointers. Roots: shadow-stack frames,
+`_NEroots`, `gc_leak` set; non-object-start references ignored (dead memory
+roots OK). Trigger: allocated-since ≥ survived (min 8 MiB) or `gc_collect()`.
+`free` is a hint; `NEST_GC_POISON` (0xDB, no reuse), `NEST_GC_VERIFY`,
+`NEST_GC_STRESS=<n>`. One dirty flag per block/large object (set on alloc and
+by `_NEbarrier`, cleared by sweep; unread until 1f). Functions in the collector
+directory get no frames/barriers (`FunctionAttrs::collector`). `.nlib` of a
+`gc=none` library claiming `#lang("collector")` carries `collector=true` and may
+link into precise programs (untested: core's collector does not need it).
+**Floor design (orchestrator-accepted):** the C page source is a
+`core.gc.Floor` struct of `*extern("c")` fn pointers installed at run time by
+`core.gc.gc_install(...)`; std's start calls `std/rt/alloc.nest::install_collector()`
+after `nest_init()`. Keeps core free of C declarations; `--no-std` programs
+install their own floor. Boehm removed everywhere (build.rs, link.rs,
+install.rs, nest_runtime.c, justfile, CI, release, README, docs).
 
-Still to do for 1e (full list in the gc.md 1e row and "Step 1c/1d notes"):
-1. Finish/verify the collector (non-moving mark-sweep, descriptors, shadow
-   stack + `_NEroots` + leak-set roots, `free`, poison mode); claim it from
-   `std/rt/alloc.nest`; `_NEbarrier` forwards to it; non-nursery objects start
-   remembered.
-2. Tolerate dead memory roots pointing at freed objects (object-start bitmap).
-3. `#lang("collector")` package exempt from the gc-mode library check.
-4. Remove Boehm everywhere (build.rs, link.rs, justfile/`BDW_GC_PREFIX`,
-   nest_runtime.c, README, `.github/`, docs) and `NEST_NO_GC`.
-5. Un-ignore `memory_nothing_reaches_is_collected`; add a stress env (collect at
-   every allocation); run the suite under it and under `NEST_GC_VERIFY=1`.
-6. Run the suite on Linux in Docker.
-7. Update gc.md status, memory docs, this file; commit in small pieces.
+Still to do for 1e (sub-step 1e-ii):
+1. Linux (and the POSIX page path) in Docker: `just build` + `just test` incl.
+   core/std/twig suites and examples. macOS unchecked (CI will cover it).
+2. Run the whole codegen suite under `NEST_GC_STRESS` and `NEST_GC_VERIFY=1`
+   (e.g. a test hook that sets them for every program run).
+3. Pages from 1 MiB `mmap`/`VirtualAlloc` chunks instead of aligned malloc.
+4. Sema check: no `new`/`make`/capturing closures in the collector directory.
+5. Tests for the `collector=true` exemption and frame/barrier elision.
+6. Update gc.md / this file; merge `gc-1e` into main when green.
 
-Next agent: start from `wip/1e-collector` (rebase/squash its WIP into proper
-commits on main, or cherry-pick what is sound). Then 1f (moving nursery), 1g
-(`Pin` + FFI lint), 1h (performance). **Then step 3 (Windows) in full before
-anything else** (user, 2026-12-10): the whole language — nestc, std, twig, the
-core/std/twig suites, examples — must work on Windows before steps 2, 4–7.
+Then 1f (moving nursery), 1g (`Pin` + FFI lint), 1h (performance). **Then step
+3 (Windows) in full before anything else** (user, 2026-12-10): the whole
+language — nestc, std, twig, the core/std/twig suites, examples — must work on
+Windows before steps 2, 4–7. The user wants the GC fully implemented (1e–1h)
+before anything else.
 
 ## Plan and status
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a–1d done. **1e in progress, unfinished** — see "Resume here". Then 1f–1h per gc.md. |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a–1d done. 1e-i done on branch `gc-1e`; 1e-ii next — see "Resume here". Then 1f–1h per gc.md. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support (build + tests). **Next after step 1; blocks steps 2, 4–7** (user): the whole language works on Windows, std and twig included. | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
