@@ -3,3 +3,7 @@ build/
 *.wasm
 *.dylib
 *.so
+*.dll
+*.obj
+*.lib
+*.exp
