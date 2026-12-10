@@ -86,6 +86,12 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Internals',
+					items: [
+						{ label: 'The precise collector', slug: 'internals/gc', badge: { text: 'Design', variant: 'note' } },
+					],
+				},
+				{
 					label: 'Extensions',
 					items: [
 						{ label: 'Zed', slug: 'extensions/zed' },

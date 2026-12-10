@@ -1,0 +1,367 @@
+---
+title: The precise collector (design)
+description: How Nest replaces Boehm with a precise, moving collector — roots, heap layout, interior pointers, pinning for C, and the plan to build it.
+---
+
+Status: **design, not implemented.** Today every program with `std` links Boehm
+(conservative, non-moving) and Windows links a stand-in that never collects
+(`NEST_NO_GC` in `nestc/runtime/nest_runtime.c`). This page is what replaces
+both, and the order to build it in.
+
+## Goals
+
+- **Precise**: the collector knows every reference. No stack scanning, no
+  guessing, no "looks like a pointer".
+- **Moving**: a young generation is evacuated (copied), which gives bump
+  allocation, compaction and cheap death for short-lived objects.
+- **Portable**: the same design on Linux, macOS, Windows, wasm32 and a no-std
+  target. Nothing may depend on stack unwinding, signal handlers or a C library
+  feature one of those lacks.
+- **Explicit at the C boundary**: an address C holds is either pinned or the
+  compiler says something.
+
+Non-goals for the first version: threads (the runtime is single-threaded
+today), concurrent or incremental marking, finalizers.
+
+## What already exists
+
+- **Precise live sets.** `nestc/src/lir/safepoint.rs` annotates every call,
+  allocation and loop back edge with `Safepoint { live: Vec<LocalId> }`
+  (`nestc/src/lir/mod.rs`): the locals of a *root type* that are read after
+  that point. `live` doubles as the list of `reloc` redefinitions — each live
+  local is a new definition after the safepoint — so no LIR pass can move a
+  load of a reference across a point where the object may have moved. This is
+  the expensive half of a precise collector and it is done.
+- **What counts as a root** is `Roots::is_root` there: a `*T` (except a
+  vtable pointer), a slice / `str` (`{ptr, len}`), a `dyn`, and any aggregate
+  holding one, enums included when a variant does. A `c.ptr.<T>` is
+  `struct { addr: usize }` and is deliberately **not** a root.
+- **Codegen emits nothing** for safepoints (`nestc/src/codegen/llvm/unit.rs`,
+  header). There are no statepoints and no `gcroot`s anywhere.
+- **No type metadata for a collector.** `nestc/src/metadata.rs` is the
+  documentation JSON, unrelated. Allocation goes through the
+  `#lang("global_allocator")` (`core/mem/alloc.nest`,
+  `alloc(size, align)`), which is told nothing about what it allocates.
+- **Early frees**: escape analysis (`lir::escape`) and `drop(p)` both lower to
+  one `drop` instruction → `Allocator.free`. Intrinsics `gc_collect`,
+  `gc_keep_alive`, `gc_pin`, `gc_leak` exist (spec §6.4.1); `gc_pin` and
+  `gc_keep_alive` are no-ops under Boehm.
+- Every local has an `alloca` slot in codegen (`unit.rs`, `slots`), promoted by
+  LLVM's `mem2reg` when nothing takes its address.
+
+## Decision 1: roots through a precise shadow stack
+
+Two candidates.
+
+**LLVM statepoints** (`gc "statepoint-example"`, `RewriteStatepointsForGC`,
+parse `.llvm_stackmaps`). Zero cost when no collection happens, and RS4GC tracks
+base/derived pairs for us. Against it:
+
+- it needs a **stack walker**: return addresses → stack map records, which
+  means forced frame pointers or an unwinder on every target, a different
+  section-start trick per object format (ELF `__start_`, Mach-O `section$start`,
+  COFF grouped sections), and code to parse the format — in the collector;
+- **wasm32 is in `ARCHES`** and has no statepoints at all (no walkable stack);
+- RS4GC recomputes liveness itself from `addrspace(1)` pointers, so the LIR live
+  sets would be thrown away, and every pointer-producing construct in `unit.rs`
+  (GEPs by byte offset, `inttoptr` in `transmute`, `c.ptr`) has to be audited
+  for address-space correctness;
+- it is the least exercised path in LLVM.
+
+**A shadow stack**, written by our own codegen from the LIR live sets (not
+LLVM's `gc "shadow-stack"`, which keeps every root slot live for the whole
+function). Works identically on every target, no-std and wasm included; the
+collector walks a linked list; easy to debug. The cost is a store per live root
+before a safepoint and a load after, and a frame push/pop per function that has
+roots.
+
+**Choice: the shadow stack**, because portability (Windows, wasm32, no-std) is
+a goal and statepoints fail it, and because the precise LIR live sets keep its
+cost low. The lowering is confined to codegen; statepoints remain possible later
+as a per-target optimization behind the same runtime interface.
+
+### Frame layout
+
+A function with at least one root local gets, in its entry block:
+
+```text
+struct Frame {          // an alloca
+    prev:  *Frame       // the caller's frame
+    map:   *FrameMap    // which slots are live *at the current safepoint*
+    slots: [N]word      // root storage
+}
+```
+
+and pushes it: `frame.prev = nest_gc_top; nest_gc_top = &frame` (a global,
+thread-local once threads exist). Every return path pops it. A trap does not
+unwind, so nothing is needed there; `nest_guard_run` (`setjmp`/`longjmp` for
+tests) saves and restores `nest_gc_top`.
+
+Root locals get slot ranges (an aggregate takes as many words as it has).
+Two kinds:
+
+- **Register roots** (address never taken — the common case): at each safepoint,
+  codegen stores the live values into their slots, stores the safepoint's
+  `FrameMap` pointer into `frame.map`, makes the call, then **reloads** every
+  live value from its slot. The reload *is* the LIR `reloc`. Between
+  safepoints the value stays in a register.
+- **Memory roots** (address taken, or an aggregate LIR keeps in memory): the
+  local's storage *is* its slot range for the whole function, zeroed on entry,
+  and every safepoint map lists it. No copy, because a callee may write through
+  the address.
+
+A `FrameMap` is a constant global emitted per safepoint: slot count plus, for
+each live slot range, a type descriptor (below) describing which words are
+references. Safepoints with identical maps share one global.
+
+### Fewer safepoints
+
+Codegen may skip a safepoint (no stores, no reloads) when the callee cannot
+collect: an `extern("c")` function, an intrinsic that does not allocate, or a
+Nest function proven `nogc` by a simple bottom-up call-graph pass (no allocation,
+no indirect call, only `nogc` callees). Back-edge safepoints become a poll:
+`if nest_gc_requested { nest_gc_safepoint() }`, with the stores and reloads on
+the slow path only. This pass is an optimization and lands after correctness.
+
+### Statics and other roots
+
+A `#static` whose type is a root type is a root (spec §2 says statics are not
+traced — that sentence changes: `Lazy.<T>` and caches put heap pointers in
+statics). Each package's LIR emits a constant table
+`_NEroots.<package>: [(addr, descriptor)]`, and the synthesized entry
+(`nestc/src/lir/entry.rs`) passes the list of the program's tables to
+`nest_gc_init`. Per-package tables avoid object-format section tricks.
+
+Other roots: the `gc_leak` set (runtime-owned), the pin table, and
+`nest_gc_top`.
+
+## Decision 2: heap layout
+
+### Object header and type descriptors
+
+Every object has a one-word header:
+
+```text
+header = descriptor pointer | low tag bits
+         (tag: 0 = live, 1 = forwarded → upper bits are the new address,
+          2 = pinned, 4 = marked (mature space))
+```
+
+Objects are 16-byte aligned, which leaves the low four bits for tags.
+`make.<[]T>(n)` objects carry a second word: the element count.
+
+A **type descriptor** is a constant global the compiler emits per laid-out
+type that is allocated or appears in a root:
+
+```text
+struct Desc {
+    size:  u32            // bytes (element size for an array)
+    kind:  u8             // plain, array, tagged-union
+    nrefs: u16
+    refs:  [nrefs]Ref     // word offset + ref kind (pointer, slice-ptr, dyn-data)
+    // tagged-union: tag offset/width + one Desc per variant payload
+}
+```
+
+Enums need the tagged-union form: the flattened payload is `[N]u8` and which
+words are references depends on the tag. A descriptor with no references is
+`nrefs = 0` and the collector never scans the object (large byte buffers,
+strings).
+
+Layouts come from `nestc/src/ir/layout.rs`; descriptors are emitted in LIR
+(`lir/` gains a `gc_desc` module) so the backend stays a translation.
+
+### Spaces
+
+- **Nursery**: a list of 32 KiB blocks, bump-allocated. Minor collection
+  evacuates survivors (Cheney scan) to the mature space. Blocks are the unit so
+  that a block holding a pinned object can stay where it is (below).
+- **Mature space**: non-moving mark-sweep over size-class blocks with free lists
+  (segregated fits). Moving the old generation (compaction) is a later step;
+  the first version moves only the young.
+- **Large objects** (> 8 KiB): allocated straight into a non-moving large-object
+  space, one OS allocation each, mark-sweep.
+- **Remembered set**: a mature or large object written to hold a nursery
+  reference must be recorded. Codegen emits a **write barrier** on every store of
+  a reference into the heap (not into a stack slot):
+  `if (obj is mature && value is young) remember(obj)` — a card table (one byte
+  per 512 bytes of mature space) keeps it to a few instructions.
+
+### Allocation and triggering
+
+- The allocation fast path is inline in Nest: bump `cursor`, compare to `limit`,
+  write the header. The slow path calls `nest_gc_alloc_slow`.
+- A minor collection runs when the nursery is exhausted (nursery size fixed,
+  e.g. 4 MiB, tunable by `NEST_GC_NURSERY`). A major collection runs when the
+  mature + large heap has grown by a factor (2×) since the last major one.
+  `gc_collect()` forces a major one.
+- Memory comes from the OS in 1 MiB chunks (`mmap` / `VirtualAlloc`), or from a
+  no-std program's own `page_source` hook.
+
+### The allocator interface changes
+
+`Allocator.alloc(size, align)` gains the descriptor:
+`alloc(desc: *gc.Desc, size: usize, align: usize)`. A non-collecting allocator
+(bump, arena) ignores it. Whether codegen emits shadow-stack frames and write
+barriers is a build setting, `-C gc=precise|none`, recorded in every `.nlib` and
+checked at link (mixing is an error): a no-std program with a bump allocator
+pays nothing.
+
+### `drop`, frees and finalizers
+
+`drop(p)` and escape-analysis frees stay hints. In the nursery a free is ignored
+(the object dies for free at the next minor collection); in the mature and large
+spaces it returns the cell to its free list immediately, after checking `p`
+points at an object start. `NEST_GC_POISON` keeps its meaning (fill, do not
+reuse). There are **no finalizers**: a file or socket is closed by `defer` /
+`close`, and that stays the language's answer.
+
+## Decision 3: interior and derived pointers
+
+References that point inside an object: a sub-slice `s[2..]`, a `str` cut out
+of another, `&p.*.field`, `&xs[i]`, a closure's environment pointer is a base
+pointer (no issue), a `dyn`'s data pointer may be interior.
+
+- Every block keeps an **object-start bitmap** (one bit per 16 bytes). Given any
+  address inside a block, the collector finds the containing object by scanning
+  the bitmap backward — a few word operations with `clz`. Block lookup is
+  `addr & ~(BLOCK-1)` plus a check that the block belongs to the heap
+  (a chunk table); addresses outside the heap (string literals in `.rodata`,
+  vtables, stack addresses from a non-escaping `&x`, C memory) are left alone.
+- Relocating a derived reference preserves its offset:
+  `new = forward(base) + (addr - base)`.
+- **One-past-the-end**: a slice `xs[len..]` has a pointer just past its object,
+  which may be the start of the *next* object. Rule: the collector does not
+  trace a slice whose length is 0 (it cannot be dereferenced). Its pointer is
+  then unspecified-but-non-null after a collection. This needs one sentence in
+  spec §10 / §3 (an empty slice's pointer has no identity). A `*T` can never be
+  one-past-the-end, so `*T` references are always looked up as-is.
+
+Descriptors tag each reference word with its kind, so the collector knows a
+slice pointer from a plain pointer.
+
+## Decision 4: pinning and the C boundary
+
+### When an address is unsafe to hand to C
+
+Single-threaded, a collection only happens at a safepoint in Nest code. A C call
+that does not call back into Nest therefore cannot see its argument move during
+the call — but **it can if it calls back** (a callback that allocates), and the
+moment threads exist any C call can (a collection on another thread does not
+wait for a thread "in native"). And an address C *keeps* after returning is
+wrong as soon as the object moves.
+
+### `Pin.<T>`: a scope-bound handle (recommended)
+
+In `core/mem` (re-exported from `std`), because FFI is in `core/c` and no-std
+programs use it too:
+
+```nest
+mem :: import <core/mem>
+c   :: import <core/c>
+
+let buf := make.<[]u8>(4096)
+let pin := mem.pin(buf)          // Pin.<[]u8>: the object cannot move now
+defer pin.release()
+c_read(fd, pin.c_ptr(), buf.len()) // c.ptr.<u8>, valid while `pin` is held
+```
+
+- `pin(x)` sets the header's pinned bit and records the object in the pin table
+  (a counted set, so nested pins work). A pinned nursery object's **block** is
+  not evacuated at the next minor collection: it is promoted in place into the
+  mature space (the block becomes a mature block whose other, unpinned survivors
+  are still evacuated). `release()` drops the count.
+- `Pin.<T>` is a root for as long as it is live (it holds the reference), so a
+  pinned object is also kept alive — which fixes the `gc_keep_alive` footgun for
+  the common case.
+- `Pin.c_ptr()` is the sanctioned way to get a `c.ptr.<T>` of a managed object.
+- Allocation that is never moved, for buffers C keeps for a long time:
+  `mem.new_pinned.<T>()` / `mem.make_pinned.<[]T>(n)` allocate straight into the
+  mature/large space with the pinned bit set; they return a `Pin.<T>` whose
+  `release` makes the object collectible again (when unreachable).
+- `gc_pin(x)` (spec §6.4.1) becomes `pin(x)` without the handle (a permanent
+  pin), kept for compatibility.
+
+Alternatives considered: making every object passed to C non-moving at
+allocation (requires knowing at `new` time — impossible in general);
+mostly-copying (Bartlett) conservative pinning of anything C might hold —
+precise is the goal; a `fixed` block (C#) — `Pin` with `defer` is the same thing
+without new syntax.
+
+### The compile-time check
+
+A lint in sema (`nestc/src/sema/`), reported as a **warning** by default
+(promotable to an error with a `#deny(unpinned_c_pointer)`-style attribute once
+lint levels exist):
+
+1. `c.from_ptr(p)` where `p` is a managed `*T` → warning: *"`p` is a managed
+   pointer; the collector may move its object while C holds this address. Pin
+   it (`mem.pin(p).c_ptr()`) or use `c.from_ptr_unpinned` if C does not keep it
+   and does not call back."* `c.from_ptr_unpinned` exists for that documented
+   case and is silent.
+2. An `extern("c")` **declaration** with a parameter or return type that is, or
+   contains, a managed reference (`*T`, `[]T`, `str`, `dyn`, a closure) →
+   error. This makes spec §11.4 ("a pointer is never passed directly") enforced
+   rather than advised, and fixes the contradicting `malloc`/`qsort` example in
+   §11.3, which should use `c.ptr`. `std/os/libc.nest` already complies.
+3. `transmute` of a managed reference to an integer → the same warning as 1.
+
+The check needs only types: a `*T` is managed, a `c.ptr.<T>` is not, `Pin.<T>`
+is the way across. No flow analysis.
+
+## Decision 5: what the collector is written in
+
+**Nest, with a small C (later: no) floor.** Feasible because:
+
+- no-std programs already exist (`docs/.../no-std`), with `#lang("start")`,
+  `#static`, raw `c.ptr` arithmetic, `transmute` and `#inline`;
+- the collector never allocates through itself: its own metadata (pin table,
+  mark stack, remembered set, block lists) lives in memory it gets from the OS
+  page source and manages by hand through `c.ptr`;
+- it must be compiled with **`-C gc=none`** — no shadow-stack frames, no write
+  barriers, no `new`/`make` — and it must not call anything that allocates. A
+  sema check enforces "no `new`/`make`/closures-that-capture in a package
+  compiled with `gc=none` that claims `#lang("collector")`".
+
+What stays in C (`nest_runtime.c`) for the first version: getting pages
+(`mmap`/`VirtualAlloc`), `abort`, and the `setjmp` guard. Step 2 of the
+overhaul moves the rest of the runtime into Nest anyway.
+
+Bootstrapping is not an issue: the compiler is Rust, and the collector is just
+a package (`packages/core/gc/` or `packages/std/rt/gc/`) compiled like `core`.
+Risk: compiler bugs in the collector's own code are hard to debug — mitigated
+by a C reference build of the same algorithm being **unnecessary** if the
+collector has its own unit tests run against a fake heap (`core/rt/test.nest`
+already runs tests with a test allocator).
+
+Placement: `packages/core/gc/` (so no-std programs can opt into it as their
+global allocator) with `std/rt/alloc.nest` claiming it by default.
+
+## Implementation plan
+
+Each sub-step is sized for one fresh agent (< ~150k tokens), ends green on
+`cargo test -p nestc --lib`, and is committed on its own. 1a is this page plus
+the Windows bridge (done).
+
+| # | Sub-step | Touches |
+|---|---|---|
+| 1b | **Type descriptors and the typed allocation path.** LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
+| 1c | **Shadow-stack lowering.** `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
+| 1d | **Write barrier + interior-pointer rules.** Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
+| 1e | **The collector, in Nest (non-moving first).** `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
+| 1f | **Moving nursery.** Block nursery, inline bump fast path (codegen or `#inline` Nest), Cheney evacuation with forwarding headers and derived-pointer relocation, remembered set from 1d's cards, pinned blocks promoted in place, triggers/tuning env vars. Stress mode `NEST_GC_STRESS=1` (collect at every allocation) run over the codegen test corpus. | `packages/core/gc/*`, `nestc/src/codegen/llvm/unit.rs` (inline alloc), `nestc/src/codegen/llvm/tests.rs` |
+| 1g | **`Pin` and the FFI lint.** `core/mem` `Pin.<T>`, `pin`, `new_pinned`, `make_pinned`, `c.from_ptr_unpinned`; `gc_pin` re-expressed; sema lint (warning) on `c.from_ptr` / `transmute` of managed refs, error on managed refs in `extern("c")` signatures; migrate `std`/`twig` call sites; spec §11 and §6.4.1, docs `c-ffi.md`/`memory.md`. | `packages/core/mem/*`, `packages/core/c` (`c.nest`), `nestc/src/sema/` (new lint), `packages/std/**`, `twig/src/**`, `spec/11-c-ffi.md`, `spec/06`, `docs/.../language/c-ffi.md`, `docs/.../language/memory.md` |
+| 1h | **Performance pass.** `nogc` call-graph analysis to drop safepoints, back-edge polls, shared frame maps, benchmarks vs Boehm on Linux (Docker). Optional later: mature-space compaction; statepoints as a per-target alternative. | `nestc/src/lir/safepoint.rs`, `codegen/llvm/roots.rs` |
+
+1g only depends on 1b (types) and can be done any time after it; the rest is a
+chain.
+
+## Open questions for the user
+
+- `Pin` lives in `core/mem` (re-exported by `std`), not only `std` — because
+  `core/c` and no-std programs need it. OK?
+- The `extern("c")` managed-reference rule is an **error**, the `from_ptr` rule a
+  **warning**. Or both errors?
+- Empty slices lose pointer identity across a collection (one spec sentence).
+- First version moves only the nursery; the mature space is non-moving
+  mark-sweep. Acceptable as "moving", with compaction later?
