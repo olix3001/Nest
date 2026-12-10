@@ -1617,10 +1617,6 @@ fn with_stack(exe: &Path, bytes: u64) -> std::process::Command {
 /// Allocating far more than fits in memory, with a little of it kept, leaves the
 /// collector's heap small.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Windows runtime does not collect until the precise collector lands"
-)]
 fn memory_nothing_reaches_is_collected() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;

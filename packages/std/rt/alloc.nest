@@ -1,46 +1,43 @@
-// `std`'s global allocator: the Boehm collector, through the runtime.
+// `std`'s global allocator: the precise collector of `core/gc`.
 //
 // Everything `new`, `make` and a promoted address allocate comes from here in
 // a program with `std`, and is collected when nothing reaches it. A program
 // that wants another allocator claims `#lang("global_allocator")` itself, and
-// its claim beats this one (§9); a precise collector is another `Allocator` in
-// the same place.
+// its claim beats this one (§9).
+//
+// The collector is Nest; what it needs of the machine — pages, its options
+// from the environment, the shadow stack's head and the static root tables
+// every program defines — is the runtime's (`nestc/runtime/nest_runtime.c`),
+// installed here as its floor.
 
-{ Allocator, Desc } :: import <core/mem>
-
-// The collector's allocator. It has no state of its own — the collector's is
-// in the runtime — so the value is only what the claim below needs an address
-// of.
-@public Gc :: struct {}
-
-impl Allocator for Gc {
-    // Zeroed, and aligned for anything: the collector hands out memory aligned
-    // to the largest alignment a C type has, which is every one this language
-    // asks for. Boehm scans conservatively, so `desc` is not needed.
-    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
-        return nest_alloc(size)
-    }
-
-    free :: func (self: *Self, p: *mut u8) -> void {
-        nest_free(p)
-    }
-
-    collect :: func (self: *Self) -> void {
-        nest_gc_collect()
-    }
-
-    leak :: func (self: *Self, p: *mut u8) -> void {
-        nest_gc_leak(p)
-    }
-}
+c :: import <core/c>
+{ Collector, Floor, gc_install } :: import <core/gc>
 
 #lang("global_allocator")
-#static GC: Gc := Gc {}
+#static GC: Collector := Collector {}
 
-// The runtime's side of it (`nestc/runtime/nest_runtime.c`).
+// Hand the collector its floor. The start sequence (`sys.start`) calls it
+// first, before anything allocates.
+@public install_collector :: func () -> void {
+  gc_install(Floor {
+    frames: nest_gc_frames,
+    tables: nest_gc_tables,
+    pages: nest_gc_pages,
+    unpages: nest_gc_unpages,
+    options: nest_gc_options,
+    stress: nest_gc_stress,
+    fail: nest_gc_fail,
+    verified: nest_gc_verified,
+  })
+}
+
 extern("c") {
-    nest_alloc :: func (n: usize) -> *mut u8
-    nest_free :: func (p: *mut u8) -> void
-    nest_gc_collect :: func () -> void
-    nest_gc_leak :: func (p: *mut u8) -> void
+  nest_gc_frames :: func () -> usize
+  nest_gc_tables :: func () -> usize
+  nest_gc_pages :: func (bytes: usize, align: usize) -> usize
+  nest_gc_unpages :: func (p: usize) -> void
+  nest_gc_options :: func () -> u32
+  nest_gc_stress :: func () -> usize
+  nest_gc_fail :: func (what: c.cstr, at: usize, value: usize) -> void
+  nest_gc_verified :: func (frames: usize, roots: usize, statics: usize) -> void
 }

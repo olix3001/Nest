@@ -65,9 +65,16 @@ address as `self`.
 ```
 
 The compiler checks that the claim is a `#static` and that its type implements
-`Allocator`. Claims are ranked like every `#lang` item: `std`'s (the Boehm
-collector) is a default, and a program built with `std` may claim its own
-instead.
+`Allocator`. Claims are ranked like every `#lang` item: `std`'s (the precise
+collector, `core.gc.Collector`) is a default, and a program built with `std`
+may claim its own instead.
+
+A `--no-std` program can use the collector itself: claim a `#static` of
+`core.gc.Collector` and, before anything allocates, install its **floor** —
+the C functions it gets pages, its options and the program's roots from —
+with `core.gc.gc_install(Floor { ... })` (`std/rt/alloc.nest` is the
+example). Build it with `-C gc=precise`, so the program keeps the shadow
+stack the collector walks.
 
 ## A bump allocator
 

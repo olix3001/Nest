@@ -15,15 +15,12 @@ installed today.
   first build.
 - A C compiler, `cc`. It compiles the runtime, and `nestc` uses it as the
   linker for every program.
-- The Boehm collector: `brew install bdw-gc`, or `libgc-dev` on
-  Debian/Ubuntu.
 - LLVM 21: `brew install llvm@21`, or `llvm-21-dev` (with `libpolly-21-dev`
   and `libzstd-dev`) from [apt.llvm.org](https://apt.llvm.org) on
   Debian/Ubuntu.
 
-Homebrew installs are found on their own. Elsewhere, point the build at them
-with `BDW_GC_PREFIX` (the directory holding `include/gc.h`) and
-`LLVM_SYS_211_PREFIX` (LLVM's prefix, e.g. `/usr/lib/llvm-21`). `just tools`
+A Homebrew install is found on its own. Elsewhere, point the build at it
+with `LLVM_SYS_211_PREFIX` (LLVM's prefix, e.g. `/usr/lib/llvm-21`). `just tools`
 checks everything is found.
 
 ## Building
@@ -61,9 +58,6 @@ its recipes run in. You need:
   `clang+llvm-21.*-x86_64-pc-windows-msvc` archive from
   [LLVM's releases](https://github.com/llvm/llvm-project/releases), with
   `LLVM_SYS_211_PREFIX` set to where it is unpacked.
-
-There is no Boehm collector on Windows: the runtime is built without a
-collector there, so memory a program stops reaching is not reclaimed.
 
 `just build` and `just test` build and test `nestc`, `nest-lsp` and the
 tree-sitter grammar. Everything that builds or runs twig (its bootstrap,

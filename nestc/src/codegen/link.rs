@@ -13,8 +13,7 @@
 //!
 //! - the **builtins** (`runtime/nest_builtins.c`), which generated code calls
 //!   for what no instruction does, on every link;
-//! - the **runtime** (`runtime/nest_runtime.c`) and the collector, which `std`
-//!   is built on, on the link of a program built with `std`;
+//! - the **runtime** (`runtime/nest_runtime.c`), which `std` is built on, on the link of a program built with `std`;
 //! - `memcpy` and its siblings (`runtime/nest_mem.c`), on the link of a program
 //!   with **no C library**: one built with `--no-std` that names its own entry
 //!   point, which is linked without the C library's startup or the library
@@ -28,13 +27,6 @@ use std::process::Command;
 
 /// Where the runtime archive `build.rs` produced ended up, if it produced one.
 const RUNTIME: Option<&str> = option_env!("NEST_RUNTIME_LIB");
-
-/// The collector the runtime was compiled against, as tab-separated link-line
-/// arguments: `libgc.a`, or `-L<dir>` and `-lgc`. It comes after the runtime on
-/// every link, `-C runtime=` included — an archive only contributes what
-/// something still needs, so a runtime that does not call Boehm pulls in none of
-/// it.
-const GC: Option<&str> = option_env!("NEST_GC_LIB");
 
 /// The builtins archive `build.rs` produced, if it did.
 const BUILTINS: Option<&str> = option_env!("NEST_BUILTINS_LIB");
@@ -114,23 +106,6 @@ pub fn built_runtime() -> Option<PathBuf> {
         .or_else(|| RUNTIME.map(PathBuf::from).filter(|p| p.exists()))
 }
 
-/// The collector's link-line arguments: the `libgc.a` an installed compiler
-/// ships (with `-lpthread` on Linux, which a static one needs), or what
-/// `build.rs` found.
-fn gc_args() -> Vec<String> {
-    if let Some(lib) = crate::common::install::shipped("libgc.a") {
-        let mut args = vec![lib.to_string_lossy().into_owned()];
-        if cfg!(target_os = "linux") {
-            args.push("-lpthread".to_string());
-        }
-        return args;
-    }
-    GC.into_iter()
-        .flat_map(|l| l.split('\t'))
-        .map(str::to_string)
-        .collect()
-}
-
 impl LinkOptions {
     /// The runtime to link, or the reason there is none.
     ///
@@ -185,26 +160,12 @@ fn built(name: &str, at_build: Option<&str>) -> Option<PathBuf> {
         .or_else(|| at_build.map(PathBuf::from).filter(|p| p.exists()))
 }
 
-/// Warnings the linker emits that nobody reading them can act on.
-///
-/// Apple's linker reports the `REFERENCED_DYNAMICALLY` bit as deprecated for
-/// three Mach exception handlers — `_catch_exception_raise` and its two
-/// neighbours — which Boehm sets with a `.desc` directive in its own source.
-/// They are in the collector's archive, they are printed **once per link** on
-/// macOS, and a Nest program's link is where they surface. There is nothing to
-/// fix here and nothing to fix there; the only thing they do is bury a real
-/// warning under three that are not.
-///
-/// This is a *line* filter and not `-Wl,-w`: every other thing the linker has
-/// to say still reaches the person who ran it.
-const MUFFLED: [&str; 1] = ["REFERENCED_DYNAMICALLY flag on symbol"];
-
 /// Link `objects` into an executable at `out`.
 ///
 /// The linker's own output is **not** rewrapped in this compiler's voice: a
 /// linker's diagnostics are already addressed to a person, and restating them
-/// would only hide which tool actually failed. It is passed through line by
-/// line rather than inherited only so that [`MUFFLED`] can be dropped.
+/// would only hide which tool actually failed. It is passed through as it
+/// came.
 pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<(), String> {
     let mut command = Command::new(&options.linker);
     command.args(objects);
@@ -213,9 +174,6 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     }
     if let Some(builtins) = built("libnest_builtins.a", BUILTINS) {
         command.arg(builtins);
-    }
-    if options.std_runtime {
-        command.args(gc_args());
     }
     if cfg!(windows) {
         // What `libgcc` is elsewhere: the arithmetic no instruction does that
@@ -268,17 +226,9 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     Ok(())
 }
 
-/// Write what the linker said, without the lines that say nothing.
-///
-/// A line the filter does not recognize is written **as bytes**: a linker names
-/// files, and a path is not required to be UTF-8.
+/// Write what the linker said, **as bytes**: a linker names files, and a path
+/// is not required to be UTF-8.
 fn say(said: &[u8], to: &mut impl std::io::Write) {
-    for line in said.split_inclusive(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        if MUFFLED.iter().any(|m| text.contains(m)) {
-            continue;
-        }
-        let _ = to.write_all(line);
-    }
+    let _ = to.write_all(said);
     let _ = to.flush();
 }

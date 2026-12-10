@@ -136,7 +136,7 @@ in besides the program's own objects and `core`'s:
 - `libgcc`, for 128-bit integer division the builtins use.
 
 None of them needs an operating system. `std`'s runtime (`libnest_runtime.a`)
-and the Boehm collector are not linked.
+is not linked, and the collector only if the program claims it.
 
 ## What is missing
 

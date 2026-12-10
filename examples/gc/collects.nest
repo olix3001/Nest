@@ -3,12 +3,9 @@
 // 1 if the collector's heap grew past 64 MB. Exits 0 otherwise.
 
 { new, make } :: import <core/mem>
+{ gc_heap_size } :: import <core/gc>
 
 Node :: struct { next: *mut Node, value: i64 }
-
-extern("c") {
-  GC_get_heap_size :: func () -> usize
-}
 
 // A chain of 1000 nodes stays reachable at a time; the one before it does not.
 main :: func () -> i32 {
@@ -23,6 +20,6 @@ main :: func () -> i32 {
     buf[0] = 1
     i = i + 1
   }
-  if GC_get_heap_size() > 64000000 { return 1 }
+  if gc_heap_size() > 64000000 { return 1 }
   return 0
 }

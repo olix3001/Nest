@@ -8,8 +8,8 @@ free is never *required*. Fresh memory comes from two intrinsics; std
 containers (`Vector`, `HashMap`, …) are built on top of them.
 
 Both allocate from **the global allocator**, the `#static` a program marks
-`#lang("global_allocator")`. With `std` that is the Boehm collector, which is
-what makes the language collected; a program built without `std` brings its own
+`#lang("global_allocator")`. With `std` that is the precise collector of
+`core/gc`, which is what makes the language collected; a program built without `std` brings its own
 (see [The global allocator](../../no-std/allocator/)), and so does one that
 wants something other than the collector.
 

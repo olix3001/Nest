@@ -28,6 +28,7 @@
 // can be read correctly.
 
 c :: import <core/c>
+{ install_collector } :: import "../rt/alloc.nest"
 libc :: import "libc.nest"
 { transmute, new, make } :: import <core/mem>
 
@@ -279,17 +280,17 @@ impl Res {
 /// owns and the collector has never heard of, so a traced pointer would put a
 /// root in a stack frame no collector can walk (`nestc/src/lir/entry.rs`).
 @public start :: #lang("start") func (main: *func () -> i32, argc: c.int, argv: usize) -> c.int {
-  // The runtime first — the collector and the stack limit — before any of the
-  // program's code: `GC_INIT()` has to happen on the main thread before the
-  // first allocation.
+  // The runtime first — the stack limit, then the collector's floor — before
+  // any of the program's code, since the collector cannot allocate without it.
   nest_init()
+  install_collector()
   started_argc = cast.<usize>(argc)
   started_argv = c.ptr.<c.cstr> { addr: argv }
   return main()
 }
 
-// The runtime's initializer (`runtime/nest_runtime.c`): the collector and the
-// stack limit. `std`'s to call, because a program without `std` has no runtime.
+// The runtime's initializer (`runtime/nest_runtime.c`): the stack limit and
+// the standard streams. `std`'s to call, because a program without `std` has no runtime.
 nest_init :: extern("c") func () -> void
 
 @public argc :: func () -> usize { return started_argc }

@@ -18,7 +18,7 @@ installer and no package manager entry yet.
 
 Follow [Building from source](../building-from-source/), then put `nestc` and
 `twig` on your `PATH`. Officially tested targets are `x86_64 Linux` and
-`arm64 macOS`. Other LLVM-supported targets with libc and Boehm GC should work
+`arm64 macOS`. Other LLVM-supported targets with libc should work
 but aren't CI-checked yet.
 
 Check both are found:

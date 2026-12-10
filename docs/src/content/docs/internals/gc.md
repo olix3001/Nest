@@ -3,11 +3,11 @@ title: The precise collector (design)
 description: How Nest replaces Boehm with a precise, moving collector — roots, heap layout, interior pointers, pinning for C, and the plan to build it.
 ---
 
-Status: **design; steps 1b (type descriptors) and 1c (shadow stack, static
-root tables, `-C gc`, verification mode) implemented.** Today every program with `std` links Boehm
-(conservative, non-moving) and Windows links a stand-in that never collects
-(`NEST_NO_GC` in `nestc/runtime/nest_runtime.c`). This page is what replaces
-both, and the order to build it in.
+Status: **steps 1b–1d implemented; 1e (the non-moving collector) in
+progress.** Every program with `std` now allocates from the precise
+mark-sweep collector in `packages/core/gc/`, on every platform; Boehm and the
+`NEST_NO_GC` stand-in are gone from the compiler and the runtime. This page is
+the design and the order it is built in.
 
 ## Goals
 
@@ -41,23 +41,25 @@ today), concurrent or incremental marking, finalizers.
   `safepoint.rs` gives each function holding a root across a call a
   `GcFrame` (register vs memory roots), and `nestc/src/codegen/llvm/roots.rs`
   lowers it as described below. Each build emits its static root table, and a
-  program defines `nest_gc_top` and the table list `_NEroots`. Boehm and the
-  no-GC stand-in ignore all of it; `NEST_GC_VERIFY=1` makes the runtime walk
-  and check it at every allocation.
+  program defines `nest_gc_top` and the table list `_NEroots`;
+  `NEST_GC_VERIFY=1` makes the collector walk and check it at every
+  allocation.
 - **The write barrier (step 1d).** Under `-C gc=precise`,
   `nestc/src/lir/barrier.rs` marks every store of a reference through a `.*`
   (and every `memcpy` into a slice of references) with `Stmt::barrier`, and
   codegen follows the store with `_NEbarrier(slot, bytes)`. A program defines
   `_NEbarrier` beside the allocator's slots (`entry::forward_allocator`), as
-  a no-op until the collector exists.
+  a forward to the claim of `#lang("gc_barrier")` (the collector's), or a
+  no-op when nothing claims it.
 - **Type descriptors (step 1b).** Every `new` / `make` passes the allocated
   type's descriptor to the `#lang("global_allocator")` (`core/mem/alloc.nest`,
-  `alloc(desc, size, align)`); `nestc/src/lir/gc_desc.rs` builds them. Boehm
-  and the no-GC stand-in ignore them.
+  `alloc(desc, size, align)`); `nestc/src/lir/gc_desc.rs` builds them.
 - **Early frees**: escape analysis (`lir::escape`) and `drop(p)` both lower to
   one `drop` instruction → `Allocator.free`. Intrinsics `gc_collect`,
   `gc_keep_alive`, `gc_pin`, `gc_leak` exist (spec §6.4.1); `gc_pin` and
-  `gc_keep_alive` are no-ops under Boehm.
+  `gc_keep_alive` are no-ops while nothing moves.
+- **The collector (step 1e, non-moving).** `packages/core/gc/` — see
+  [As implemented (1e)](#as-implemented-1e) below.
 - Every local has an `alloca` slot in codegen (`unit.rs`, `slots`), promoted by
   LLVM's `mem2reg` when nothing takes its address.
 
@@ -280,8 +282,11 @@ collecting program may link it. The link check is one-way: a `precise` build
 refuses a `none` library (its frames would be missing), but a `none` build may
 read a `precise` library (`Session::precise_libraries`) and then still defines
 `nest_gc_top` and `_NEbarrier` for it — that is how a `--no-std` program uses
-a `core` built as a library. The 1e collector package (`gc=none`, linked into
-precise programs) still needs its `#lang("collector")` exemption.
+a `core` built as a library. A `gc=none` library that claims
+`#lang("collector")` is exempt (its `.nlib` settings say `collector=true`), so
+a collector may be its own package; the one in `core` does not need it, since
+the compiler compiles the directory of the `#lang("collector")` claim as if
+under `gc=none` whatever the build's mode (below).
 
 ### `drop`, frees and finalizers
 
@@ -413,6 +418,46 @@ already runs tests with a test allocator).
 Placement: `packages/core/gc/` (so no-std programs can opt into it as their
 global allocator) with `std/rt/alloc.nest` claiming it by default.
 
+## As implemented (1e)
+
+- **Where.** `packages/core/gc/`: `collector.nest` (the `Collector`
+  allocator, claiming `#lang("collector")`; the write barrier, claiming
+  `#lang("gc_barrier")`; `gc_install`, `gc_heap_size`), `heap.nest` (blocks,
+  size classes, large objects, sweep, free), `mark.nest` (roots and the
+  descriptor walk), `table.nest` (an address hash table for the collector's
+  own books), `floor.nest` (raw memory access and the floor).
+- **Compiled frameless.** Every function declared in the directory of the
+  `#lang("collector")` claim gets no shadow-stack frame and no write barrier
+  (`FunctionAttrs::collector`, `lir::lower::mark_collector`), whatever the
+  build's mode: `core` stays one precise library.
+- **The floor** is a `core.gc.Floor` of `*extern("c")` functions (pages, the
+  shadow stack's head, the root tables, options, a failure report, a verify
+  counter) the program installs with `gc_install` before its first
+  allocation: `std`'s start sequence installs the runtime's `nest_gc_*`
+  (`std/rt/alloc.nest`). So `core` declares nothing from a C library, and a
+  `--no-std` program may use the collector by installing its own floor.
+  Pages come from `posix_memalign` / `_aligned_malloc` for now.
+- **Heap.** A 16-byte header (descriptor, element count) before every
+  payload. Small objects (≤ 8 KiB with the header) go in 32 KiB blocks of
+  one size class (31 classes), with an object-start bitmap and a mark bitmap
+  per block; larger ones (or alignment past 16) get their own block-aligned
+  allocation. A hash table maps every block-aligned address to its owner, so
+  any interior pointer finds its object.
+- **Marking** walks the shadow stack (frame maps), the static root tables
+  and the `gc_leak` set, then an explicit mark stack. A reference to no live
+  object start — a dead memory root still pointing at what escape analysis
+  freed — is ignored (the start bitmap says so).
+- **Sweep** rebuilds the free lists, returns empty blocks and dead large
+  objects. A collection runs when as much as survived the last one (8 MiB at
+  least) has been allocated since, or on `gc_collect()`.
+- **Free** returns a small cell to its free list or a large object to the OS;
+  under `NEST_GC_POISON` the memory is filled with `0xDB` and never reused.
+- **Cards.** One dirty flag per block (or large object), set by the barrier
+  and at every allocation (no nursery yet, so first stores are unbarriered);
+  cleared by the sweep. Nothing reads it until 1f.
+- **Modes.** `NEST_GC_VERIFY` checks every root before each allocation and
+  collection; `NEST_GC_STRESS=<n>` collects at every `n`th allocation.
+
 ## Implementation plan
 
 Each sub-step is sized for one fresh agent (< ~150k tokens), ends green on
@@ -424,7 +469,7 @@ the Windows bridge (done).
 | 1b | **Type descriptors and the typed allocation path.** *(done)* LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
 | 1c | **Shadow-stack lowering.** *(done)* `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
 | 1d | **Write barrier + interior-pointer rules.** *(done)* Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
-| 1e | **The collector, in Nest (non-moving first).** `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
+| 1e | **The collector, in Nest (non-moving first).** *(in progress: collector, floor, std claim, Boehm out of the compiler/runtime done; justfile/CI cleanup, stress/verify suite runs and Linux check remain)* `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
 | 1f | **Moving nursery.** Block nursery, inline bump fast path (codegen or `#inline` Nest), Cheney evacuation with forwarding headers and derived-pointer relocation, remembered set from 1d's cards, pinned blocks promoted in place, triggers/tuning env vars. Stress mode `NEST_GC_STRESS=1` (collect at every allocation) run over the codegen test corpus. | `packages/core/gc/*`, `nestc/src/codegen/llvm/unit.rs` (inline alloc), `nestc/src/codegen/llvm/tests.rs` |
 | 1g | **`Pin` and the FFI lint.** `core/mem` `Pin.<T>`, `pin`, `new_pinned`, `make_pinned`, `c.from_ptr_unpinned`; `gc_pin` re-expressed; sema lint (warning) on `c.from_ptr` / `transmute` of managed refs, error on managed refs in `extern("c")` signatures; migrate `std`/`twig` call sites; spec §11 and §6.4.1, docs `c-ffi.md`/`memory.md`. | `packages/core/mem/*`, `packages/core/c` (`c.nest`), `nestc/src/sema/` (new lint), `packages/std/**`, `twig/src/**`, `spec/11-c-ffi.md`, `spec/06`, `docs/.../language/c-ffi.md`, `docs/.../language/memory.md` |
 | 1h | **Performance pass.** `nogc` call-graph analysis to drop safepoints, back-edge polls, shared frame maps, benchmarks vs Boehm on Linux (Docker). Optional later: mature-space compaction; statepoints as a per-target alternative. | `nestc/src/lir/safepoint.rs`, `codegen/llvm/roots.rs` |

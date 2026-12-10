@@ -25,7 +25,7 @@ What `core` cannot decide it **declares**, as a hook a program answers
 | `core` declares | `std` answers with | Without `std` |
 |---|---|---|
 | `#lang("panic_handler")` — what a panic does | a report on stderr, then `abort` | required: the build fails without one |
-| `#lang("global_allocator")` — where `new`, `make` and promoted addresses get memory | the Boehm collector | required only if the program allocates |
+| `#lang("global_allocator")` — where `new`, `make` and promoted addresses get memory | the precise collector (`core/gc`) | required only if the program allocates |
 | `#lang("start")` — how the process starts | initializes the runtime, keeps `argv`, calls `main` | optional: see [Entry points](#entry-points) |
 | `#lang("test_runner")` — how a test binary runs | reports each test, survives failures, filters | `core`'s: runs every test silently |
 

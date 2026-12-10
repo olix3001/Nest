@@ -7,7 +7,7 @@
 //!   for a program linked **without** a C library, which is where they
 //!   otherwise come from.
 //! - `libnest_runtime.a` (`runtime/nest_runtime.c`): `std`'s side of a program,
-//!   the collector included, for a program built with `std`.
+//!   for a program built with `std` (the collector is Nest: `core/gc`).
 //!
 //! A compiler that can link a program has to be able to *find* them, and the
 //! two ways to arrange that are to ship them beside the binary or to build them
@@ -20,19 +20,9 @@
 //! unset `NEST_RUNTIME_LIB`, and a message from the driver naming `-C runtime=`
 //! at the point where a link is actually attempted.
 //!
-//! **A missing collector is.** The runtime allocates from Boehm (bdwgc) and has
-//! no other allocator, so a compiler that found a C compiler but no `gc.h`
-//! would build programs that cannot be linked. It is looked for under
-//! `BDW_GC_PREFIX`, then `pkg-config bdw-gc`, then `brew --prefix bdw-gc`, then
-//! `/usr/local` and `/usr`. The library it found is handed to the linker as
-//! `NEST_GC_LIB`: the static archive when there is one, so a linked program does
-//! not need the collector installed to run.
-//!
-//! **Except on Windows**, where there is no Boehm to find. There, and wherever
-//! `NEST_GC=none` is set, the runtime is compiled with `NEST_NO_GC`: `nest_alloc`
-//! is `calloc` and nothing is ever collected. It is a *temporary* bridge until
-//! the precise collector (`docs/src/content/docs/internals/gc.md`) replaces Boehm, so that the compiler,
-//! its tests and the examples run on a machine without it.
+//! The collector is not C: it is `core/gc` (Nest), compiled into every
+//! program with `std`. The runtime only gives it pages and its options
+//! (`nest_gc_*` in `runtime/nest_runtime.c`).
 //!
 //! The C compiler is `CC`, else the first of `cc` and `clang` that runs; the
 //! archiver is `AR`, else the first of `ar` and `llvm-ar`.
@@ -50,8 +40,6 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=AR");
-    println!("cargo:rerun-if-env-changed=BDW_GC_PREFIX");
-    println!("cargo:rerun-if-env-changed=NEST_GC");
 
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let object = out.join("nest_runtime.o");
@@ -67,28 +55,8 @@ fn main() {
     // Position-independent code is what every ELF and Mach-O executable wants,
     // and what COFF has no flag for: clang rejects `-fPIC` for that target.
     let pic: &[&str] = if windows { &[] } else { &["-fPIC"] };
-    let no_gc = windows || std::env::var("NEST_GC").as_deref() == Ok("none");
-
     let mut flags = vec!["-c", "-O2"];
     flags.extend(pic);
-    let include;
-    let gc_lib;
-    if no_gc {
-        flags.push("-DNEST_NO_GC");
-        gc_lib = String::new();
-    } else {
-        let Some(gc) = find_gc() else {
-            panic!(
-                "the Boehm collector (bdwgc) was not found, and the Nest runtime needs it.\n\
-                 Install it (`brew install bdw-gc`, or your distribution's libgc-dev), \
-                 or set BDW_GC_PREFIX to the directory holding include/gc.h \
-                 (or NEST_GC=none for a runtime that never collects)"
-            );
-        };
-        include = format!("-I{}", gc.include.display());
-        flags.push(&include);
-        gc_lib = gc.lib;
-    }
     if !run(&cc, &flags, &source, &object) {
         panic!("`{cc}` failed to compile {}", source.display());
     }
@@ -120,7 +88,6 @@ fn main() {
             builtins_archive.display()
         );
         println!("cargo:rustc-env=NEST_MEM_LIB={}", mem_archive.display());
-        println!("cargo:rustc-env=NEST_GC_LIB={gc_lib}");
     }
 }
 
@@ -197,78 +164,6 @@ fn archive_of(archive: &Path, object: &Path) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-/// Where the collector is: the directory holding `gc.h`, and what to put on a
-/// link line for the library, tab-separated — a path to `libgc.a`, or
-/// `-L<dir>` and `-lgc` when only a shared library is installed. Linux adds
-/// `-lpthread`, which a static `libgc.a` there needs and does not bring.
-struct Gc {
-    include: PathBuf,
-    lib: String,
-}
-
-fn find_gc() -> Option<Gc> {
-    let mut prefixes: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("BDW_GC_PREFIX") {
-        prefixes.push(PathBuf::from(p));
-    }
-    if let Some(p) = output("pkg-config", &["--variable=prefix", "bdw-gc"]) {
-        prefixes.push(PathBuf::from(p));
-    }
-    if let Some(p) = output("brew", &["--prefix", "bdw-gc"]) {
-        prefixes.push(PathBuf::from(p));
-    }
-    prefixes.push(PathBuf::from("/usr/local"));
-    prefixes.push(PathBuf::from("/usr"));
-
-    for prefix in prefixes {
-        let include = prefix.join("include");
-        if !include.join("gc.h").exists() {
-            continue;
-        }
-        let multiarch = output("cc", &["-print-multiarch"]).filter(|m| !m.is_empty());
-        let mut dirs = vec![prefix.join("lib"), prefix.join("lib64")];
-        if let Some(m) = multiarch {
-            dirs.push(prefix.join("lib").join(m));
-        }
-        for dir in &dirs {
-            let archive = dir.join("libgc.a");
-            if archive.exists() {
-                return Some(Gc {
-                    include,
-                    lib: with_threads(archive.display().to_string()),
-                });
-            }
-        }
-        for dir in &dirs {
-            if ["libgc.dylib", "libgc.so"]
-                .iter()
-                .any(|l| dir.join(l).exists())
-            {
-                return Some(Gc {
-                    include,
-                    lib: with_threads(format!("-L{}\t-lgc", dir.display())),
-                });
-            }
-        }
-    }
-    None
-}
-
-fn with_threads(lib: String) -> String {
-    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("linux") => format!("{lib}\t-lpthread"),
-        _ => lib,
-    }
-}
-
-/// A tool's trimmed standard output, if it ran and succeeded.
-fn output(tool: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(tool).args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn run(cc: &str, flags: &[&str], source: &Path, object: &Path) -> bool {
