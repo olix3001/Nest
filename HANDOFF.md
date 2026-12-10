@@ -126,7 +126,11 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 - Step 7 (twig), decided with the user: twig supports only path dependencies
   today (`twig/src/manifest.nest`). Git deps are a Cargo-style table,
   `json = { git = "https://...", tag = "v1.2" }`, with at most one of
-  `tag`/`rev`/`branch` (default: the remote's default branch); twig spawns the
+  `tag`/`rev`/`branch` (default: the remote's default branch). A repo holding
+  several packages is addressed with `path` relative to the repo root:
+  `json = { git = "https://...", tag = "v1.2", path = "packages/json" }`
+  (default: the repo root; one clone per repo+commit is shared by every package
+  taken from it). Twig spawns the
   `git` CLI; checkouts are cached **per project** (under the project's build
   dir); a `nest.lock` pins every git dep to an exact commit (`twig update`
   re-resolves). Every package keeps its sources under `src/` (like Rust) —
