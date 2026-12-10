@@ -100,6 +100,11 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   + large-object space; one-word header → type descriptor; card-marking barrier;
   `-C gc=precise|none`; `Pin.<T>` in `core/mem`; collector written in Nest
   (`packages/core/gc/`, compiled with `gc=none`) plus a tiny C page source.
+  **Boehm support is dropped entirely in 1e** (user, explicit): no Boehm
+  fallback, no `BDW_GC_PREFIX`, remove it from build.rs, link.rs, justfile,
+  nest_runtime.c, README, CI (`.github/`) and docs. The only collectors left
+  are the custom one and `-C gc=none`. Any Boehm comparison in 1h uses an old
+  commit, not a build option.
   User confirmed (gc.md open questions): `Pin` in `core/mem` re-exported by std;
   warning for unpinned `c.from_ptr` (silenced by `c.from_ptr_unpinned`), error
   for managed refs in `extern("c")` signatures; v1 moves only the nursery
