@@ -25,9 +25,14 @@
  * live set at every safepoint. Those live sets are what a precise or moving
  * collector would need, and this is the file that would change to want them.
  *
- * There used to be a second build, `calloc` with nothing ever collected. It was
- * removed: a program that grows until the machine runs out is not a correct
- * program, and a build that nothing tests is not one that keeps working.
+ * ## Without a collector (`NEST_NO_GC`)
+ *
+ * A **temporary** bridge, not a supported configuration: `nest_alloc` is
+ * `calloc`, `nest_free` is `free`, and nothing is ever collected. It is what a
+ * machine without Boehm gets — Windows always, elsewhere with `NEST_GC=none`
+ * (`nestc/build.rs`) — so that the compiler's tests and small programs run
+ * there until the precise collector (`docs/src/content/docs/internals/gc.md`) replaces Boehm. A program
+ * that allocates without bound grows without bound.
  *
  * ## Building
  *
@@ -52,17 +57,55 @@
  * how the escape analysis is tested (`design/lir.md` §5).
  */
 
-#include <dirent.h>
+#ifdef _WIN32
+/* `getenv` is standard C; MSVC's headers deprecate it in favour of their own. */
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
 #include <errno.h>
 #include <setjmp.h>
-#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <sys/resource.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+/* `std/net`'s sockets: Winsock has them under their POSIX names. */
+#pragma comment(lib, "ws2_32")
+#include <fcntl.h>
+#include <io.h>
+#include <malloc.h>
+#else
+#include <dirent.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+#ifdef NEST_NO_GC
+/* The four calls the rest of this file makes of the collector, answered by the
+ * C library's allocator. Nothing is collected; a free is a free. */
+#define GC_malloc(n) calloc(1, (n))
+#define GC_malloc_uncollectable(n) calloc(1, (n))
+#define GC_free(p) free(p)
+#define GC_gcollect() ((void)0)
+#define GC_set_all_interior_pointers(b) ((void)0)
+#define GC_INIT() ((void)0)
+#if defined(_WIN32)
+#define GC_size(p) _msize(p)
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#define GC_size(p) malloc_size(p)
+#else
+#include <malloc.h>
+#define GC_size(p) malloc_usable_size(p)
+#endif
+#else
 #include <gc.h>
+#endif
 
 /* Whether `NEST_GC_POISON` was set when the program started. */
 static int poison;
@@ -235,6 +278,16 @@ extern uintptr_t _NEstack_floor;
  *
  * The margin is what the handler itself needs: by the time the check fails
  * there must still be enough stack under it to print a line and abort. */
+#ifdef _WIN32
+static void nest_stack_init(void) {
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    if (high - low < NEST_STACK_MARGIN * 2) {
+        return;
+    }
+    _NEstack_floor = (uintptr_t)low + NEST_STACK_MARGIN;
+}
+#else
 static void nest_stack_init(void) {
     struct rlimit rl;
     char here;
@@ -250,6 +303,7 @@ static void nest_stack_init(void) {
     }
     _NEstack_floor = sp - (uintptr_t)rl.rlim_cur + NEST_STACK_MARGIN;
 }
+#endif
 
 /* The prologue check failed: this frame would run past the end of the stack. */
 void nest_stack_overflow(void) {
@@ -259,6 +313,14 @@ void nest_stack_overflow(void) {
 
 void nest_init(void) {
     nest_stack_init();
+#ifdef _WIN32
+    /* The C library opens the standard streams in text mode, where writing a
+     * newline puts a carriage return before it. `std` writes bytes and means
+     * them. */
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+    _setmode(2, _O_BINARY);
+#endif
     /* A sub-slice points into the middle of its array, and is all that may be
      * left of it. This is Boehm's default already; it is set here because the
      * language depends on it. */
@@ -282,11 +344,18 @@ void nest_init(void) {
  * one `std` does not claim to support yet.
  *
  * It may be NULL, which reads as an empty environment. */
+#ifdef _WIN32
+/* The C library's table, which `_putenv` keeps current like `environ`. */
+char **nest_envp(void) {
+    return _environ;
+}
+#else
 extern char **environ;
 
 char **nest_envp(void) {
     return environ;
 }
+#endif
 
 /* The last error a libc call reported.
  *
@@ -369,6 +438,55 @@ void nest_guard_fail(void) {
  * other — so the name is read out of it here, in C, and nothing else about it
  * crosses. The name's storage is `readdir`'s, reused by the next call; `std`
  * copies it. */
+#ifdef _WIN32
+/* `FindFirstFile` hands back the first entry with the handle, so the first
+ * `nest_dir_next` returns that one rather than asking for another. */
+typedef struct {
+    HANDLE find;
+    WIN32_FIND_DATAA data;
+    int pending;
+} nest_dir;
+
+void *nest_dir_open(const char *path) {
+    size_t n = strlen(path);
+    char *pattern = malloc(n + 3);
+    if (!pattern) {
+        return NULL;
+    }
+    memcpy(pattern, path, n);
+    memcpy(pattern + n, (n && (path[n - 1] == '/' || path[n - 1] == '\\')) ? "*" : "/*", 3);
+    nest_dir *d = malloc(sizeof *d);
+    if (!d) {
+        free(pattern);
+        return NULL;
+    }
+    d->find = FindFirstFileA(pattern, &d->data);
+    free(pattern);
+    if (d->find == INVALID_HANDLE_VALUE) {
+        free(d);
+        errno = ENOENT;
+        return NULL;
+    }
+    d->pending = 1;
+    return d;
+}
+
+const char *nest_dir_next(void *dir) {
+    nest_dir *d = dir;
+    if (d->pending) {
+        d->pending = 0;
+        return d->data.cFileName;
+    }
+    return FindNextFileA(d->find, &d->data) ? d->data.cFileName : NULL;
+}
+
+int nest_dir_close(void *dir) {
+    nest_dir *d = dir;
+    int ok = FindClose(d->find);
+    free(d);
+    return ok ? 0 : -1;
+}
+#else
 void *nest_dir_open(const char *path) {
     return opendir(path);
 }
@@ -381,3 +499,70 @@ const char *nest_dir_next(void *dir) {
 int nest_dir_close(void *dir) {
     return closedir((DIR *)dir);
 }
+#endif
+
+/* ===< POSIX calls Windows does not have >===
+ *
+ * A **temporary** bridge, like `NEST_NO_GC`: `std/os/libc.nest` declares the
+ * POSIX surface, and every one of its declarations is referenced from the
+ * object a program compiles to, used or not. So that a program links on Windows
+ * before `std` has a Windows backing of its own (a `sys` file per target), the
+ * POSIX calls the C library there lacks are answered here: the ones with an
+ * equivalent by that equivalent, and processes by failing with `ENOSYS`.
+ * The ones the C library has under its old names (`open`, `read`, ...) need
+ * nothing: `oldnames.lib` maps them. */
+#ifdef _WIN32
+int pipe(int fds[2]) {
+    return _pipe(fds, 65536, _O_BINARY);
+}
+
+int setenv(const char *name, const char *value, int overwrite) {
+    if (!overwrite && getenv(name)) {
+        return 0;
+    }
+    return _putenv_s(name, value) == 0 ? 0 : -1;
+}
+
+int unsetenv(const char *name) {
+    return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+
+/* POSIX's `struct pollfd` holds an `int`, Winsock's a `SOCKET`, which is
+ * pointer-wide: the same fields at different offsets, so they are copied. */
+struct nest_pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+int poll(struct nest_pollfd *fds, unsigned long n, int timeout) {
+    WSAPOLLFD *w = calloc(n ? n : 1, sizeof *w);
+    if (!w) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (unsigned long i = 0; i < n; i++) {
+        w[i].fd = (SOCKET)fds[i].fd;
+        w[i].events = fds[i].events;
+    }
+    int r = WSAPoll(w, n, timeout);
+    for (unsigned long i = 0; i < n; i++) {
+        fds[i].revents = w[i].revents;
+    }
+    free(w);
+    return r;
+}
+
+int fork(void) {
+    errno = ENOSYS;
+    return -1;
+}
+
+int waitpid(int pid, int *status, int options) {
+    (void)pid;
+    (void)status;
+    (void)options;
+    errno = ENOSYS;
+    return -1;
+}
+#endif

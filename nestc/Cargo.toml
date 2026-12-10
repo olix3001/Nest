@@ -26,7 +26,17 @@ llvm = ["dep:inkwell"]
 
 [dependencies]
 ariadne = "0.6.0"
-inkwell = { version = "0.10.0", features = ["llvm21-1"], optional = true }
+# Only the targets `nestc` generates for (`common::options::ARCHES`, plus ARM
+# beside AArch64), not inkwell's default of every one: an LLVM built with fewer
+# targets, the usual Windows build, otherwise fails to link.
+inkwell = { version = "0.10.0", default-features = false, features = [
+    "llvm21-1",
+    "target-x86",
+    "target-aarch64",
+    "target-arm",
+    "target-riscv",
+    "target-webassembly",
+], optional = true }
 logos = "0.16.1"
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
@@ -34,6 +44,16 @@ postcard = { version = "1.1.3", features = ["use-std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.145"
 thiserror = "2.0.20"
+
+# On Windows, LLVM is linked as `LLVM-C.dll` rather than as static libraries
+# (`build.rs` does the linking). A Windows LLVM's static libraries are built
+# against the static C runtime and replace `malloc` and `free` with their own
+# (`LLVM_INTEGRATED_CRT_ALLOC`), which Rust's DLL runtime cannot share: freeing a
+# string LLVM made crashes. The DLL keeps LLVM's heap on its own side.
+[target.'cfg(windows)'.dependencies]
+inkwell = { version = "0.10.0", default-features = false, features = [
+    "llvm21-1-no-llvm-linking",
+], optional = true }
 
 [dev-dependencies]
 insta = "1.48.0"

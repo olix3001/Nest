@@ -4,7 +4,23 @@ use nestc::common::diagnostic::Diagnostic;
 use nestc::common::source::SourceMap;
 use nestc::driver::{ColorChoice, ErrorFormat, run};
 
+/// The stack the compiler runs on. The passes recurse over the tree, and a
+/// deeply nested program or a debug build needs more than the 1 MiB a Windows
+/// main thread is given (Linux and macOS give 8), so the work runs on a thread
+/// of its own with the same generous size everywhere.
+const STACK: usize = 64 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("nestc".to_string())
+        .stack_size(STACK)
+        .spawn(compile)
+        .expect("cannot start the compiler's thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn compile() -> ExitCode {
     match run(std::env::args().skip(1)) {
         Ok(code) => code,
         Err(message) => {

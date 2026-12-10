@@ -171,7 +171,7 @@ pub fn resolve_import(from: &str, spec: &str) -> std::path::PathBuf {
 /// and by [`MemLoader`]'s fallback.
 fn load_from_fs(from: &str, spec: &str) -> Result<(String, String), String> {
     let path = resolve_import(from, spec);
-    let key = path.to_string_lossy().into_owned();
+    let key = slashed(path.to_string_lossy().into_owned());
     match std::fs::read_to_string(&path) {
         Ok(src) => Ok((key, src)),
         Err(err) => Err(format!("cannot read import \"{spec}\": {err}")),
@@ -770,15 +770,17 @@ impl Session {
     fn core_target_dir(&self, from: &str, spec: &str) -> Option<String> {
         // Through `package`, not the map: a `-L` core has a different parent
         // directory from the compiled-in one, and it is the one being read.
+        //
+        // Compared as paths, not strings: on Windows the two may spell the
+        // separator differently and still name one directory.
         let core = self.package("core")?;
         let root = normalize(std::path::Path::new(&core.root_path));
-        let root = root.to_string_lossy();
-        let root_dir = parent_of(&root)?;
-        let from_dir = parent_of(from)?;
-        let at = normalize(&std::path::Path::new(from_dir).join(spec));
+        let root_dir = root.parent()?;
+        let from_dir = std::path::Path::new(from).parent()?;
+        let at = normalize(&from_dir.join(spec));
         let named = at.file_name().and_then(|n| n.to_str()) == Some(TARGET_FILE);
-        let dir = at.parent()?.to_string_lossy().into_owned();
-        (named && dir == root_dir).then_some(dir)
+        let dir = at.parent()?;
+        (named && dir == root_dir).then(|| dir.to_string_lossy().into_owned())
     }
 
     /// The source of the generated `target` file.
@@ -952,9 +954,25 @@ impl Default for Session {
 /// The directory part of a path key, or `None` if it has no separator.
 /// `path`, normalized the way the loader names what it loads.
 fn normalize_str(path: &str) -> String {
-    normalize(std::path::Path::new(path))
-        .to_string_lossy()
-        .into_owned()
+    slashed(
+        normalize(std::path::Path::new(path))
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// A path with `/` between its components, whatever the platform wrote.
+///
+/// A file's name is its identity here, and the namespace path and the symbols
+/// of everything in it are cut out of that name at `/` ([`Session::module_path`]).
+/// Windows accepts `/` as well as `\`, so spelling every name one way keeps a
+/// file reached by two spellings one file, and keeps `\` out of symbol names.
+fn slashed(path: String) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 /// Whether two paths name one file: the same file on disk when both are there,
@@ -967,7 +985,8 @@ fn same_file(a: &str, b: &str) -> bool {
 }
 
 fn parent_of(path: &str) -> Option<&str> {
-    path.rfind('/').map(|i| &path[..i])
+    let separator: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    path.rfind(separator).map(|i| &path[..i])
 }
 
 /// The width of a C `long`, in bits.

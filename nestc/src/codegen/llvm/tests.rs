@@ -1192,6 +1192,10 @@ fn a_program_links_and_runs() {
 /// files today and three tomorrow. The parts are emitted separately and merged
 /// with a partial link, and the merged object is a real one: it links and runs.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "a partial link (`ld -r`) has no COFF equivalent yet"
+)]
 fn many_units_make_one_object() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -1279,6 +1283,7 @@ fn many_units_make_one_object() {
 /// hands to the runtime. A failure anywhere shows up here as a status naming
 /// the check that failed, which is why each one returns its own number.
 #[test]
+#[cfg_attr(windows, ignore = "`std` has no Windows backing for processes yet")]
 fn the_std_floor_reads_writes_spawns_and_reads_its_arguments() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -1480,12 +1485,13 @@ fn compile_c_shim(c_src: &str) -> PathBuf {
     let c_path = dir.join(format!("{stem}.c"));
     let o_path = dir.join(format!("{stem}.o"));
     std::fs::write(&c_path, c_src).unwrap();
-    let status = std::process::Command::new("cc")
+    let cc = if cfg!(windows) { "clang" } else { "cc" };
+    let status = std::process::Command::new(cc)
         .args(["-c", "-O0", "-o"])
         .arg(&o_path)
         .arg(&c_path)
         .status()
-        .expect("cc runs");
+        .expect("the C compiler runs");
     assert!(status.success(), "cc failed to compile the shim");
     o_path
 }
@@ -1599,6 +1605,10 @@ fn with_stack(exe: &Path, bytes: u64) -> std::process::Command {
 /// Allocating far more than fits in memory, with a little of it kept, leaves the
 /// collector's heap small.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the Windows runtime does not collect until the precise collector lands"
+)]
 fn memory_nothing_reaches_is_collected() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -1702,7 +1712,24 @@ fn using_fields_run() {
 /// over the eight a developer's machine gives by default — but *under* what a
 /// CI runner turned out to give, where the recursion simply returned and the
 /// test failed with "it exited instead of trapping".
+/// Whether a program ended in a trap rather than by exiting.
+///
+/// On Unix a trap is a signal, and a process killed by one has no exit code. On
+/// Windows there are no signals: `abort` ends the process with code 3, or with
+/// `STATUS_STACK_BUFFER_OVERRUN` when it fast-fails, and a fault with its
+/// `NTSTATUS`, which is negative as an `i32`.
+fn trapped(status: &std::process::ExitStatus) -> bool {
+    match status.code() {
+        None => true,
+        Some(code) => cfg!(windows) && (code == 3 || code < 0),
+    }
+}
+
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "limits the stack with `sh -c ulimit`, which Windows does not have"
+)]
 fn recursion_past_the_end_of_the_stack_traps() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -1716,9 +1743,8 @@ fn recursion_past_the_end_of_the_stack_traps() {
          main :: func () -> i32 { return f(100000) }\n",
         STACK,
     );
-    assert_eq!(
-        deep.status.code(),
-        None,
+    assert!(
+        trapped(&deep.status),
         "it exited instead of trapping: {deep:?}"
     );
     let said = String::from_utf8_lossy(&deep.stderr);
@@ -1858,9 +1884,8 @@ fn a_test_function_changes_nothing_about_an_ordinary_build() {
     assert!(String::from_utf8_lossy(&ran.stderr).is_empty());
 
     let failed = run_on_host("main :: func () -> i32 { assert(false); return 0 }\n");
-    assert_eq!(
-        failed.status.code(),
-        None,
+    assert!(
+        trapped(&failed.status),
         "it exited instead of trapping: {failed:?}"
     );
     assert!(

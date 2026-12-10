@@ -51,7 +51,7 @@ const MEM: Option<&str> = option_env!("NEST_MEM_LIB");
 /// because a different linker will be run afterwards.
 #[derive(Debug, Clone)]
 pub struct LinkOptions {
-    /// `-C linker=` — the linker *driver*, `cc` by default.
+    /// `-C linker=` — the linker *driver*, `cc` by default (`clang` on Windows).
     pub linker: String,
     /// `-C partial-linker=` — the tool that merges several objects into one
     /// (`ld -r`, a *partial* or *relocatable* link). It is not the same tool as
@@ -89,7 +89,9 @@ pub struct LinkOptions {
 impl Default for LinkOptions {
     fn default() -> Self {
         LinkOptions {
-            linker: "cc".to_string(),
+            // Windows has no `cc`: clang is the C compiler there that drives
+            // the MSVC linker the way `cc` drives `ld` elsewhere.
+            linker: if cfg!(windows) { "clang" } else { "cc" }.to_string(),
             partial_linker: "ld".to_string(),
             args: Vec::new(),
             libs: Vec::new(),
@@ -214,6 +216,12 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     }
     if options.std_runtime {
         command.args(gc_args());
+    }
+    if cfg!(windows) {
+        // What `libgcc` is elsewhere: the arithmetic no instruction does that
+        // LLVM lowers to calls (`__extendhfsf2` for an `f16`, and kin). MSVC's
+        // libraries have none of it; clang's own builtins do.
+        command.arg("-rtlib=compiler-rt");
     }
     if let Some(entry) = &options.entry {
         if cfg!(target_os = "macos") {
