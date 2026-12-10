@@ -40,7 +40,7 @@ push :: func (a: usize) -> void {
     const to := pages(cap * W, 16)
     if h.stack_cap != 0 {
       copy(to, h.stack, h.stack_len * W)
-      unpages(h.stack)
+      unpages(h.stack, h.stack_cap * W)
     }
     h.stack = to
     h.stack_cap = cap

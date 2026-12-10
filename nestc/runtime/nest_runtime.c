@@ -73,6 +73,7 @@
 #include <malloc.h>
 #else
 #include <dirent.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -108,33 +109,238 @@ uintptr_t nest_gc_tables(void) {
     return (uintptr_t)_NEroots;
 }
 
-/* `bytes` of zeroed memory aligned to `align` (a power of two, at least a
- * pointer), or the end of the program. The collector asks for whole blocks
- * and for each large object; it never asks for less than a block. */
-uintptr_t nest_gc_pages(size_t bytes, size_t align) {
-    void *p;
-#ifdef _WIN32
-    p = _aligned_malloc(bytes, align);
-#else
-    if (posix_memalign(&p, align, bytes) != 0) {
-        p = NULL;
-    }
-#endif
-    if (!p) {
-        fputs("nest: out of memory\n", stderr);
-        abort();
-    }
-    memset(p, 0, bytes);
-    return (uintptr_t)p;
+/* Pages come straight from the OS (`mmap` / `VirtualAlloc`), never from
+ * `malloc`. Memory is handed out in units of `GC_UNIT` (the collector's block
+ * size). A request of up to half a chunk is carved out of a 1 MiB chunk,
+ * aligned to its own size and shared with other such requests (a bitmap of
+ * its units says which are taken); a larger one gets a mapping of its own.
+ * A chunk goes back to the OS when its last unit does, except one empty
+ * chunk kept for the next request. */
+#define GC_UNIT ((size_t)32768)
+#define GC_CHUNK ((size_t)1 << 20)
+#define GC_UNITS (GC_CHUNK / GC_UNIT)
+
+static void gc_out_of_memory(void) {
+    fputs("nest: out of memory\n", stderr);
+    abort();
 }
 
-/* Give back what `nest_gc_pages` returned. */
-void nest_gc_unpages(uintptr_t p) {
+/* `bytes` (a multiple of the OS page) mapped from the OS, aligned to `align`
+ * (a power of two), zeroed. */
+static void *gc_map(size_t bytes, size_t align) {
 #ifdef _WIN32
-    _aligned_free((void *)p);
+    /* `VirtualAlloc` aligns to the allocation granularity (64 KiB); past it,
+     * reserve more, find the aligned start, and map exactly that. */
+    void *p = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (p && ((uintptr_t)p & (align - 1)) == 0) {
+        return p;
+    }
+    if (p) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    for (int tries = 0; tries < 16; tries++) {
+        char *r = VirtualAlloc(NULL, bytes + align, MEM_RESERVE, PAGE_NOACCESS);
+        if (!r) {
+            break;
+        }
+        uintptr_t at = ((uintptr_t)r + align - 1) & ~(uintptr_t)(align - 1);
+        VirtualFree(r, 0, MEM_RELEASE);
+        p = VirtualAlloc((void *)at, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) {
+            return p;
+        }
+    }
+    gc_out_of_memory();
+    return NULL;
 #else
-    free((void *)p);
+    /* Map `align` more, then unmap the misaligned head and the rest of the
+     * tail. */
+    size_t len = bytes + align;
+    char *r = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == MAP_FAILED) {
+        gc_out_of_memory();
+    }
+    uintptr_t at = ((uintptr_t)r + align - 1) & ~(uintptr_t)(align - 1);
+    size_t head = at - (uintptr_t)r;
+    if (head) {
+        munmap(r, head);
+    }
+    size_t tail = len - head - bytes;
+    if (tail) {
+        munmap((char *)at + bytes, tail);
+    }
+    return (void *)at;
 #endif
+}
+
+static void gc_unmap(void *p, size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, bytes);
+#endif
+}
+
+/* A chunk: its base, and a bit per unit that is handed out. */
+struct gc_chunk {
+    uintptr_t base;
+    uint32_t used;
+};
+
+/* The chunks, in an open-addressed table keyed by base (a power-of-two
+ * capacity, at most half full), so a returned unit finds its chunk at once. */
+static struct gc_chunk *gc_chunks;
+static size_t gc_chunks_cap, gc_chunks_len;
+static uintptr_t gc_spare; /* an empty chunk kept back, or 0 */
+static size_t gc_hint;     /* where the last search for room ended */
+
+/* The bits of `n` units (at most half a chunk's). */
+static uint32_t gc_units(unsigned n) {
+    return (1u << n) - 1;
+}
+
+static size_t gc_chunk_slot(uintptr_t base, size_t cap) {
+    return (size_t)((base >> 20) * 0x9E3779B97F4A7C15ull) & (cap - 1);
+}
+
+static struct gc_chunk *gc_chunk_find(uintptr_t base) {
+    if (gc_chunks_cap == 0) {
+        return NULL;
+    }
+    size_t i = gc_chunk_slot(base, gc_chunks_cap);
+    while (gc_chunks[i].base != 0) {
+        if (gc_chunks[i].base == base) {
+            return &gc_chunks[i];
+        }
+        i = (i + 1) & (gc_chunks_cap - 1);
+    }
+    return NULL;
+}
+
+static void gc_chunk_put(struct gc_chunk c) {
+    if ((gc_chunks_len + 1) * 2 > gc_chunks_cap) {
+        size_t cap = gc_chunks_cap ? gc_chunks_cap * 2 : 64;
+        struct gc_chunk *to = calloc(cap, sizeof *to);
+        if (!to) {
+            gc_out_of_memory();
+        }
+        for (size_t j = 0; j < gc_chunks_cap; j++) {
+            if (gc_chunks[j].base != 0) {
+                size_t i = gc_chunk_slot(gc_chunks[j].base, cap);
+                while (to[i].base != 0) {
+                    i = (i + 1) & (cap - 1);
+                }
+                to[i] = gc_chunks[j];
+            }
+        }
+        free(gc_chunks);
+        gc_chunks = to;
+        gc_chunks_cap = cap;
+    }
+    size_t i = gc_chunk_slot(c.base, gc_chunks_cap);
+    while (gc_chunks[i].base != 0) {
+        i = (i + 1) & (gc_chunks_cap - 1);
+    }
+    gc_chunks[i] = c;
+    gc_chunks_len++;
+}
+
+static void gc_chunk_remove(struct gc_chunk *c) {
+    size_t i = (size_t)(c - gc_chunks);
+    gc_chunks[i].base = 0;
+    gc_chunks_len--;
+    /* Move the entries after the hole back into it if that is closer to
+     * their home slot. */
+    size_t j = i;
+    for (;;) {
+        j = (j + 1) & (gc_chunks_cap - 1);
+        if (gc_chunks[j].base == 0) {
+            return;
+        }
+        size_t home = gc_chunk_slot(gc_chunks[j].base, gc_chunks_cap);
+        if (((j - home) & (gc_chunks_cap - 1)) >= ((j - i) & (gc_chunks_cap - 1))) {
+            gc_chunks[i] = gc_chunks[j];
+            gc_chunks[j].base = 0;
+            i = j;
+        }
+    }
+}
+
+/* `n` contiguous free units of `c` starting at a multiple of `step`, or -1. */
+static int gc_chunk_fit(const struct gc_chunk *c, unsigned n, unsigned step) {
+    uint32_t want = gc_units(n);
+    for (unsigned at = 0; at + n <= GC_UNITS; at += step) {
+        if ((c->used & (want << at)) == 0) {
+            return (int)at;
+        }
+    }
+    return -1;
+}
+
+/* `bytes` of zeroed memory aligned to `align` (a power of two, at least a
+ * pointer), or the end of the program. */
+uintptr_t nest_gc_pages(size_t bytes, size_t align) {
+    size_t size = (bytes + GC_UNIT - 1) & ~(GC_UNIT - 1);
+    if (size == 0) {
+        size = GC_UNIT;
+    }
+    if (size > GC_CHUNK / 2 || align > GC_CHUNK) {
+        return (uintptr_t)gc_map(size, align > GC_UNIT ? align : GC_UNIT);
+    }
+    unsigned n = (unsigned)(size / GC_UNIT);
+    unsigned step = align > GC_UNIT ? (unsigned)(align / GC_UNIT) : 1;
+    for (size_t k = 0; k < gc_chunks_cap; k++) {
+        size_t i = (gc_hint + k) & (gc_chunks_cap - 1);
+        struct gc_chunk *c = &gc_chunks[i];
+        if (c->base == 0) {
+            continue;
+        }
+        int at = gc_chunk_fit(c, n, step);
+        if (at >= 0) {
+            gc_hint = i;
+            c->used |= gc_units(n) << at;
+            uintptr_t p = c->base + (uintptr_t)at * GC_UNIT;
+            memset((void *)p, 0, size);
+            return p;
+        }
+    }
+    struct gc_chunk c;
+    if (gc_spare) {
+        c.base = gc_spare;
+        gc_spare = 0;
+    } else {
+        c.base = (uintptr_t)gc_map(GC_CHUNK, GC_CHUNK);
+    }
+    c.used = gc_units(n);
+    gc_chunk_put(c);
+    memset((void *)c.base, 0, size);
+    return c.base;
+}
+
+/* Give back the `bytes` at `p` that `nest_gc_pages(bytes, _)` returned. */
+void nest_gc_unpages(uintptr_t p, size_t bytes) {
+    size_t size = (bytes + GC_UNIT - 1) & ~(GC_UNIT - 1);
+    if (size == 0) {
+        size = GC_UNIT;
+    }
+    struct gc_chunk *c = gc_chunk_find(p & ~(uintptr_t)(GC_CHUNK - 1));
+    if (!c || size > GC_CHUNK / 2) {
+        gc_unmap((void *)p, size);
+        return;
+    }
+    unsigned n = (unsigned)(size / GC_UNIT);
+    unsigned at = (unsigned)((p - c->base) / GC_UNIT);
+    c->used &= ~(gc_units(n) << at);
+    if (c->used == 0) {
+        uintptr_t base = c->base;
+        gc_chunk_remove(c);
+        if (gc_spare) {
+            gc_unmap((void *)base, GC_CHUNK);
+        } else {
+            gc_spare = base;
+        }
+    }
 }
 
 /* The options, as bits: 1 `NEST_GC_POISON`, 2 `NEST_GC_VERIFY`. */

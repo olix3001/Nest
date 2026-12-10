@@ -79,7 +79,7 @@ grow :: func (t: *mut Table) -> void {
     if k != 0 { put(t, k, load(old_vals + i * W)) }
     i = i + 1
   }
-  if old_cap != 0 { unpages(old_keys) }
+  if old_cap != 0 { unpages(old_keys, old_cap * W * 2) }
 }
 
 // Forget `key`, if it is there. The entries after the hole move back into it

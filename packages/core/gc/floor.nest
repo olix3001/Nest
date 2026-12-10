@@ -65,8 +65,8 @@ Bytes :: struct { ptr: usize, len: usize }
   tables: *extern("c") func () -> usize,
   // `bytes` of zeroed memory aligned to `align`; it does not return without.
   pages: *extern("c") func (usize, usize) -> usize,
-  // Give back what `pages` returned.
-  unpages: *extern("c") func (usize) -> void,
+  // Give back what `pages(bytes, _)` returned, and `bytes`.
+  unpages: *extern("c") func (usize, usize) -> void,
   // Bit 0 `NEST_GC_POISON`, bit 1 `NEST_GC_VERIFY`.
   options: *extern("c") func () -> u32,
   // `NEST_GC_STRESS`: collect at every how many allocations (0: never).
@@ -102,7 +102,7 @@ floor :: #inline func () -> *Floor { return transmute.<*Floor>(&FLOOR) }
 @public(package) top_frame :: func () -> usize { return floor().frames() }
 @public(package) root_tables :: func () -> usize { return floor().tables() }
 @public(package) pages :: func (bytes: usize, align: usize) -> usize { return floor().pages(bytes, align) }
-@public(package) unpages :: func (p: usize) -> void { floor().unpages(p) }
+@public(package) unpages :: func (p: usize, bytes: usize) -> void { floor().unpages(p, bytes) }
 @public(package) options :: func () -> u32 { return floor().options() }
 @public(package) stress_every :: func () -> usize { return floor().stress() }
 @public(package) verified :: func (frames: usize, roots: usize, statics: usize) -> void {

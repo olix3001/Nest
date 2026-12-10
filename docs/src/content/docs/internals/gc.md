@@ -436,7 +436,11 @@ global allocator) with `std/rt/alloc.nest` claiming it by default.
   allocation: `std`'s start sequence installs the runtime's `nest_gc_*`
   (`std/rt/alloc.nest`). So `core` declares nothing from a C library, and a
   `--no-std` program may use the collector by installing its own floor.
-  Pages come from `posix_memalign` / `_aligned_malloc` for now.
+  The runtime's pages come straight from the OS: 1 MiB chunks, aligned to
+  their size, from `mmap` / `VirtualAlloc`, carved into 32 KiB units (a
+  bitmap per chunk); a request over half a chunk gets a mapping of its own.
+  A chunk goes back when its last unit does, one empty chunk kept spare.
+  `unpages` is told the size it gives back.
 - **Heap.** A 16-byte header (descriptor, element count) before every
   payload. Small objects (≤ 8 KiB with the header) go in 32 KiB blocks of
   one size class (31 classes), with an object-start bitmap and a mark bitmap

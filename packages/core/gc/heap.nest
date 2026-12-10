@@ -316,7 +316,7 @@ unhold :: func (base: usize, bytes: usize) -> void {
     b = b + BLOCK
   }
   HEAP.held = HEAP.held - bytes
-  unpages(base)
+  unpages(base, bytes)
 }
 
 allocate_large :: func (desc: usize, count: usize, size: usize, align: usize) -> usize {

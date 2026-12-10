@@ -35,7 +35,7 @@ extern("c") {
   nest_gc_frames :: func () -> usize
   nest_gc_tables :: func () -> usize
   nest_gc_pages :: func (bytes: usize, align: usize) -> usize
-  nest_gc_unpages :: func (p: usize) -> void
+  nest_gc_unpages :: func (p: usize, bytes: usize) -> void
   nest_gc_options :: func () -> u32
   nest_gc_stress :: func () -> usize
   nest_gc_fail :: func (what: c.cstr, at: usize, value: usize) -> void
