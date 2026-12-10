@@ -18,7 +18,7 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -26,9 +26,16 @@ jobs:
           - name: linux (x86_64)
             os: ubuntu-24.04
           - name: macos (arm64)
-            os: macos-14
-          # - name: windows (x86_64)
-          #   os: windows-2022
+            os: macos-15
+          # nestc, nest-lsp and the grammar; the `just` recipes that need twig
+          # skip themselves here, since twig does not run on Windows yet.
+          - name: windows (x86_64)
+            os: windows-2025
+
+    # Git Bash on Windows, which is what the justfile's recipes are written for.
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +54,35 @@ jobs:
       - name: Install LLVM 21 and bdw-gc (macOS)
         if: runner.os == 'macOS'
         run: brew install llvm@21 bdw-gc
+
+      # The official release archive, which has `llvm-config`, the static
+      # libraries and the `LLVM-C.dll` that `build.rs` links against, and clang
+      # for the runtime. There is no Boehm on Windows: the runtime is built
+      # without a collector there.
+      - name: Cache LLVM 21 (Windows)
+        if: runner.os == 'Windows'
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm
+          key: llvm-21.1.8-x86_64-pc-windows-msvc
+
+      - name: Download LLVM 21 (Windows)
+        if: runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          name="clang+llvm-21.1.8-x86_64-pc-windows-msvc"
+          curl -fsSL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/${name}.tar.xz"
+          mkdir -p /c/llvm
+          tar -xJf llvm.tar.xz -C /c/llvm --strip-components=1
+          rm llvm.tar.xz
+
+      - name: Put LLVM 21 on PATH (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo 'LLVM_SYS_211_PREFIX=C:\llvm' >> "$GITHUB_ENV"
+          echo 'CC=clang' >> "$GITHUB_ENV"
+          echo 'C:\llvm\bin' >> "$GITHUB_PATH"
 
       - name: Install just
         uses: extractions/setup-just@v2
