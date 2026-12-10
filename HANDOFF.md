@@ -34,12 +34,12 @@ with the step it describes (`docs: update handoff`).
 
 ## Windows status (after 4515936)
 
-Build and test (Git Bash):
-```
-export LLVM_SYS_211_PREFIX='C:\Users\olimi\Documents\software\llvm-21'
-cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --no-fail-fast
-```
-`just` does not work on Windows yet (`tools` recipe wants `cc` and Boehm).
+Build and test (Git Bash), with
+`LLVM_SYS_211_PREFIX='C:\Users\olimi\Documents\software\llvm-21'`:
+`just build` / `just test` (nestc, nest-lsp, grammar; the twig/core/std recipes
+skip themselves on Windows). CI runs the same on `windows-2025` (LLVM 21.1.8
+release archive in `C:\llvm`, `CC=clang`). The 4 Win64-ABI/f128 failures below
+are `#[cfg_attr(windows, ignore)]`; nest-lsp 41/41 pass.
 
 - nestc links `LLVM-C.dll` on Windows (static LLVM libs use static CRT + rpmalloc
   and crashed against Rust's CRT); `build.rs::link_llvm_dll` copies the DLL next to
@@ -57,7 +57,8 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
   `the_std_floor_…` (fork), `memory_nothing_reaches_is_collected` (no GC),
   `recursion_past_the_end_of_the_stack_traps` (ulimit).
-- Not yet run: nest-lsp, twig, core/std suites; Linux not re-checked in Docker.
+- Not yet run on Windows: twig, core/std suites (twig needs process spawning).
+  Linux (Boehm path) re-checked in Docker on 2026-12-10: `just test` all green.
 - Open for step 3: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int
   sockets, no WSAStartup); `--no-std` own-entry link uses GNU flags; re-check
   `nestc --emit ast`.
