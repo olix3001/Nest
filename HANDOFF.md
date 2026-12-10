@@ -72,6 +72,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
+| 7 | twig: git dependencies + `nest.lock`, package sources under `src/`, document `nest.toml` fully in the docs. Needs process spawning on Windows (step 3). | pending — design decided (see Decisions) |
 
 ## Step 1b notes (for 1c and later)
 
