@@ -155,10 +155,15 @@ impl Res {
 }
 
 /// What [`nul_terminated`] made, as C takes it. Nothing may allocate between
-/// this and the call it is for.
-@public cstr_at :: #inline func (b: []u8) -> c.cstr {
-  return c.ptr.<c.char> { addr: transmute.<usize>(&b[0]) }
+/// this and the call it is for, and this allocates nothing itself: the address
+/// is read out of the slice rather than taken with `&b[0]`, which escape
+/// analysis would answer by moving `b` to the heap.
+@public cstr_at :: func (b: []u8) -> c.cstr {
+  return c.ptr.<c.char> { addr: transmute.<Bytes>(b).ptr }
 }
+
+// A slice's two words (`design/lir.md` §7b).
+Bytes :: struct { ptr: usize, len: usize }
 
 // ===< Paths >===
 
