@@ -115,3 +115,7 @@ jobs:
 
       - name: Test
         run: just test
+
+      - name: Test under the collector's stress and verify modes (Linux)
+        if: runner.os == 'Linux'
+        run: just test-gc-stress

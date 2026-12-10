@@ -135,6 +135,14 @@ test-nestc:
     @just _step "Testing nestc"
     cd {{ root }}/nestc && cargo test {{ cargo_profile }} -p nestc
 
+# The compiler's tests with every program they run under the collector's
+# checks: a collection at every allocation, every root verified first. The
+# programs inherit both variables (`nestc/src/codegen/llvm/tests.rs`).
+[doc("nestc's tests under NEST_GC_STRESS=1 and NEST_GC_VERIFY=1.")]
+test-gc-stress:
+    @just _step "Testing nestc under the collector's stress and verify modes"
+    cd {{ root }}/nestc && NEST_GC_STRESS=1 NEST_GC_VERIFY=1 cargo test {{ cargo_profile }} -p nestc --lib
+
 # The language server, including the editor scenarios that are easy to regress.
 test-lsp:
     @just _step "Testing nest-lsp"

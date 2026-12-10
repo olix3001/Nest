@@ -1582,7 +1582,28 @@ fn run_on_host_in_mode(
         Some(bytes) => with_stack(&exe, bytes),
     };
     command.envs(env.iter().copied());
-    command.output().expect("it runs")
+    let mut out = command.output().expect("it runs");
+    // `NEST_GC_STRESS=1 NEST_GC_VERIFY=1 cargo test` runs every program under
+    // the collector's checks: the variables reach each program because it
+    // inherits the environment. The verification report printed at exit is
+    // then not the program's own output, and is taken out of what a test
+    // reads — unless the test asked for it.
+    if std::env::var_os("NEST_GC_VERIFY").is_some()
+        && !env.iter().any(|(key, _)| *key == "NEST_GC_VERIFY")
+    {
+        out.stderr = without_verify_report(&out.stderr);
+    }
+    out
+}
+
+/// `stderr` without the line `NEST_GC_VERIFY` prints at exit.
+fn without_verify_report(stderr: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(stderr);
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("nest: gc verify:"))
+        .collect();
+    kept.into_bytes()
 }
 
 /// A command that runs `exe` with its stack limited to `bytes`.

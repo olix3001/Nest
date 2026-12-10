@@ -467,6 +467,10 @@ global allocator) with `std/rt/alloc.nest` claiming it by default.
   cleared by the sweep. Nothing reads it until 1f.
 - **Modes.** `NEST_GC_VERIFY` checks every root before each allocation and
   collection; `NEST_GC_STRESS=<n>` collects at every `n`th allocation.
+  `just test-gc-stress` (`NEST_GC_STRESS=1 NEST_GC_VERIFY=1 cargo test -p
+  nestc --lib`) runs every program the compiler's tests build under both:
+  the programs inherit the variables, and the helpers drop the verification
+  report from what a test reads. CI runs it on Linux.
 
 ## Implementation plan
 
