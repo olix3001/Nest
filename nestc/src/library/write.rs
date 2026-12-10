@@ -203,7 +203,19 @@ pub fn members(
         .map(|f| f.name.as_str())
         .collect();
     let target = session.target_module_source();
-    let settings = session.options.render();
+    let mut settings = session.options.render();
+    // A `gc=none` library that claims `#lang("collector")` says so: it links
+    // into precise programs all the same (`read::load`).
+    let collector = session
+        .lang_items
+        .claims()
+        .any(|(tag, def, _)| tag.as_str() == "collector" && !session.is_foreign_def(def));
+    if collector && session.options.gc == crate::common::options::GcMode::None {
+        if !settings.is_empty() && !settings.ends_with('\n') {
+            settings.push('\n');
+        }
+        settings.push_str("collector=true\n");
+    }
     let fingerprint = super::fingerprint::compute(&super::fingerprint::Inputs {
         compiler: &super::compiler_id(),
         target: &target,

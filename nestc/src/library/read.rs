@@ -73,9 +73,13 @@ pub fn load(
     };
     let want = session.options.gc.name();
     let have = gc(&header.settings);
+    // The collector's package (`#lang("collector")`) is built with `gc=none`
+    // and still links into a precise program: it walks the shadow stack and is
+    // never on it.
+    let collector = header.settings.lines().any(|l| l == "collector=true");
     if have == "precise" && want == "none" {
         session.precise_libraries = true;
-    } else if have != want {
+    } else if have != want && !(collector && have == "none") {
         return Err(format!(
             "it was compiled with `-C gc={have}`, and this build uses `-C gc={want}`; rebuild it"
         ));
