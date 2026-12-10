@@ -40,25 +40,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LLVM 21 and bdw-gc (Linux)
+      - name: Install LLVM 21 (Linux)
         if: runner.os == 'Linux'
         run: |
           set -euxo pipefail
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 21
-          sudo apt-get install -y llvm-21-dev libpolly-21-dev libzstd-dev libgc-dev
+          sudo apt-get install -y llvm-21-dev libpolly-21-dev libzstd-dev
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
-          echo "BDW_GC_PREFIX=/usr" >> "$GITHUB_ENV"
 
-      - name: Install LLVM 21 and bdw-gc (macOS)
+      - name: Install LLVM 21 (macOS)
         if: runner.os == 'macOS'
-        run: brew install llvm@21 bdw-gc
+        run: brew install llvm@21
 
       # The official release archive, which has `llvm-config`, the static
       # libraries and the `LLVM-C.dll` that `build.rs` links against, and clang
-      # for the runtime. There is no Boehm on Windows: the runtime is built
-      # without a collector there.
+      # for the runtime.
       - name: Cache LLVM 21 (Windows)
         if: runner.os == 'Windows'
         id: llvm-cache

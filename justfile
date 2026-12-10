@@ -5,11 +5,10 @@
 #   twig       the build tool (Nest), bootstrapped by nestc, then built by itself
 #
 # Needs: `just` (brew install just), rustup (the toolchain in
-# nestc/rust-toolchain.toml installs on first use), a C compiler (`cc`), the
-# Boehm collector (bdw-gc), and LLVM 21.
+# nestc/rust-toolchain.toml installs on first use), a C compiler (`cc`), and
+# LLVM 21.
 #
-# On Windows (from Git Bash): `cc` or `clang`, and no Boehm, since the runtime
-# is built without a collector there. nestc, nest-lsp and the grammar build and
+# On Windows (from Git Bash): `cc` or `clang`. nestc, nest-lsp and the grammar build and
 # test; twig does not run on Windows yet (`std` cannot spawn processes there),
 # so everything that builds or runs twig (its bootstrap, `build-twig`, and the
 # `core`, `std` and twig suites) says so and is skipped.
@@ -39,15 +38,9 @@ no_twig := if os_family() == "windows" { "twig does not run on Windows yet (std 
 
 export NESTC := nestc
 
-# The collector and LLVM are found the way nestc/build.rs finds them, so that a
-# build through `cargo` directly and a build through here agree. Both are
-# resolved once, when this file is read, and exported to every recipe.
-export BDW_GC_PREFIX := env("BDW_GC_PREFIX", ```
-    if command -v brew >/dev/null 2>&1 && brew --prefix bdw-gc >/dev/null 2>&1; then
-      brew --prefix bdw-gc
-    fi
-```)
-
+# LLVM is found the way llvm-sys finds it, so that a build through `cargo`
+# directly and a build through here agree. It is resolved once, when this file
+# is read, and exported to every recipe.
 export LLVM_SYS_211_PREFIX := env("LLVM_SYS_211_PREFIX", ```
     if command -v brew >/dev/null 2>&1 && brew --prefix llvm@21 >/dev/null 2>&1; then
       brew --prefix llvm@21
@@ -223,8 +216,6 @@ tools:
     @command -v cargo >/dev/null || (echo "error: cargo not found; install Rust with rustup (https://rustup.rs)" >&2; exit 1)
     @command -v cc >/dev/null || { [ "{{ os_family() }}" = windows ] && command -v clang >/dev/null; } \
         || (echo "error: cc not found; install a C compiler (Xcode command line tools, or gcc/clang; clang on Windows)" >&2; exit 1)
-    @[ "{{ os_family() }}" = windows ] || test -n "{{ BDW_GC_PREFIX }}" -o -f /usr/include/gc.h -o -f /usr/local/include/gc.h \
-        || (echo "error: the Boehm collector was not found; install it (\`brew install bdw-gc\`, or your distribution's libgc-dev) or set BDW_GC_PREFIX" >&2; exit 1)
     @test -n "{{ LLVM_SYS_211_PREFIX }}" \
         || (echo "error: LLVM 21 not found; install it (\`brew install llvm@21\`, or your distribution's llvm-21) or set LLVM_SYS_211_PREFIX" >&2; exit 1)
     @printf 'LLVM: %s\n' "{{ LLVM_SYS_211_PREFIX }}"

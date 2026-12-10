@@ -1,6 +1,6 @@
 # What is Nest?
 Nest is a modern programming language designed for readability, simplicity, and ease of use.
-Even though Nest is a compiled programming language, it has a garbage collector, which at the moment is Boehm GC, but the compiler already produces metadata that will allow for easy replacement with precise GC in near future.
+Even though Nest is a compiled programming language, it has a garbage collector: a precise collector written in Nest itself (`packages/core/gc`), driven by type descriptors and a shadow stack the compiler emits.
 
 # Main Language Goals
 - Syntax should stay readable, yet simple, rather than easy to parse. That is why every definition and declaration uses `::` syntax, as this does not introduce new, unnecessary complexity.
@@ -9,7 +9,7 @@ Even though Nest is a compiled programming language, it has a garbage collector,
 - More features is always better, as long as they do not fight each other. If the language has a feature that some user does not want, they can just act as if it's not there, but the other way is a problem. That is why I believe more language features is always better!
 
 # Platform Support
-This language uses LLVM, which fortunately makes most targets supported by default. In theory, every target that LLVM supports, and that has libc and Boehm GC support should work. In the future, when no-std support is introduced and custom GC is fully implemented, all LLVM targets should be supported.
+This language uses LLVM, which fortunately makes most targets supported by default. In theory, every target that LLVM supports, and that has libc should work; programs built with `--no-std` need not even that.
 
 The official (tested) support stays limited to the following targets:
 `x86_64 Linux`, `arm64 MacOS`. (Windows should work too, but first I need to find good prebuilt LLVM for it or CI runs for )
@@ -20,7 +20,6 @@ There are no docs nor any installer at the moment, so this section will be writt
 # Compiling From Source
 Compiling from source requires the following dependencies to be available on your system:
 - LLVM 21 with `LLVM_SYS_211_PREFIX` environment variable set,
-- Boehm GC with `BDW_GC_PREFIX` environment variable set (temporary),
 - Rust nightly with cargo available on your system (deref_patterns feature is used),
 - C++ compiler available under `cc` command,
 - `justfile` command runner ([Github](https://github.com/casey/just))
