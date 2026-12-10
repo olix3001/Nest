@@ -144,6 +144,11 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   nest_runtime.c, README, CI (`.github/`) and docs. The only collectors left
   are the custom one and `-C gc=none`. Any Boehm comparison in 1h uses an old
   commit, not a build option.
+  Orchestrator decisions after 1c: (a) the package claiming
+  `#lang("collector")` is exempt from the `gc` mode library check (it is built
+  with `gc=none` and links into precise programs); (b) `--no-std` builds default
+  to `gc=none` (no collector exists there unless the program brings one),
+  `-C gc=precise` opts in; (c) 1e ends by running the suite on Linux in Docker.
   User confirmed (gc.md open questions): `Pin` in `core/mem` re-exported by std;
   warning for unpinned `c.from_ptr` (silenced by `c.from_ptr_unpinned`), error
   for managed refs in `extern("c")` signatures; v1 moves only the nursery
