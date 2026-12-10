@@ -51,7 +51,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS; links ws2_32).
 - Program link driver defaults to `clang` + `-rtlib=compiler-rt` on Windows;
   compiler runs on a 64 MiB thread; source paths normalized to `/`.
-- Tests: 852 pass / 4 fail / 4 ignored of 860 (`cargo test -p nestc --lib`).
+- Tests: 853 pass / 4 fail / 4 ignored of 861 (`cargo test -p nestc --lib`, after 1b).
   Failing: 3 × `extern("c")` aggregates (Win64 C ABI not implemented), and
   `f128_computes_compares_converts_and_prints` (Win64 fp128/i128 convention into
   `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
@@ -66,12 +66,28 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design). Next 1b per the plan in `docs/src/content/docs/internals/gc.md`. |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors). Next 1c per the plan in `docs/src/content/docs/internals/gc.md`. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
+
+## Step 1b notes (for 1c and later)
+
+- `nestc/src/lir/gc_desc.rs`: a pass after lowering (before safepoints, in
+  `lir::lower`) prepends `Operand::Const(Global(desc))` to every `New` (args
+  `[desc]`) and `Make` (args `[desc, n]`). Descriptors are `[N]u32` internal
+  globals `desc.<T>` / `desc.[]<T>` (symbol `_ND<n>`), one per type and form;
+  the format is in the module header and in gc.md. `describe(words)` renders
+  one for tests. `encode` is public; 1c's frame maps / static root tables
+  should reuse `Cx::layout` (make it public) for their per-slot layouts.
+- `_NEalloc(desc, size, align)` → `Allocator.alloc(self, desc: *Desc, size,
+  align)`. `Desc { size, flags, n }` lives in `core/mem/alloc.nest` (gc.md said
+  `gc.Desc`; the collector package can re-export it). Boehm / NO_GC ignore it.
+- Only *allocated* types get descriptors; rooted (stack/static) types are 1c.
+- core/std test suites still not run on Windows (`nestc --test --no-std` on
+  `packages/core` fails on an unrelated `os.nest` import without twig).
 
 ## Decisions so far
 
