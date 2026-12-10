@@ -356,12 +356,13 @@ the Windows bridge (done).
 1g only depends on 1b (types) and can be done any time after it; the rest is a
 chain.
 
-## Open questions for the user
+## Decisions
 
-- `Pin` lives in `core/mem` (re-exported by `std`), not only `std` — because
-  `core/c` and no-std programs need it. OK?
-- The `extern("c")` managed-reference rule is an **error**, the `from_ptr` rule a
-  **warning**. Or both errors?
-- Empty slices lose pointer identity across a collection (one spec sentence).
-- First version moves only the nursery; the mature space is non-moving
-  mark-sweep. Acceptable as "moving", with compaction later?
+- `Pin` lives in `core/mem` and is re-exported by `std`, because `core/c` and
+  no-std programs need it.
+- A managed reference in an `extern("c")` signature is an **error**; an
+  unpinned managed pointer through `c.from_ptr` is a **warning**, silenced by
+  `c.from_ptr_unpinned`.
+- Empty slices lose pointer identity across a collection.
+- The first version moves only the nursery; the mature space is non-moving
+  mark-sweep, with compaction a later step.

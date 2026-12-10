@@ -83,6 +83,10 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   + large-object space; one-word header → type descriptor; card-marking barrier;
   `-C gc=precise|none`; `Pin.<T>` in `core/mem`; collector written in Nest
   (`packages/core/gc/`, compiled with `gc=none`) plus a tiny C page source.
+  User confirmed (gc.md open questions): `Pin` in `core/mem` re-exported by std;
+  warning for unpinned `c.from_ptr` (silenced by `c.from_ptr_unpinned`), error
+  for managed refs in `extern("c")` signatures; v1 moves only the nursery
+  (mature-space compaction later); empty slices may lose pointer identity.
 - Step 4 (comptime), decided with the user — between C++26 reflection and Zig
   comptime, **no quoting/codegen** (future):
   - `comptime` keyword: `comptime for`, `comptime if`, `comptime match`,
