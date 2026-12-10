@@ -60,9 +60,20 @@ libc :: import "../os/libc.nest"
 // format's own grammar; this is the conversion, not the validation.
 @public parse_f64 :: func (text: str) -> Option.<f64> {
   if text.len() == 0 { return .none }
-  let s: c.cstr := c.to_cstr(text)
+  // The C string is built here rather than by `c.to_cstr`, whose result is an
+  // address the collector does not see: `buf` keeps the bytes alive (and in
+  // place) until `strtod` is done with them, whatever `&end` allocates.
+  let buf: []mut u8 := make.<[]u8>(text.len() + 1)
+  let bytes: []u8 := text.as_bytes()
+  let mut i: usize := 0
+  while i < bytes.len() {
+    buf[i] = bytes[i]
+    i = i + 1
+  }
+  buf[bytes.len()] = 0
+  let s: c.cstr := c.ptr.<c.char> { addr: c.from_ptr(&buf[0]).addr_of() }
   let mut end: c.cstr := s
   let v: f64 := libc.strtod(s, c.from_ptr(&end))
-  if end.addr_of() - s.addr_of() != text.len() { return .none }
+  if end.addr_of() - s.addr_of() != buf.len() - 1 { return .none }
   return .some(v)
 }
