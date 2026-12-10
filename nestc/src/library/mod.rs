@@ -879,6 +879,41 @@ main :: func () {
         assert!(session.precise_libraries);
     }
 
+    /// A `gc=none` library is refused by a precise build, unless it claims
+    /// `#lang("collector")`: the collector is built without frames and links
+    /// into precise programs all the same.
+    #[test]
+    fn a_precise_build_reads_a_gc_none_library_only_if_it_is_the_collector() {
+        use crate::common::options::GcMode;
+        let none = |name: &str, src: &str| {
+            let mut session =
+                Session::with_loader(Box::new(MemLoader::new().with(name, src).with("main", "")));
+            session.options.gc = GcMode::None;
+            let (meta, ir) = core();
+            super::read::load(&mut session, meta, ir, std::path::Path::new(NOWHERE), true)
+                .expect("core loads");
+            session.register_package(name, name);
+            compile_library(session, name)
+        };
+        let collector = none("books", "@public Books :: #lang(\"collector\") struct {}\n");
+        let plain = none("plain", "@public Plain :: struct {}\n");
+        let load = |lib: &Members| {
+            let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", "")));
+            let path = std::path::Path::new(NOWHERE);
+            super::read::load(&mut session, &core().0, &core().1, path, true).expect("core loads");
+            super::read::load(&mut session, &lib.0, &lib.1, path, true)
+        };
+        let (header, _) = super::read::header(&collector.0).expect("the header reads");
+        assert!(
+            header.settings.lines().any(|l| l == "collector=true"),
+            "{}",
+            header.settings
+        );
+        load(&collector).expect("the collector links into a precise build");
+        let why = load(&plain).expect_err("a gc=none library is refused");
+        assert!(why.contains("gc=none"), "{why}");
+    }
+
     /// Metadata of another format is refused by name rather than misread.
     #[test]
     fn metadata_of_another_format_is_refused() {
