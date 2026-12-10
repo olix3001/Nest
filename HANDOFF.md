@@ -51,7 +51,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS; links ws2_32).
 - Program link driver defaults to `clang` + `-rtlib=compiler-rt` on Windows;
   compiler runs on a 64 MiB thread; source paths normalized to `/`.
-- Tests: 853 pass / 4 fail / 4 ignored of 861 (`cargo test -p nestc --lib`, after 1b).
+- Tests: 858 pass / 4 fail / 4 ignored of 866 (`cargo test -p nestc --lib`, after 1c).
   Failing: 3 × `extern("c")` aggregates (Win64 C ABI not implemented), and
   `f128_computes_compares_converts_and_prints` (Win64 fp128/i128 convention into
   `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
@@ -66,7 +66,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors). Next 1c per the plan in `docs/src/content/docs/internals/gc.md`. |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors), 1c done (shadow stack, root tables, `-C gc`, `NEST_GC_VERIFY`). Next 1d per the plan in `docs/src/content/docs/internals/gc.md`. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
@@ -89,6 +89,45 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 - Only *allocated* types get descriptors; rooted (stack/static) types are 1c.
 - core/std test suites still not run on Windows (`nestc --test --no-std` on
   `packages/core` fails on an unrelated `os.nest` import without twig).
+
+## Step 1c notes (for 1d and later)
+
+- `-C gc=precise|none` (`GcMode` in `common/options.rs`, default `precise`),
+  rendered into `.nlib` settings; `library::read::load` refuses a library
+  built with the other mode. 1e: the collector package must be built with
+  `gc=none` yet linked into precise programs, so that check needs an exemption
+  (e.g. for a package claiming `#lang("collector")`).
+- LIR: `FunctionAttrs.frame: Option<GcFrame { roots, memory }>`, set by
+  `safepoint::annotate(unit, frames)`. Memory roots = root locals with an
+  `Rvalue::Ref` of a place with no `Deref`. Back edges are ignored (no polls).
+- Codegen `codegen/llvm/roots.rs` (child module of `unit.rs`): frame alloca
+  `{prev, map, slots}` zeroed on entry, push/pop on `nest_gc_top`; register
+  roots copied to the frame before each call safepoint and back by `settle`
+  *before* the result is stored (`take`, `New`/`Make` re-take the dest place
+  after the alloc; `sret` goes via scratch when roots are pending). Frame map =
+  descriptor of the slot area (`gc_desc::frame_map`, `size 0 Layout`, offsets
+  relative to `slots`), deduped per module as `gc.map.N`.
+- Static roots: each build emits `_NEroots.<package>` (`""` for a program's own
+  files) = `(addr, desc)` pairs + null pair (`gc_desc::static_roots`); a program
+  (`!library && (precise || std_runtime)`) defines `nest_gc_top` and
+  `_NEroots` (null-terminated list of tables) in `entry::define_gc`. The
+  runtime reads both by name — no `nest_gc_init` call (deviation from gc.md).
+- Runtime: `NEST_GC_VERIFY=1` walks frames + tables at every `nest_alloc` /
+  `nest_gc_collect` (not literally every safepoint), aborts on a malformed
+  chain/map/descriptor or implausible reference (Boehm: heap pointer to no
+  object), prints `nest: gc verify: N checks, F frames, R roots, S statics` at
+  exit. `nest_guard_run` saves/restores `nest_gc_top`.
+- Tests: `the_shadow_stack_verifies_at_every_allocation` (runs
+  `testdata/gc/roots.nest`, `escapes`, `promotes` under verify),
+  `gc_none_emits_no_shadow_stack`, `a_root_live_across_a_call_gets_a_frame_slot`,
+  `statics_holding_references_are_in_the_root_table`. LIR snapshot helpers set
+  `gc=none` so dumps don't carry the root-table globals.
+- For 1d: write barriers go on heap stores of references; stores into a frame
+  slot or a memory root (frame storage) need none. Known gap: memory roots are
+  listed at every safepoint even after they are dead, so one may hold a
+  pointer escape analysis already freed — harmless for Boehm, but the 1e/1f
+  collector must tolerate it (or liveness must cover memory roots).
+- Not checked on Linux (Boehm path) — run the suite in Docker before 1e.
 
 ## Decisions so far
 
