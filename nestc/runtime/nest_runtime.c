@@ -270,7 +270,7 @@ extern struct nest_gc_frame *nest_gc_top;
 extern void *const _NEroots[];
 
 /* The descriptor encoding (`nestc/src/lir/gc_desc.rs`). */
-enum { GC_PTR = 0, GC_SLICE = 1, GC_DYN = 2, GC_UNION = 3, GC_ARRAY = 4 };
+enum { DESC_PTR = 0, DESC_SLICE = 1, DESC_DYN = 2, DESC_UNION = 3, DESC_ARRAY = 4 };
 
 static size_t verify_checks, verify_frames, verify_roots, verify_statics;
 
@@ -315,13 +315,13 @@ static const uint32_t *skip_layout(const uint32_t *w, const uint32_t *limit, int
         }
         uint32_t kind = w[0];
         w += 2;
-        if (kind == GC_UNION) {
+        if (kind == DESC_UNION) {
             uint32_t variants = w[1];
             w += 2;
             for (uint32_t v = 0; v < variants; v++) {
                 w = skip_layout(w + 2, limit, depth + 1);
             }
-        } else if (kind == GC_ARRAY) {
+        } else if (kind == DESC_ARRAY) {
             w = skip_layout(w + 2, limit, depth + 1);
         }
     }
@@ -342,19 +342,19 @@ static const uint32_t *verify_layout(const unsigned char *base, const uint32_t *
         }
         uint32_t kind = w[0], off = w[1];
         w += 2;
-        if (off >= size && kind != GC_ARRAY) {
+        if (off >= size && kind != DESC_ARRAY) {
             verify_fail("a descriptor entry past the object", w, base);
         }
         const unsigned char *at = base + off;
         switch (kind) {
-        case GC_PTR:
-        case GC_DYN: {
+        case DESC_PTR:
+        case DESC_DYN: {
             void *p;
             memcpy(&p, at, sizeof p);
             verify_ref(at, p);
             break;
         }
-        case GC_SLICE: {
+        case DESC_SLICE: {
             void *p;
             size_t len;
             memcpy(&p, at, sizeof p);
@@ -364,7 +364,7 @@ static const uint32_t *verify_layout(const unsigned char *base, const uint32_t *
             }
             break;
         }
-        case GC_UNION: {
+        case DESC_UNION: {
             if (w + 2 > limit) {
                 verify_fail("a union entry that runs out", w, base);
             }
@@ -387,7 +387,7 @@ static const uint32_t *verify_layout(const unsigned char *base, const uint32_t *
             }
             break;
         }
-        case GC_ARRAY: {
+        case DESC_ARRAY: {
             if (w + 2 > limit) {
                 verify_fail("an array entry that runs out", w, base);
             }
