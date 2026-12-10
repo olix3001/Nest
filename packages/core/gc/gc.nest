@@ -28,3 +28,8 @@
 // else to hold one — a callback's context, a buffer the other side keeps — and
 // without the `drop` it is a leak.
 @public gc_leak :: #intrinsic("gc_leak") func <T> (p: *mut T) -> void
+
+// The collector itself (`collector.nest`): `std`'s global allocator, and how
+// much memory it holds.
+@public { Collector, gc_heap_size, gc_install } :: import "collector.nest"
+@public { Floor } :: import "floor.nest"

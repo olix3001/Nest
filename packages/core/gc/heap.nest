@@ -1,0 +1,486 @@
+// The heap: size-class blocks for small objects, one allocation per large
+// object, and the books both keep.
+//
+// Every object starts with a 16-byte header — its type descriptor's address,
+// then (for a `make`) its element count — and the address handed out is the
+// payload's, 16 bytes in, so a payload is aligned for anything up to 16.
+//
+// A **block** is 32 KiB, aligned to its size, holding cells of one size class.
+// Its first bytes are its header and two bitmaps of one bit per 16 bytes: the
+// object starts (which cells hold an object) and the marks. A **large object**
+// (a cell past 8 KiB, or alignment past 16) gets memory of its own, aligned to
+// a block, with a header in front of it. Every block-sized piece of the heap is
+// in one table, so the object any address points into is found with a lookup
+// and a division — which is how an interior pointer (a slice into the middle
+// of an array, the data pointer of a `dyn`) keeps its object alive.
+//
+// Nothing moves. Freed cells go back on their class's free list; an empty
+// block, and a dead large object, go back to the OS.
+
+{ cast } :: import "../mem/mem.nest"
+{
+  W, load, store, load_u32, load_u64, store_u64, fill, round_up,
+  pages, unpages,
+} :: import "floor.nest"
+{ Table, EMPTY, get, put, remove } :: import "table.nest"
+
+@public(package) BLOCK: usize :: 32768
+@public(package) HEADER: usize :: 16
+GRANULE_SHIFT: usize :: 4
+
+// Header words, by index: a small block's, and a large object's. `KIND` and
+// `DIRTY` are at the same place in both.
+KIND: usize :: 0
+CELL: usize :: 1
+CLASS: usize :: 2
+NEXT: usize :: 3
+CELLS: usize :: 4
+DIRTY: usize :: 5
+TOTAL: usize :: 1
+OBJ: usize :: 2
+SIZE: usize :: 3
+MARK: usize :: 4
+LNEXT: usize :: 6
+LPREV: usize :: 7
+
+SMALL: usize :: 1
+LARGE: usize :: 2
+// A large object freed under `NEST_GC_POISON`: kept, never found.
+DEAD: usize :: 3
+
+// Where a block's bitmaps are (2048 bits, 256 bytes each) and its first cell.
+STARTS: usize :: 64
+MARKS: usize :: 320
+BITMAP: usize :: 256
+FIRST: usize :: 576
+// A large object's header, before the object.
+LARGE_HEADER: usize :: 64
+
+// The size classes: cells of 32 to 128 bytes by 16, then four per doubling
+// up to 8 KiB.
+NCLASS: usize :: 31
+MAX_SMALL: usize :: 8192
+
+// No collection before this much has been allocated, and after one, not
+// before as much again as survived it: the heap at most doubles.
+MIN_THRESHOLD: usize :: 8388608
+
+// Everything the collector knows. One static, of numbers only: nothing in it
+// is a root.
+@public(fields: package) Heap :: struct {
+  ready: bool,
+  poison: bool,
+  verify: bool,
+  // `NEST_GC_STRESS`, and how many allocations until the next forced
+  // collection.
+  stress: usize,
+  countdown: usize,
+  // Every block-aligned address of the heap → the header that owns it.
+  blocks: Table,
+  // The `gc_leak` set: payload addresses, to 1.
+  leaks: Table,
+  // Per class: the first free cell (linked through each cell's second word)
+  // and the first block (linked through `NEXT`).
+  free: [NCLASS]usize,
+  first: [NCLASS]usize,
+  // The large objects, linked through `LNEXT` / `LPREV`.
+  large: usize,
+  // Every heap address is in [lo, hi): the cheap test before the table.
+  lo: usize,
+  hi: usize,
+  // Bytes held from the OS, allocated since the last collection, surviving
+  // it, and the allocation that triggers the next.
+  held: usize,
+  allocated: usize,
+  live: usize,
+  threshold: usize,
+  collections: usize,
+  // The mark stack: object starts, in memory of its own.
+  stack: usize,
+  stack_len: usize,
+  stack_cap: usize,
+  // What a root walk does with each reference, and what it counted.
+  marking: bool,
+  checking: bool,
+  frames: usize,
+  roots: usize,
+  statics: usize,
+}
+
+#static HEAP: Heap := Heap {
+  ready: false,
+  poison: false,
+  verify: false,
+  stress: 0,
+  countdown: 0,
+  blocks: EMPTY,
+  leaks: EMPTY,
+  free: .{ 0; NCLASS },
+  first: .{ 0; NCLASS },
+  large: 0,
+  lo: 0,
+  hi: 0,
+  held: 0,
+  allocated: 0,
+  live: 0,
+  threshold: MIN_THRESHOLD,
+  collections: 0,
+  stack: 0,
+  stack_len: 0,
+  stack_cap: 0,
+  marking: false,
+  checking: false,
+  frames: 0,
+  roots: 0,
+  statics: 0,
+}
+
+// The collector's state, for the rest of `core/gc`.
+@public(package) heap :: #inline func () -> *mut Heap { return &mut HEAP }
+
+// Header word `i` of the block or large object at `rec`.
+field :: #inline func (rec: usize, i: usize) -> usize { return load(rec + i * W) }
+set_field :: #inline func (rec: usize, i: usize, v: usize) -> void { store(rec + i * W, v) }
+
+// ===< Size classes >===
+
+// The class of a cell of `n` bytes (header included), `n <= MAX_SMALL`.
+class_of :: func (n: usize) -> usize {
+  if n <= 128 {
+    const m: usize := if n < 32 { 32 } else { n }
+    return (m + 15) / 16 - 2
+  }
+  // 2^p < n <= 2^(p+1), p >= 7: four classes of 2^(p-2) bytes each.
+  let mut p: usize := 7
+  while (cast.<usize>(1) << (p + 1)) < n { p = p + 1 }
+  const base := cast.<usize>(1) << p
+  const step := base >> 2
+  return 7 + (p - 7) * 4 + (n - base + step - 1) / step - 1
+}
+
+// The cell size of class `c`.
+class_size :: func (c: usize) -> usize {
+  if c < 7 { return (c + 2) * 16 }
+  const j := c - 7
+  const p := 7 + j / 4
+  const base := cast.<usize>(1) << p
+  return base + (j % 4 + 1) * (base >> 2)
+}
+
+// ===< Bitmaps >===
+
+bit :: #inline func (map: usize, g: usize) -> bool {
+  return ((load_u64(map + (g >> 6) * 8) >> cast.<u64>(g & 63)) & 1) != 0
+}
+
+set_bit :: #inline func (map: usize, g: usize) -> void {
+  const at := map + (g >> 6) * 8
+  store_u64(at, load_u64(at) | (cast.<u64>(1) << cast.<u64>(g & 63)))
+}
+
+clear_bit :: #inline func (map: usize, g: usize) -> void {
+  const at := map + (g >> 6) * 8
+  store_u64(at, load_u64(at) & ~(cast.<u64>(1) << cast.<u64>(g & 63)))
+}
+
+granule :: #inline func (block: usize, a: usize) -> usize { return (a - block) >> GRANULE_SHIFT }
+
+// ===< Finding objects >===
+
+// The header owning the block `p` is in, or 0 when `p` is not in the heap.
+owner :: func (p: usize) -> usize {
+  if p < HEAP.lo || p >= HEAP.hi { return 0 }
+  return get(&mut HEAP.blocks, p & ~(BLOCK - 1))
+}
+
+// The start of the live object `p` points into (its header), or 0: `p` is
+// outside the heap, or in a free cell — which a dead root may still hold, the
+// escape analysis having freed what it pointed to.
+@public(package) find :: func (p: usize) -> usize {
+  const rec := owner(p)
+  if rec == 0 { return 0 }
+  const kind := field(rec, KIND)
+  if kind == SMALL {
+    if p < rec + FIRST { return 0 }
+    const cell := field(rec, CELL)
+    const i := (p - rec - FIRST) / cell
+    if i >= field(rec, CELLS) { return 0 }
+    const a := rec + FIRST + i * cell
+    if !bit(rec + STARTS, granule(rec, a)) { return 0 }
+    return a
+  }
+  if kind == LARGE {
+    const obj := field(rec, OBJ)
+    if p < obj || p > obj + HEADER + field(rec, SIZE) { return 0 }
+    return obj
+  }
+  return 0
+}
+
+// Whether `p` is in the heap but in the collector's own books — a block's
+// header and bitmaps, or a large object's header — where no reference can
+// point.
+@public(package) in_books :: func (p: usize) -> bool {
+  const rec := owner(p)
+  if rec == 0 { return false }
+  const kind := field(rec, KIND)
+  if kind == SMALL { return p < rec + FIRST }
+  return p >= rec && p < field(rec, OBJ)
+}
+
+// Mark the object starting at `a`; whether it was unmarked.
+@public(package) mark :: func (a: usize) -> bool {
+  const rec := owner(a)
+  if field(rec, KIND) == SMALL {
+    const g := granule(rec, a)
+    if bit(rec + MARKS, g) { return false }
+    set_bit(rec + MARKS, g)
+    return true
+  }
+  if field(rec, MARK) != 0 { return false }
+  set_field(rec, MARK, 1)
+  return true
+}
+
+// ===< Allocation >===
+
+// A zeroed object of `size` payload bytes aligned to `align`, described by the
+// descriptor at `desc` (0 for none: nothing in it is traced); its payload's
+// address.
+@public(package) allocate :: func (desc: usize, size: usize, align: usize) -> usize {
+  // A `make`'s element count, which the descriptor's element size gives.
+  let mut count: usize := 0
+  if desc != 0 && (load_u32(desc + 4) & 1) != 0 {
+    const each := cast.<usize>(load_u32(desc))
+    if each != 0 { count = size / each }
+  }
+  if align > HEADER || size > MAX_SMALL - HEADER {
+    return allocate_large(desc, count, size, align)
+  }
+  const c := class_of(size + HEADER)
+  if HEAP.free[c] == 0 { add_block(c) }
+  const a := HEAP.free[c]
+  HEAP.free[c] = load(a + W)
+  const cell := class_size(c)
+  fill(a, 0, cell)
+  store(a, desc)
+  store(a + W, count)
+  const rec := a & ~(BLOCK - 1)
+  set_bit(rec + STARTS, granule(rec, a))
+  // Allocated outside any nursery, so its first stores are not barriered
+  // (`lir::barrier`): its block starts dirty.
+  set_field(rec, DIRTY, 1)
+  HEAP.allocated = HEAP.allocated + cell
+  return a + HEADER
+}
+
+// A new block for class `c`, its cells on the free list.
+add_block :: func (c: usize) -> void {
+  const b := pages(BLOCK, BLOCK)
+  const cell := class_size(c)
+  const n := (BLOCK - FIRST) / cell
+  set_field(b, KIND, SMALL)
+  set_field(b, CELL, cell)
+  set_field(b, CLASS, c)
+  set_field(b, NEXT, HEAP.first[c])
+  set_field(b, CELLS, n)
+  HEAP.first[c] = b
+  hold(b, BLOCK, b)
+  // In address order, the first cell first.
+  let mut i := n
+  while i > 0 {
+    i = i - 1
+    const a := b + FIRST + i * cell
+    store(a + W, HEAP.free[c])
+    HEAP.free[c] = a
+  }
+}
+
+// Record `bytes` at `base` (block-aligned) as the heap's, owned by `rec`.
+hold :: func (base: usize, bytes: usize, rec: usize) -> void {
+  let mut b := base
+  while b < base + bytes {
+    put(&mut HEAP.blocks, b, rec)
+    b = b + BLOCK
+  }
+  if HEAP.lo == 0 || base < HEAP.lo { HEAP.lo = base }
+  if base + bytes > HEAP.hi { HEAP.hi = base + bytes }
+  HEAP.held = HEAP.held + bytes
+}
+
+// Give `bytes` at `base` back to the OS.
+unhold :: func (base: usize, bytes: usize) -> void {
+  let mut b := base
+  while b < base + bytes {
+    remove(&mut HEAP.blocks, b)
+    b = b + BLOCK
+  }
+  HEAP.held = HEAP.held - bytes
+  unpages(base)
+}
+
+allocate_large :: func (desc: usize, count: usize, size: usize, align: usize) -> usize {
+  const a: usize := if align > HEADER { align } else { HEADER }
+  const off := round_up(LARGE_HEADER + HEADER, a) - HEADER
+  const total := round_up(off + HEADER + size, BLOCK)
+  const base := pages(total, BLOCK)
+  set_field(base, KIND, LARGE)
+  set_field(base, TOTAL, total)
+  set_field(base, OBJ, base + off)
+  set_field(base, SIZE, size)
+  set_field(base, DIRTY, 1)
+  set_field(base, LNEXT, HEAP.large)
+  if HEAP.large != 0 { set_field(HEAP.large, LPREV, base) }
+  HEAP.large = base
+  hold(base, total, base)
+  store(base + off, desc)
+  store(base + off + W, count)
+  HEAP.allocated = HEAP.allocated + total
+  return base + off + HEADER
+}
+
+unlink_large :: func (rec: usize) -> void {
+  const next := field(rec, LNEXT)
+  const prev := field(rec, LPREV)
+  if prev != 0 { set_field(prev, LNEXT, next) } else { HEAP.large = next }
+  if next != 0 { set_field(next, LPREV, prev) }
+}
+
+// ===< Freeing >===
+
+// `free(p)`: the escape analysis or a `drop` says nothing reads `p` again. A
+// hint, taken only when `p` is the payload of a live object; under
+// `NEST_GC_POISON` the object is filled with 0xDB and never reused. It also
+// ends a `gc_leak`.
+@public(package) release :: func (p: usize) -> void {
+  if p == 0 { return }
+  remove(&mut HEAP.leaks, p)
+  const a := find(p)
+  if a == 0 || a + HEADER != p { return }
+  const rec := owner(a)
+  if field(rec, KIND) == SMALL {
+    clear_bit(rec + STARTS, granule(rec, a))
+    const cell := field(rec, CELL)
+    if HEAP.poison {
+      fill(a, 0xDB, cell)
+      return
+    }
+    const c := field(rec, CLASS)
+    store(a, 0)
+    store(a + W, HEAP.free[c])
+    HEAP.free[c] = a
+    return
+  }
+  if HEAP.poison {
+    fill(p, 0xDB, field(rec, SIZE))
+    set_field(rec, KIND, DEAD)
+    return
+  }
+  unlink_large(rec)
+  unhold(rec, field(rec, TOTAL))
+}
+
+// `gc_leak(p)`: keep `p`'s object alive until `release(p)`.
+@public(package) add_leak :: func (p: usize) -> void {
+  if p != 0 { put(&mut HEAP.leaks, p, 1) }
+}
+
+// ===< Sweeping >===
+
+// After marking: every unmarked object is garbage. Rebuild the free lists,
+// give empty blocks and dead large objects back, clear the marks and the
+// cards, and set the next collection's threshold.
+@public(package) sweep :: func () -> void {
+  let mut live: usize := 0
+  let mut c: usize := 0
+  while c < NCLASS {
+    HEAP.free[c] = 0
+    let mut prev: usize := 0
+    let mut b := HEAP.first[c]
+    while b != 0 {
+      const next := field(b, NEXT)
+      const used := sweep_block(b)
+      if used == 0 {
+        if prev == 0 { HEAP.first[c] = next } else { set_field(prev, NEXT, next) }
+        unhold(b, BLOCK)
+      } else {
+        live = live + used
+        prev = b
+      }
+      b = next
+    }
+    c = c + 1
+  }
+  let mut r := HEAP.large
+  while r != 0 {
+    const next := field(r, LNEXT)
+    if field(r, KIND) == LARGE {
+      if field(r, MARK) != 0 {
+        set_field(r, MARK, 0)
+        set_field(r, DIRTY, 0)
+        live = live + field(r, TOTAL)
+      } else {
+        unlink_large(r)
+        unhold(r, field(r, TOTAL))
+      }
+    }
+    r = next
+  }
+  HEAP.live = live
+  HEAP.allocated = 0
+  HEAP.threshold = if live > MIN_THRESHOLD { live } else { MIN_THRESHOLD }
+  HEAP.collections = HEAP.collections + 1
+}
+
+// Sweep one block: free its unmarked objects, put its free cells on its
+// class's list, clear its marks. The bytes it still holds — its live cells,
+// and any poisoned one, which keeps the block from being given back — or 0
+// when it can go.
+sweep_block :: func (b: usize) -> usize {
+  const cell := field(b, CELL)
+  const n := field(b, CELLS)
+  let mut used: usize := 0
+  let mut kept: usize := 0
+  let mut i: usize := 0
+  while i < n {
+    const a := b + FIRST + i * cell
+    const g := granule(b, a)
+    if bit(b + STARTS, g) {
+      if bit(b + MARKS, g) {
+        used = used + cell
+      } else {
+        clear_bit(b + STARTS, g)
+        store(a, 0)
+      }
+    } else if load(a) != 0 {
+      // Poisoned by a free: never reused.
+      kept = kept + cell
+    }
+    i = i + 1
+  }
+  if used == 0 && kept == 0 { return 0 }
+  const c := field(b, CLASS)
+  i = n
+  while i > 0 {
+    i = i - 1
+    const a := b + FIRST + i * cell
+    if !bit(b + STARTS, granule(b, a)) && load(a) == 0 {
+      store(a + W, HEAP.free[c])
+      HEAP.free[c] = a
+    }
+  }
+  fill(b + MARKS, 0, BITMAP)
+  set_field(b, DIRTY, 0)
+  return used + kept
+}
+
+// ===< The write barrier >===
+
+// A store of references, `bytes` long, at `slot`: mark its card. Nothing
+// reads the cards yet — nothing moves — but every object outside a nursery is
+// dirty from its allocation, so the moving nursery (step 1f) inherits the
+// books it needs. One card per block for now.
+@public(package) card :: func (slot: usize, bytes: usize) -> void {
+  const rec := owner(slot)
+  if rec != 0 { set_field(rec, DIRTY, 1) }
+}

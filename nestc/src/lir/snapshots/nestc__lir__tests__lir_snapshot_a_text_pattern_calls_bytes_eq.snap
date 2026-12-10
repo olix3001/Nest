@@ -7,8 +7,8 @@ unit mem:main {
     ptr: *u8                    // +0
     len: u64                    // +8
   }
-  private const const.str.0: [3]u8 = b"yes"  // _NK0
-  private const const.str.1: [2]u8 = b"no"  // _NK1
+  private const const.str.2: [3]u8 = b"yes"  // _NK2
+  private const const.str.3: [2]u8 = b"no"  // _NK3
 
   declare func core.iter.slice.bytes_eq(a_0: []u8, b_1: []u8) -> bool @public  // _NC4core4iter5slice8bytes_eq
 
@@ -21,7 +21,7 @@ unit mem:main {
     let _4: []u8
     let _5: bool
   bb0:                    // entry
-    _2 := []u8(&const.str.0, 3)
+    _2 := []u8(&const.str.2, 3)
     _3 := call core.iter.slice.bytes_eq(s_0, _2)
       @safepoint { live: [s_0, _2]
         s_0 := reloc s_0
@@ -42,7 +42,7 @@ unit mem:main {
   bb5:                    // unreachable
     unreachable
   bb6:
-    _4 := []u8(&const.str.1, 2)
+    _4 := []u8(&const.str.3, 2)
     _5 := call core.iter.slice.bytes_eq(s_0, _4)
       @safepoint { live: [s_0, _4]
         s_0 := reloc s_0

@@ -1,0 +1,112 @@
+// An address-keyed hash table in memory the collector owns: open addressing,
+// linear probing, deletion by shifting back. Keys are never 0, which marks an
+// empty slot. It is how the collector finds the block an address is in, and
+// what holds the `gc_leak` set.
+
+{ cast } :: import "../mem/mem.nest"
+{ W, load, store, pages, unpages } :: import "floor.nest"
+
+@public(fields: package) Table :: struct {
+  // `cap` keys, then `cap` values, in one run from `pages`.
+  keys: usize,
+  vals: usize,
+  // A power of two, or 0 before the first insertion.
+  cap: usize,
+  len: usize,
+}
+
+@public(package) EMPTY: Table :: Table { keys: 0, vals: 0, cap: 0, len: 0 }
+
+GOLDEN: u64 :: 0x9E3779B97F4A7C15
+
+// Where `key`'s probe starts in a table of `cap` slots.
+home :: func (key: usize, cap: usize) -> usize {
+  let mut h: usize := key >> 4
+  h = h ^ (h >> 15)
+  h = h.wrapping_mul(cast.<usize>(GOLDEN))
+  h = h ^ (h >> 13)
+  return h & (cap - 1)
+}
+
+// The value under `key`, or 0.
+@public(package) get :: func (t: *Table, key: usize) -> usize {
+  if t.len == 0 { return 0 }
+  const mask := t.cap - 1
+  let mut i := home(key, t.cap)
+  while true {
+    const k := load(t.keys + i * W)
+    if k == key { return load(t.vals + i * W) }
+    if k == 0 { return 0 }
+    i = (i + 1) & mask
+  }
+  return 0
+}
+
+// Set `key` to `val`.
+@public(package) put :: func (t: *mut Table, key: usize, val: usize) -> void {
+  if (t.len + 1) * 2 > t.cap { grow(t) }
+  const mask := t.cap - 1
+  let mut i := home(key, t.cap)
+  while true {
+    const k := load(t.keys + i * W)
+    if k == key {
+      store(t.vals + i * W, val)
+      return
+    }
+    if k == 0 {
+      store(t.keys + i * W, key)
+      store(t.vals + i * W, val)
+      t.len = t.len + 1
+      return
+    }
+    i = (i + 1) & mask
+  }
+}
+
+// Twice the slots (64 to start), every entry put back.
+grow :: func (t: *mut Table) -> void {
+  const old_keys := t.keys
+  const old_vals := t.vals
+  const old_cap := t.cap
+  const cap: usize := if old_cap == 0 { 64 } else { old_cap * 2 }
+  t.keys = pages(cap * W * 2, 16)
+  t.vals = t.keys + cap * W
+  t.cap = cap
+  t.len = 0
+  let mut i: usize := 0
+  while i < old_cap {
+    const k := load(old_keys + i * W)
+    if k != 0 { put(t, k, load(old_vals + i * W)) }
+    i = i + 1
+  }
+  if old_cap != 0 { unpages(old_keys) }
+}
+
+// Forget `key`, if it is there. The entries after the hole move back into it
+// unless their probe starts after it, so a lookup never stops early.
+@public(package) remove :: func (t: *mut Table, key: usize) -> void {
+  if t.len == 0 { return }
+  const mask := t.cap - 1
+  let mut i := home(key, t.cap)
+  while load(t.keys + i * W) != key {
+    if load(t.keys + i * W) == 0 { return }
+    i = (i + 1) & mask
+  }
+  store(t.keys + i * W, 0)
+  t.len = t.len - 1
+  let mut j := (i + 1) & mask
+  while load(t.keys + j * W) != 0 {
+    const k := load(t.keys + j * W)
+    const h := home(k, t.cap)
+    // `k` may move into the hole at `i` unless its home lies cyclically in
+    // (i, j], where it would no longer be found.
+    const stays := if j > i { h > i && h <= j } else { h > i || h <= j }
+    if !stays {
+      store(t.keys + i * W, k)
+      store(t.vals + i * W, load(t.vals + j * W))
+      store(t.keys + j * W, 0)
+      i = j
+    }
+    j = (j + 1) & mask
+  }
+}

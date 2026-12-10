@@ -1,0 +1,116 @@
+// The collector's floor: what `core/gc` asks of the machine, and the raw
+// memory operations the rest of it is written with.
+//
+// Everything in this directory is compiled as under `-C gc=none`, whatever the
+// program's mode: `collector.nest` claims `#lang("collector")`, and the
+// compiler gives its functions no shadow-stack frame and no write barrier
+// (`docs/src/content/docs/internals/gc.md`). It allocates nothing either — no
+// `new`, no `make`, no closure that captures, no address of a local that
+// could outlive its frame — and an address is a `usize` throughout, never a
+// `*T`: the collector's own values are numbers to it.
+
+{ cast, transmute, size_of, set_bytes, copy_nonoverlapping } :: import "../mem/mem.nest"
+{ trap } :: import "../rt/fail.nest"
+c :: import "../mem/c.nest"
+
+// A machine word, in bytes.
+@public(package) W: usize :: size_of.<usize>()
+
+// The word at `a`, and so on for the other widths the collector reads.
+@public(package) load :: #inline func (a: usize) -> usize { return transmute.<*usize>(a).* }
+@public(package) store :: #inline func (a: usize, v: usize) -> void { transmute.<*mut usize>(a).* = v }
+@public(package) load_u32 :: #inline func (a: usize) -> u32 { return transmute.<*u32>(a).* }
+@public(package) load_u64 :: #inline func (a: usize) -> u64 { return transmute.<*u64>(a).* }
+@public(package) store_u64 :: #inline func (a: usize, v: u64) -> void { transmute.<*mut u64>(a).* = v }
+
+// An enum's tag, `width` bytes wide, at `a`.
+@public(package) load_tag :: func (a: usize, width: u32) -> u64 {
+  if width == 1 { return cast.<u64>(transmute.<*u8>(a).*) }
+  if width == 2 { return cast.<u64>(transmute.<*u16>(a).*) }
+  if width == 4 { return cast.<u64>(transmute.<*u32>(a).*) }
+  return transmute.<*u64>(a).*
+}
+
+// A slice's representation, which a run of raw memory is turned into for the
+// `memset` / `memcpy` intrinsics.
+Bytes :: struct { ptr: usize, len: usize }
+
+// Set `n` bytes at `a` to `byte`.
+@public(package) fill :: func (a: usize, byte: u8, n: usize) -> void {
+  set_bytes(transmute.<[]mut u8>(Bytes { ptr: a, len: n }), byte)
+}
+
+// Copy `n` bytes from `from` to `to`, which do not overlap.
+@public(package) copy :: func (to: usize, from: usize, n: usize) -> void {
+  copy_nonoverlapping(
+    transmute.<[]mut u8>(Bytes { ptr: to, len: n }),
+    transmute.<[]u8>(Bytes { ptr: from, len: n }),
+  )
+}
+
+// `n` rounded up to a multiple of `to`, a power of two.
+@public(package) round_up :: #inline func (n: usize, to: usize) -> usize {
+  return (n + to - 1) & ~(to - 1)
+}
+
+// The floor: what the collector asks of the machine, as C functions the
+// program installs before its first allocation (`gc_install`): `std`'s start
+// sequence installs the runtime's (`nestc/runtime/nest_runtime.c`), and a
+// `--no-std` program using the collector brings its own. They take and return
+// addresses as numbers: none of it is a managed reference.
+@public(all) Floor :: struct {
+  // The innermost shadow-stack frame (`nest_gc_top`), or 0.
+  frames: *extern("c") func () -> usize,
+  // The null-terminated list of static root tables (`_NEroots`).
+  tables: *extern("c") func () -> usize,
+  // `bytes` of zeroed memory aligned to `align`; it does not return without.
+  pages: *extern("c") func (usize, usize) -> usize,
+  // Give back what `pages` returned.
+  unpages: *extern("c") func (usize) -> void,
+  // Bit 0 `NEST_GC_POISON`, bit 1 `NEST_GC_VERIFY`.
+  options: *extern("c") func () -> u32,
+  // `NEST_GC_STRESS`: collect at every how many allocations (0: never).
+  stress: *extern("c") func () -> usize,
+  // Print what went wrong and stop.
+  fail: *extern("c") func (c.cstr, usize, usize) -> void,
+  // Add one verification pass to the report printed at exit.
+  verified: *extern("c") func (usize, usize, usize) -> void,
+}
+
+// The installed floor, a `Floor`'s words: numbers, so that nothing here is a
+// root, and zero until `install` (a static initializer cannot name a C
+// function's address).
+#static FLOOR: [8]usize := .{ 0; 8 }
+
+// Install `f`.
+@public(package) install :: func (f: Floor) -> void {
+  FLOOR[0] = transmute.<usize>(f.frames)
+  FLOOR[1] = transmute.<usize>(f.tables)
+  FLOOR[2] = transmute.<usize>(f.pages)
+  FLOOR[3] = transmute.<usize>(f.unpages)
+  FLOOR[4] = transmute.<usize>(f.options)
+  FLOOR[5] = transmute.<usize>(f.stress)
+  FLOOR[6] = transmute.<usize>(f.fail)
+  FLOOR[7] = transmute.<usize>(f.verified)
+}
+
+// Whether a floor is installed.
+@public(package) installed :: func () -> bool { return FLOOR[2] != 0 }
+
+floor :: #inline func () -> *Floor { return transmute.<*Floor>(&FLOOR) }
+
+@public(package) top_frame :: func () -> usize { return floor().frames() }
+@public(package) root_tables :: func () -> usize { return floor().tables() }
+@public(package) pages :: func (bytes: usize, align: usize) -> usize { return floor().pages(bytes, align) }
+@public(package) unpages :: func (p: usize) -> void { floor().unpages(p) }
+@public(package) options :: func () -> u32 { return floor().options() }
+@public(package) stress_every :: func () -> usize { return floor().stress() }
+@public(package) verified :: func (frames: usize, roots: usize, statics: usize) -> void {
+  floor().verified(frames, roots, statics)
+}
+
+// Something that cannot be: a malformed shadow stack, descriptor or heap.
+@public(package) fail :: func (what: c.cstr, at: usize, value: usize) -> never {
+  floor().fail(what, at, value)
+  trap()
+}

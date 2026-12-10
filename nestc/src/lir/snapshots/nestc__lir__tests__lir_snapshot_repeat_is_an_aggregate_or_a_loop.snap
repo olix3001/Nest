@@ -7,7 +7,7 @@ unit mem:main {
     ptr: *i32                    // +0
     len: u64                    // +8
   }
-  private const desc.[]i32: [3]u32 = { 4, 1, 0 }  // _ND0
+  private const desc.[]i32: [3]u32 = { 4, 1, 0 }  // _ND2
 
   internal func fixed() -> [4]i32  // _NC5fixed
     let _0: [4]i32

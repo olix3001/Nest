@@ -6,7 +6,7 @@ unit mem:main {
   type Node = struct {           // was a struct; size 4, align 4
     v: i32                    // +0
   }
-  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND0
+  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND2
 
   internal func build() -> *Node  // _NC5build
     let _0: *Node

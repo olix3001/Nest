@@ -43,7 +43,7 @@ prelude :: import "prelude.nest"
 
 // Memory: allocation, the collector, C's types.
 @public mem     :: import "mem/mem.nest"
-@public gc      :: import "mem/gc.nest"
+@public gc      :: import "gc/gc.nest"
 @public c       :: import "mem/c.nest"
 
 // Formatting.

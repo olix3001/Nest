@@ -6,7 +6,7 @@ unit mem:main {
   type Node = struct {           // was a struct; size 4, align 4
     x: i32                    // +0
   }
-  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND0
+  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND2
 
   internal func report(n_0: i32) -> void  // _NC6report
   bb0:                    // entry

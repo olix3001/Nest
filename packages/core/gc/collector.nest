@@ -1,0 +1,121 @@
+// The collector: a non-moving, precise mark-sweep over the type descriptors
+// the compiler emits (`heap.nest`, `mark.nest`), and what a program reaches it
+// through — `Collector`, an `Allocator` that `std` claims as its global one,
+// and the write barrier.
+//
+// This file claims `#lang("collector")`, and that makes every function in this
+// directory the collector's: the compiler gives them no shadow-stack frame
+// and no write barrier whatever the build's mode (`nestc/src/lir/lower.rs`,
+// `mark_collector`), since the collector walks the shadow stack and must not
+// be on it, and its stores are into memory it manages by hand.
+//
+// A collection runs when as much has been allocated since the last one as
+// survived it (8 MiB at least), when `gc_collect()` asks, or — under
+// `NEST_GC_STRESS=<n>` — at every `n`th allocation. `NEST_GC_VERIFY` checks
+// every root before every allocation and collection; `NEST_GC_POISON` fills
+// what a free gives back with `0xDB` and never reuses it.
+
+{ Allocator, Desc } :: import "../mem/alloc.nest"
+{ transmute } :: import "../mem/mem.nest"
+{ Floor, install, installed, options, stress_every, verified } :: import "floor.nest"
+{ trap } :: import "../rt/fail.nest"
+{ heap, allocate, release, add_leak, sweep, card } :: import "heap.nest"
+{ roots, drain } :: import "mark.nest"
+
+// The collector as an allocator. It has no state of its own — the heap is one
+// static in `heap.nest` — so a value of it is only what a
+// `#lang("global_allocator")` claim needs an address of. Its floor is
+// installed with `gc_install` before the first allocation.
+@public Collector :: #lang("collector") struct {}
+
+impl Allocator for Collector {
+  alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
+    if !heap().ready { start() }
+    return transmute.<*mut u8>(alloc_object(transmute.<usize>(desc), size, align))
+  }
+
+  free :: func (self: *Self, p: *mut u8) -> void {
+    release(transmute.<usize>(p))
+  }
+
+  collect :: func (self: *Self) -> void {
+    if !heap().ready { start() }
+    collect_now()
+  }
+
+  leak :: func (self: *Self, p: *mut u8) -> void {
+    if !heap().ready { start() }
+    add_leak(transmute.<usize>(p))
+  }
+}
+
+// The write barrier, which every program's `_NEbarrier` forwards to: `bytes`
+// of references were just stored at `slot`.
+barrier :: #lang("gc_barrier") func (slot: *u8, bytes: usize) -> void {
+  card(transmute.<usize>(slot), bytes)
+}
+
+// Bytes the collector holds from the OS: its blocks and large objects.
+@public gc_heap_size :: func () -> usize {
+  return heap().held
+}
+
+// Install `floor` as what the collector gets memory and its options from:
+// once, before anything is allocated.
+@public gc_install :: func (floor: Floor) -> void {
+  install(floor)
+}
+
+// Read the options: the first time the collector is asked for anything that
+// may need memory. (A free before any allocation has nothing to free.)
+start :: func () -> void {
+  if !installed() { trap() }
+  const h := heap()
+  const o := options()
+  h.poison = (o & 1) != 0
+  h.verify = (o & 2) != 0
+  h.stress = stress_every()
+  h.countdown = h.stress
+  h.ready = true
+}
+
+alloc_object :: func (desc: usize, size: usize, align: usize) -> usize {
+  const h := heap()
+  if h.stress != 0 {
+    h.countdown = h.countdown - 1
+    if h.countdown == 0 {
+      h.countdown = h.stress
+      collect_now()
+    } else if h.verify {
+      check()
+    }
+  } else if h.allocated >= h.threshold {
+    collect_now()
+  } else if h.verify {
+    check()
+  }
+  return allocate(desc, size, align)
+}
+
+// A full collection: mark from the roots, sweep what was not reached.
+collect_now :: func () -> void {
+  const h := heap()
+  if h.verify { check() }
+  h.marking = true
+  roots()
+  drain()
+  h.marking = false
+  sweep()
+}
+
+// `NEST_GC_VERIFY`: walk every root, checking each, and count the walk.
+check :: func () -> void {
+  const h := heap()
+  h.frames = 0
+  h.roots = 0
+  h.statics = 0
+  h.checking = true
+  roots()
+  h.checking = false
+  verified(h.frames, h.roots, h.statics)
+}

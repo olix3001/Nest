@@ -22,8 +22,8 @@ unit mem:main {
     ptr: *i32                    // +0
     len: u64                    // +8
   }
-  private const const.str.0: [19]u8 = b"index out of bounds"  // _NK0
-  private const const.str.1: [8]u8 = b"mem:main"  // _NK1
+  private const const.str.2: [19]u8 = b"index out of bounds"  // _NK2
+  private const const.str.3: [8]u8 = b"mem:main"  // _NK3
 
   declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 
@@ -40,8 +40,8 @@ unit mem:main {
     _4 := lt.u64 k_2, _3.*.len
     switch.bool _4 { 1 => bb2, _ => bb1 }
   bb1:                    // out of bounds
-    _5 := []u8(&const.str.0, 19)
-    _6 := []u8(&const.str.1, 8)
+    _5 := []u8(&const.str.2, 19)
+    _6 := []u8(&const.str.3, 8)
     _7 := core.rt.loc.Location(_6, 5, 3)
     call core.rt.fail.panic(_5, _7)
       @safepoint { live: [_5, _7]

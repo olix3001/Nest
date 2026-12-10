@@ -20,9 +20,9 @@ unit mem:main {
     0: i32                    // +0
     1: bool                    // +4
   }
-  private const const.str.0: [19]u8 = b"index out of bounds"  // _NK0
-  private const const.str.1: [8]u8 = b"mem:main"  // _NK1
-  private const const.str.2: [16]u8 = b"integer overflow"  // _NK2
+  private const const.str.2: [19]u8 = b"index out of bounds"  // _NK2
+  private const const.str.3: [8]u8 = b"mem:main"  // _NK3
+  private const const.str.4: [16]u8 = b"integer overflow"  // _NK4
 
   declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic   // fail.nest:25:18
 
@@ -46,8 +46,8 @@ unit mem:main {
     _5 := lt.u64 k_1, _4.*.len   // mem:main:3:19
     switch.bool _5 { 1 => bb2, _ => bb1 }   // mem:main:3:19
   bb1:                    // out of bounds
-    _6 := []u8(&const.str.0, 19)   // mem:main:3:19
-    _7 := []u8(&const.str.1, 8)   // mem:main:3:19
+    _6 := []u8(&const.str.2, 19)   // mem:main:3:19
+    _7 := []u8(&const.str.3, 8)   // mem:main:3:19
     _8 := core.rt.loc.Location(_7, 3, 19)   // mem:main:3:19
     call core.rt.fail.panic(_6, _8)   // mem:main:3:19
       @safepoint { live: [_6, _8]
@@ -60,8 +60,8 @@ unit mem:main {
     _10 := add_checked.i32 total_3, _9.*   // mem:main:3:11
     switch.bool _10.1 { 1 => bb3, _ => bb4 }   // mem:main:3:11
   bb3:                    // overflow
-    _11 := []u8(&const.str.2, 16)   // mem:main:3:11
-    _12 := []u8(&const.str.1, 8)   // mem:main:3:11
+    _11 := []u8(&const.str.4, 16)   // mem:main:3:11
+    _12 := []u8(&const.str.3, 8)   // mem:main:3:11
     _13 := core.rt.loc.Location(_12, 3, 11)   // mem:main:3:11
     call core.rt.fail.panic(_11, _13)   // mem:main:3:11
       @safepoint { live: [_11, _13]

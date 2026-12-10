@@ -16,8 +16,8 @@ unit mem:main {
     0: i32                    // +0
     1: bool                    // +4
   }
-  private const const.str.0: [16]u8 = b"integer overflow"  // _NK0
-  private const const.str.1: [8]u8 = b"mem:main"  // _NK1
+  private const const.str.2: [16]u8 = b"integer overflow"  // _NK2
+  private const const.str.3: [8]u8 = b"mem:main"  // _NK3
 
   declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 
@@ -56,8 +56,8 @@ unit mem:main {
     _5 := add_checked.i32 i_2, 1
     switch.bool _5.1 { 1 => bb6, _ => bb7 }
   bb6:                    // overflow
-    _6 := []u8(&const.str.0, 16)
-    _7 := []u8(&const.str.1, 8)
+    _6 := []u8(&const.str.2, 16)
+    _7 := []u8(&const.str.3, 8)
     _8 := core.rt.loc.Location(_7, 6, 9)
     call core.rt.fail.panic(_6, _8)
       @safepoint { live: [_6, _8]
