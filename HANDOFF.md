@@ -11,9 +11,9 @@ with the step it describes (`docs: update handoff`).
   mechanical ones (docs sweeps, renames). Keep each subagent under ~200k tokens of
   context: split a step into sub-steps when it is big, and give the subagent this
   file plus the exact paths it needs instead of having it re-explore everything.
-  Tell every subagent to wrap up (commit, update this file, report) at ~150k
-  tokens. Step 1a overran (228k) by mixing Windows fixes with design work: scope
-  each agent to one sub-step.
+  ~150k tokens per subagent is a **soft** target (user): keep context lean
+  (excerpts, no re-deriving designs), scope each agent to one sub-step, but let
+  it finish its task rather than forcing it to quit at a number.
 - Subagents may be blocked from editing/committing HANDOFF.md by the permission
   classifier; the orchestrator then applies the update from the agent's report.
 - Commits: a plain conventional-commits title (`feat: ...`, `fix: ...`,
