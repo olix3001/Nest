@@ -157,8 +157,12 @@ open :: func (addr: str, listening: bool) -> Result.<c.int, io.Error> {
   hints.socktype = libc.SOCK_STREAM
   if listening { hints.flags = libc.AI_PASSIVE }
   let found: *mut c.ptr.<AddrInfo> := new.<c.ptr.<AddrInfo>>()
-  let node: c.cstr := if host.len() == 0 { c.null.<c.char>() } else { c.to_cstr(host) }
-  if libc.getaddrinfo(node, c.to_cstr(port), c.from_ptr.<AddrInfo>(hints), c.from_ptr.<c.ptr.<AddrInfo>>(found)) != 0 {
+  // Both strings stay slices the collector traces until the call
+  // (`sys.nul_terminated`).
+  let host_bytes: []u8 := sys.nul_terminated(host)
+  let port_bytes: []u8 := sys.nul_terminated(port)
+  let node: c.cstr := if host.len() == 0 { c.null.<c.char>() } else { sys.cstr_at(host_bytes) }
+  if libc.getaddrinfo(node, sys.cstr_at(port_bytes), c.from_ptr.<AddrInfo>(hints), c.from_ptr.<c.ptr.<AddrInfo>>(found)) != 0 {
     return .err(io.error_of("resolve", addr, sys.Res { n: -1, err: libc.EHOSTUNREACH }))
   }
   let mut last: sys.Res := sys.Res { n: -1, err: libc.EHOSTUNREACH }

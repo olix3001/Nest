@@ -138,6 +138,28 @@ impl Res {
 /// thing a caller asks this for.
 @public isatty :: func (fd: c.int) -> bool { return libc.isatty(fd) == 1 }
 
+// ===< C strings the collector sees >===
+
+/// `s`'s bytes with a NUL after them, in a slice the collector traces.
+///
+/// For a call that takes more than one C string. `c.to_cstr`'s answer is an
+/// address, which the collector does not follow, so a second `to_cstr` before
+/// the call may collect the first one's bytes. Held as slices until the call,
+/// both stay.
+@public nul_terminated :: func (s: str) -> []u8 {
+  let src: []u8 := s.as_bytes()
+  let out: []mut u8 := make.<[]u8>(src.len() + 1)
+  for i in 0..<src.len() { out[i] = src[i] }
+  out[src.len()] = 0
+  return cast.<[]u8>(out)
+}
+
+/// What [`nul_terminated`] made, as C takes it. Nothing may allocate between
+/// this and the call it is for.
+@public cstr_at :: #inline func (b: []u8) -> c.cstr {
+  return c.ptr.<c.char> { addr: transmute.<usize>(&b[0]) }
+}
+
 // ===< Paths >===
 
 @public unlink :: func (path: str) -> Res {
@@ -146,7 +168,9 @@ impl Res {
 }
 
 @public rename :: func (from: str, to: str) -> Res {
-  if libc.rename(c.to_cstr(from), c.to_cstr(to)) < 0 { return failed() }
+  let a: []u8 := nul_terminated(from)
+  let b: []u8 := nul_terminated(to)
+  if libc.rename(cstr_at(a), cstr_at(b)) < 0 { return failed() }
   return ok(0)
 }
 
@@ -210,12 +234,16 @@ impl Res {
   return ok(cast.<isize>(pid))
 }
 
-/// Replace this process's image, searching `PATH` for `file`.
+/// Replace this process's image with `argv[0]`, searching `PATH` for it.
 ///
 /// It returns only on failure, which is why the signature says `Res` and not
 /// `never`: the whole reason to call it is that it does not come back.
-@public exec :: func (file: str, argv: c.ptr.<c.cstr>) -> Res {
-  libc.execvp(c.to_cstr(file), argv)
+///
+/// **It allocates nothing**: `argv` is a table of addresses, which the
+/// collector does not follow, so an allocation here could collect it.
+@public exec :: func (argv: c.ptr.<c.cstr>) -> Res {
+  let file: c.cstr := c.ptr.<c.char> { addr: transmute.<*usize>(argv.addr_of()).* }
+  libc.execvp(file, argv)
   return failed()
 }
 
@@ -244,7 +272,9 @@ impl Res {
 }
 
 @public setenv :: func (name: str, value: str) -> Res {
-  if libc.setenv(c.to_cstr(name), c.to_cstr(value), 1) < 0 { return failed() }
+  let n: []u8 := nul_terminated(name)
+  let v: []u8 := nul_terminated(value)
+  if libc.setenv(cstr_at(n), cstr_at(v), 1) < 0 { return failed() }
   return ok(0)
 }
 

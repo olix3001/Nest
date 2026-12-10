@@ -90,7 +90,7 @@ impl Child {
   let forked: sys.Res := sys.fork()
   if forked.failed() { return .err(io.error_of("spawn", program, forked)) }
   if forked.n == 0 {
-    sys.exec(program, argv)
+    sys.exec(argv)
     sys.exit(127)
   }
   return .ok(Child { pid: cast.<c.int>(forked.n) })
@@ -126,7 +126,7 @@ impl Child {
     if sys.dup2(write_end, libc.STDOUT).failed() { sys.exit(127) }
     close_quietly(read_end)
     close_quietly(write_end)
-    sys.exec(program, argv)
+    sys.exec(argv)
     sys.exit(127)
   }
 
