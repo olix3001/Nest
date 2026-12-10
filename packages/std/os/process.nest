@@ -86,11 +86,11 @@ impl Child {
 /// for "command not found". It has to end: the child is a copy of this process,
 /// and returning from here would run the rest of this program a second time.
 @public spawn :: func (program: str, args: []str) -> Result.<Child, io.Error> {
-  let argv: c.ptr.<c.cstr> := build_argv(program, args)
+  let argv: Argv := build_argv(program, args)
   let forked: sys.Res := sys.fork()
   if forked.failed() { return .err(io.error_of("spawn", program, forked)) }
   if forked.n == 0 {
-    sys.exec(argv)
+    sys.exec(argv.ptr())
     sys.exit(127)
   }
   return .ok(Child { pid: cast.<c.int>(forked.n) })
@@ -110,7 +110,7 @@ impl Child {
 /// blocks both forever. Stderr is where a program tells a person what went wrong,
 /// and a person is still on the other end of this process's.
 @public output :: func (program: str, args: []str) -> Result.<Output, io.Error> {
-  let argv: c.ptr.<c.cstr> := build_argv(program, args)
+  let argv: Argv := build_argv(program, args)
   let p: sys.Res := sys.pipe()
   if p.failed() { return .err(io.error_of("spawn", program, p)) }
   let read_end: c.int := cast.<c.int>(p.n % 4294967296)
@@ -126,7 +126,7 @@ impl Child {
     if sys.dup2(write_end, libc.STDOUT).failed() { sys.exit(127) }
     close_quietly(read_end)
     close_quietly(write_end)
-    sys.exec(argv)
+    sys.exec(argv.ptr())
     sys.exit(127)
   }
 
@@ -160,20 +160,35 @@ close_quietly :: func (fd: c.int) -> void {
 // first, into a slice of byte slices the collector traces; only then is the
 // table of addresses allocated and filled. Done the other way round, the table
 // would be the only thing holding those copies — and it holds addresses, which
-// are integers, which the collector does not follow (`core/c`). The last
-// allocation before `exec` is the table itself, so nothing can be collected
-// after the addresses are written.
-build_argv :: func (program: str, args: []str) -> c.ptr.<c.cstr> {
+// are integers, which the collector does not follow (`core/c`).
+//
+// **Both stay slices until `exec`**: the caller holds the `Argv` across
+// whatever it allocates before then (a pipe, an error), and only `exec` itself,
+// which allocates nothing, sees the table as an address.
+build_argv :: func (program: str, args: []str) -> Argv {
   let n: usize := args.len() + 1
   let owned: []mut []u8 := make.<[][]u8>(n)
   owned[0] = nul_terminated(program)
   for i in 0..<args.len() { owned[i + 1] = nul_terminated(args[i]) }
 
   let table: []mut usize := make.<[]usize>(n + 1)
-  for i in 0..<n { table[i] = transmute.<usize>(&owned[i][0]) }
+  for i in 0..<n { table[i] = sys.cstr_at(owned[i]).addr_of() }
   table[n] = 0
-  return c.ptr.<c.cstr> { addr: transmute.<usize>(&table[0]) }
+  return Argv { owned: cast.<[][]u8>(owned), table: cast.<[]usize>(table) }
 }
+
+// An `argv` and the copies its addresses point at.
+Argv :: struct { owned: [][]u8, table: []usize }
+
+impl Argv {
+  // The `char **` itself. Nothing may allocate between this and `exec`.
+  ptr :: func (self: Self) -> c.ptr.<c.cstr> {
+    return c.ptr.<c.cstr> { addr: transmute.<Words>(self.table).ptr }
+  }
+}
+
+// A slice's two words (`design/lir.md` §7b).
+Words :: struct { ptr: usize, len: usize }
 
 // `s`'s bytes with a NUL after them.
 //
