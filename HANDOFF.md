@@ -95,7 +95,9 @@ Still to do for 1e (full list in the gc.md 1e row and "Step 1c/1d notes"):
 
 Next agent: start from `wip/1e-collector` (rebase/squash its WIP into proper
 commits on main, or cherry-pick what is sound). Then 1f (moving nursery), 1g
-(`Pin` + FFI lint), 1h (performance), then steps 2–7 below.
+(`Pin` + FFI lint), 1h (performance). **Then step 3 (Windows) in full before
+anything else** (user, 2026-12-10): the whole language — nestc, std, twig, the
+core/std/twig suites, examples — must work on Windows before steps 2, 4–7.
 
 ## Plan and status
 
@@ -103,7 +105,7 @@ commits on main, or cherry-pick what is sound). Then 1f (moving nursery), 1g
 |---|------|--------|
 | 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a–1d done. **1e in progress, unfinished** — see "Resume here". Then 1f–1h per gc.md. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
-| 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
+| 3 | Windows support (build + tests). **Next after step 1; blocks steps 2, 4–7** (user): the whole language works on Windows, std and twig included. | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
