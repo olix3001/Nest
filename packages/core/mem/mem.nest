@@ -32,9 +32,9 @@
 @public size_of  :: #intrinsic("size_of") func <T> () -> usize
 @public align_of :: #intrinsic("align_of") func <T> () -> usize
 
-// Where `new` and `make` get their memory: the global allocator, and the
-// trait it implements (`alloc.nest`).
-@public { Allocator } :: import "alloc.nest"
+// Where `new` and `make` get their memory: the global allocator, the trait it
+// implements, and the type descriptor it is handed (`alloc.nest`).
+@public { Allocator, Desc } :: import "alloc.nest"
 
 // Allocation (§6.9).
 //

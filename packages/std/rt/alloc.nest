@@ -6,7 +6,7 @@
 // its claim beats this one (§9); a precise collector is another `Allocator` in
 // the same place.
 
-{ Allocator } :: import <core/mem>
+{ Allocator, Desc } :: import <core/mem>
 
 // The collector's allocator. It has no state of its own — the collector's is
 // in the runtime — so the value is only what the claim below needs an address
@@ -16,8 +16,8 @@
 impl Allocator for Gc {
     // Zeroed, and aligned for anything: the collector hands out memory aligned
     // to the largest alignment a C type has, which is every one this language
-    // asks for.
-    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+    // asks for. Boehm scans conservatively, so `desc` is not needed.
+    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
         return nest_alloc(size)
     }
 

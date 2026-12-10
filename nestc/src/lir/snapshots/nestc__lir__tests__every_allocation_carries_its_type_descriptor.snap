@@ -1,0 +1,9 @@
+---
+source: src/lir/tests.rs
+expression: got
+---
+size 4: []
+size 112: [ptr@8, slice@16, slice@32, dyn@48, array@64 3x8 [ptr@0], union@88/1 { 2: [ptr@96, ptr@104] }]
+size 8 array: [ptr@0]
+size 24: [union@0/1 { 2: [ptr@8, ptr@16] }]
+size 4 array: []

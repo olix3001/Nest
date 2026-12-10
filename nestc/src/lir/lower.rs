@@ -321,6 +321,9 @@ pub fn lower_against_libraries(
         super::entry::forward_allocator(&mut unit, allocator, options.target);
         super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
+    // Every allocation's type descriptor, which the global allocator is
+    // handed with the size (§6, `docs/.../internals/gc.md`).
+    super::gc_desc::annotate(&mut unit, options.target.pointer_bits as u64 / 8);
     super::safepoint::annotate(&mut unit);
     // Which functions can reach themselves, and so need a stack check in their
     // prologue. After the entry point is in, because it is a function like any

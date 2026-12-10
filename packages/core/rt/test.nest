@@ -87,7 +87,7 @@ run :: #lang("test_runner") func (all: []Case) -> i32 {
 // claim beats these (§9).
 testing :: #when(test) namespace {
     { trap } :: import "fail.nest"
-    { Allocator, transmute } :: import "../mem/mem.nest"
+    { Allocator, Desc, transmute } :: import "../mem/mem.nest"
 
     // It stops the process, so a failing test is the run's exit status — which
     // is all this runner reports.
@@ -106,7 +106,7 @@ testing :: #when(test) namespace {
     }
 
     impl Allocator for Bump {
-        alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+        alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
             const base: usize := transmute.<usize>(&ARENA[0])
             if HEAP.next == 0 { HEAP.next = base }
             const start: usize := (HEAP.next + align - 1) / align * align

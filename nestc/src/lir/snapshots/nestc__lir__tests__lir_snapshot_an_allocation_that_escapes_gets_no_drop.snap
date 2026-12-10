@@ -6,13 +6,14 @@ unit mem:main {
   type Node = struct {           // was a struct; size 4, align 4
     v: i32                    // +0
   }
+  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND0
 
   internal func build() -> *Node  // _NC5build
     let _0: *Node
     let _1: *Node
     let p_2: *Node
   bb0:                    // entry
-    _0 := $new()
+    _0 := $new(&desc.Node)
       @safepoint { live: [] }
     _1 := _0
     p_2 := _1

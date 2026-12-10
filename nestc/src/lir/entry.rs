@@ -884,7 +884,7 @@ pub fn forward_allocator(
         signed: false,
     }));
     let slots: [(&str, Vec<Ty>, Ty); 4] = [
-        (ALLOC, vec![word.clone(), word], ptr.clone()),
+        (ALLOC, vec![ptr.clone(), word.clone(), word], ptr.clone()),
         (FREE, vec![ptr.clone()], Ty::Void),
         (COLLECT, Vec::new(), Ty::Void),
         (LEAK, vec![ptr.clone()], Ty::Void),

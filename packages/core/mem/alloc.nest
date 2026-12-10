@@ -16,12 +16,28 @@
 //
 // A program that allocates and has no global allocator does not build.
 
+// What the compiler tells the allocator about the object it asks for: its
+// **type descriptor**, a read-only table the compiler emits once per allocated
+// type. These are its first three words; `n` layout entries follow, saying which
+// words of the object are references (the format is in
+// `nestc/src/lir/gc_desc.rs` and the collector's design page). An allocator
+// that does not trace references ignores it.
+@public Desc :: struct {
+    // Bytes of the object; of one element, for a `make`.
+    size: u32,
+    // Bit 0: the object is an array (a `make`) of `size`-byte elements.
+    flags: u32,
+    // How many layout entries follow; 0 when the object holds no reference.
+    n: u32,
+}
+
 // An allocator: what `new`, `make` and a promoted address call, and what the
 // collector's operations mean for it.
 @public Allocator :: #lang("allocator") trait {
-    // `size` bytes aligned to `align`, zeroed. It does not return without them:
-    // an allocator that cannot give them fails the program itself.
-    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8
+    // `size` bytes aligned to `align`, zeroed, for an object `desc` describes.
+    // It does not return without them: an allocator that cannot give them
+    // fails the program itself.
+    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8
 
     // Give back what `alloc` returned, which nothing will read again. A hint:
     // an allocator that does not reuse memory may ignore it.

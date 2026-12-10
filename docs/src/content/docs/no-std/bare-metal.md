@@ -42,7 +42,7 @@ compile and link commands; `-C os=none` makes `#when(os = .Bare)` true, and
 ## The program
 
 ```nest
-{ Allocator, make, transmute } :: import <core/mem>
+{ Allocator, Desc, make, transmute } :: import <core/mem>
 { Location } :: import <core/loc>
 { trap } :: import <core/fail>
 
@@ -81,7 +81,7 @@ SIZE: usize :: 65536
 Bump :: struct { next: usize, end: usize }
 
 impl Allocator for Bump {
-    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
         const start: usize := (HEAP.next + align - 1) / align * align
         if start + size > HEAP.end { trap() }
         HEAP.next = start + size

@@ -79,6 +79,7 @@ use crate::sema::ty::CallConv;
 
 pub mod entry;
 pub mod escape;
+pub mod gc_desc;
 pub mod lower;
 pub mod pretty;
 pub mod promote;

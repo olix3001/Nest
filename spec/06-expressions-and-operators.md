@@ -458,6 +458,15 @@ Memory is zero-initialized unless the element type is `#raw` (see
 [09-directives-and-attributes.md](09-directives-and-attributes.md)), in which
 case it is left uninitialized and reads are only permitted in `#unsafe` scopes.
 
+Both allocate from the program's global allocator (`#lang("global_allocator")`,
+whose type implements `core.mem.Allocator`). Each call hands it the size, the
+alignment, and the allocated type's **descriptor** (`*core.mem.Desc`): a
+read-only table the compiler emits once per allocated type, saying which words
+of the object are references and of what kind (pointer, slice data pointer,
+`dyn` data pointer; an enum's by variant). `make.<[]T>` passes `T`'s
+descriptor marked as an array. A collector uses it to trace precisely; an
+allocator that does not trace ignores it.
+
 ### `drop`, and why it is not `#unsafe`
 
 `drop(p)` releases an object before the collector would have. The compiler

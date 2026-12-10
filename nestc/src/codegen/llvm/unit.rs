@@ -3040,7 +3040,8 @@ impl<'ctx> Cx<'ctx, '_> {
                 };
                 let size = word.const_int(self.size_of(inner), false);
                 let align = word.const_int(self.align_of(inner) as u64, false);
-                let value = self.alloc(size, align)?;
+                let desc = self.descriptor(fx, f, args)?;
+                let value = self.alloc(desc, size, align)?;
                 self.store(ptr, value.into(), &ty)
             }
             // `make.<[]T>(n)` — `n` elements, and the slice header over them.
@@ -3049,8 +3050,9 @@ impl<'ctx> Cx<'ctx, '_> {
                     dest.ok_or_else(|| failed(format!("{}: `make` with no destination", f.name)))?;
                 let (ptr, ty) = self.place(fx, f, place)?;
                 let (elem, ptr_member, len_member) = self.slice_shape(&ty, &f.name)?;
+                let desc = self.descriptor(fx, f, args)?;
                 let len = self
-                    .operand(fx, f, &args[0], &len_member.ty)?
+                    .operand(fx, f, &args[1], &len_member.ty)?
                     .into_int_value();
                 let len_word = self.builder.build_int_cast(len, word, "").map_err(failed)?;
                 let bytes = self
@@ -3058,7 +3060,7 @@ impl<'ctx> Cx<'ctx, '_> {
                     .build_int_mul(len_word, word.const_int(self.size_of(&elem), false), "")
                     .map_err(failed)?;
                 let align = word.const_int(self.align_of(&elem) as u64, false);
-                let data = self.alloc(bytes, align)?;
+                let data = self.alloc(desc, bytes, align)?;
                 self.store(
                     self.at(ptr, ptr_member.offset)?,
                     data.into(),
@@ -3184,17 +3186,39 @@ impl<'ctx> Cx<'ctx, '_> {
         }
     }
 
-    /// `bytes` aligned to `align`, from the global allocator — through the
-    /// slot the program defines for it (`crate::lir::entry::forward_allocator`).
-    fn alloc(&self, bytes: IntValue<'ctx>, align: IntValue<'ctx>) -> Result<PointerValue<'ctx>> {
+    /// The type descriptor a `new` / `make` carries as its first argument
+    /// (`crate::lir::gc_desc`).
+    fn descriptor(
+        &self,
+        fx: &FnCx<'ctx>,
+        f: &Function,
+        args: &[Operand],
+    ) -> Result<PointerValue<'ctx>> {
+        let desc = args
+            .first()
+            .ok_or_else(|| failed(format!("{}: an allocation with no descriptor", f.name)))?;
+        Ok(self
+            .operand(fx, f, desc, &Ty::ptr(Ty::Void))?
+            .into_pointer_value())
+    }
+
+    /// `bytes` aligned to `align`, described by `desc`, from the global
+    /// allocator — through the slot the program defines for it
+    /// (`crate::lir::entry::forward_allocator`).
+    fn alloc(
+        &self,
+        desc: PointerValue<'ctx>,
+        bytes: IntValue<'ctx>,
+        align: IntValue<'ctx>,
+    ) -> Result<PointerValue<'ctx>> {
         let alloc = self.runtime(
             crate::lir::entry::ALLOC,
-            &[self.word().into(), self.word().into()],
+            &[self.ptr().into(), self.word().into(), self.word().into()],
             Some(self.ptr().into()),
         );
         Ok(self
             .builder
-            .build_call(alloc, &[bytes.into(), align.into()], "")
+            .build_call(alloc, &[desc.into(), bytes.into(), align.into()], "")
             .map_err(failed)?
             .try_as_basic_value()
             .basic()

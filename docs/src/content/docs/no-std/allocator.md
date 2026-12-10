@@ -12,8 +12,8 @@ address the compiler moves to the heap because it outlives its frame — calls
 
 ```nest
 Allocator :: #lang("allocator") trait {
-    // `size` bytes aligned to `align`, zeroed.
-    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8
+    // `size` bytes aligned to `align`, zeroed, for an object `desc` describes.
+    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8
     // Give back what `alloc` returned. A hint an allocator may ignore.
     free :: func (self: *Self, p: *mut u8) -> void
     // `gc_collect()`: reclaim what is unreachable, if this allocator can tell.
@@ -27,6 +27,14 @@ All four are required. The memory `alloc` returns must be **zeroed**: `new` and
 `make` promise zeroed values and do not clear them again. `alloc` must not
 return without memory; an allocator that runs out fails the program itself
 (with `trap()`, or a panic).
+
+`desc` is the allocated type's **descriptor**, a read-only table the compiler
+emits once per type it allocates: `Desc { size, flags, n }` (`core.mem.Desc`)
+followed by `n` entries saying which words of the object are references. A
+`make.<[]T>(n)` passes `T`'s descriptor with bit 0 of `flags` set, and `size`
+is then one element's. A collector traces objects with it; an allocator that
+does not trace (a bump pointer, an arena) ignores it. The format is described
+in [The precise collector](../../internals/gc/#object-header-and-type-descriptors).
 
 `free` is what the compiler's escape analysis calls when it can prove an
 allocation is no longer reachable, and what `drop(p)` calls. The collector
@@ -54,7 +62,7 @@ The simplest allocator hands out the next free bytes of a buffer and never takes
 any back. This one serves a program built with `--no-std` from a static buffer:
 
 ```nest
-{ Allocator, make, transmute } :: import <core/mem>
+{ Allocator, Desc, make, transmute } :: import <core/mem>
 { Location } :: import <core/loc>
 { trap } :: import <core/fail>
 
@@ -74,7 +82,7 @@ Bump :: struct {
 }
 
 impl Allocator for Bump {
-    alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 {
+    alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 {
         const start: usize := (HEAP.next + align - 1) / align * align
         if start + size > HEAP.end { trap() }
         HEAP.next = start + size

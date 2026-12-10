@@ -11230,10 +11230,10 @@ fn a_program_s_claim_beats_std_s() {
 }
 
 /// A `Bump` allocator with nothing in it: what the allocator tests claim.
-const BUMP: &str = "{ Allocator } :: import <core/mem>\n\
+const BUMP: &str = "{ Allocator, Desc } :: import <core/mem>\n\
      Bump :: struct { next: usize }\n\
      impl Allocator for Bump {\n\
-         alloc :: func (self: *Self, size: usize, align: usize) -> *mut u8 { return cast.<*mut u8>(self) }\n\
+         alloc :: func (self: *Self, desc: *Desc, size: usize, align: usize) -> *mut u8 { return cast.<*mut u8>(self) }\n\
          free :: func (self: *Self, p: *mut u8) -> void {}\n\
          collect :: func (self: *Self) -> void {}\n\
          leak :: func (self: *Self, p: *mut u8) -> void {}\n\

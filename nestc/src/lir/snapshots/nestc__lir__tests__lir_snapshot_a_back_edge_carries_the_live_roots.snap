@@ -21,6 +21,7 @@ unit mem:main {
   }
   private const const.str.0: [16]u8 = b"integer overflow"  // _NK0
   private const const.str.1: [8]u8 = b"mem:main"  // _NK1
+  private const desc.Node: [3]u32 = { 4, 0, 0 }  // _ND2
 
   declare func core.rt.fail.panic(msg_0: []u8, loc_1: core.rt.loc.Location) -> never @public  // _NC4core2rt4fail5panic
 
@@ -41,7 +42,7 @@ unit mem:main {
     let _10: []u8
     let _11: core.rt.loc.Location
   bb0:                    // entry
-    _1 := $new()
+    _1 := $new(&desc.Node)
       @safepoint { live: [] }
     _2 := _1
     p_3 := _2

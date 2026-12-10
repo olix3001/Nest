@@ -3812,3 +3812,57 @@ fn a_program_s_own_start_gets_no_entry() {
         "{funcs:?}"
     );
 }
+
+// ===< Type descriptors (§6, `gc_desc`) >===
+
+/// The descriptor global named `desc.<name>` in `unit`, decoded.
+fn descriptor(unit: &Unit, name: &str) -> String {
+    let g = unit
+        .globals
+        .iter()
+        .find(|g| g.name == format!("desc.{name}"))
+        .unwrap_or_else(|| panic!("no descriptor `desc.{name}`"));
+    let Some(crate::lir::Constant::Aggregate(items)) = &g.init else {
+        panic!("`{}` has no words", g.name);
+    };
+    let words: Vec<u32> = items
+        .iter()
+        .map(|c| match c {
+            crate::lir::Constant::Int(n) => u32::try_from(n).expect("a u32 word"),
+            other => panic!("a descriptor word {other:?}"),
+        })
+        .collect();
+    crate::lir::gc_desc::describe(&words)
+}
+
+/// Every allocation is handed its type's descriptor, and the descriptor names
+/// each reference by kind and offset: a plain pointer, a slice's and a `str`'s
+/// data pointer, a `dyn`'s data pointer (never its vtable), an inline array of
+/// references once, and an enum by tag, listing only the variants that hold one.
+#[test]
+fn every_allocation_carries_its_type_descriptor() {
+    let unit = lir_unit(
+        "{ new, make } :: import <core/mem>\n\
+         Speak :: trait { say :: func (self: *Self) -> i32 }\n\
+         Leaf :: struct { n: i32 }\n\
+         impl Speak for Leaf { say :: func (self: *Self) -> i32 { return self.n } }\n\
+         Tree :: enum { empty, leaf(i32), node(*Tree, *Leaf) }\n\
+         Mixed :: struct { a: i64, p: *Leaf, s: []u8, t: str, d: *dyn Speak, kids: [3]*Leaf, tree: Tree }\n\
+         main :: func () {\n\
+             const a := new.<Leaf>()\n\
+             const b := new.<Mixed>()\n\
+             const c := make.<[]*Leaf>(4)\n\
+             const d := new.<Tree>()\n\
+             const e := make.<[]Leaf>(2)\n\
+         }\n",
+    );
+    let got = [
+        descriptor(&unit, "Leaf"),
+        descriptor(&unit, "Mixed"),
+        descriptor(&unit, "[]*Leaf"),
+        descriptor(&unit, "Tree"),
+        descriptor(&unit, "[]Leaf"),
+    ]
+    .join("\n");
+    insta::assert_snapshot!(got);
+}

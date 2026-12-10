@@ -3,7 +3,7 @@ title: The precise collector (design)
 description: How Nest replaces Boehm with a precise, moving collector — roots, heap layout, interior pointers, pinning for C, and the plan to build it.
 ---
 
-Status: **design, not implemented.** Today every program with `std` links Boehm
+Status: **design; step 1b (type descriptors) implemented.** Today every program with `std` links Boehm
 (conservative, non-moving) and Windows links a stand-in that never collects
 (`NEST_NO_GC` in `nestc/runtime/nest_runtime.c`). This page is what replaces
 both, and the order to build it in.
@@ -38,10 +38,10 @@ today), concurrent or incremental marking, finalizers.
   `struct { addr: usize }` and is deliberately **not** a root.
 - **Codegen emits nothing** for safepoints (`nestc/src/codegen/llvm/unit.rs`,
   header). There are no statepoints and no `gcroot`s anywhere.
-- **No type metadata for a collector.** `nestc/src/metadata.rs` is the
-  documentation JSON, unrelated. Allocation goes through the
-  `#lang("global_allocator")` (`core/mem/alloc.nest`,
-  `alloc(size, align)`), which is told nothing about what it allocates.
+- **Type descriptors (step 1b).** Every `new` / `make` passes the allocated
+  type's descriptor to the `#lang("global_allocator")` (`core/mem/alloc.nest`,
+  `alloc(desc, size, align)`); `nestc/src/lir/gc_desc.rs` builds them. Boehm
+  and the no-GC stand-in ignore them.
 - **Early frees**: escape analysis (`lir::escape`) and `drop(p)` both lower to
   one `drop` instruction → `Allocator.free`. Intrinsics `gc_collect`,
   `gc_keep_alive`, `gc_pin`, `gc_leak` exist (spec §6.4.1); `gc_pin` and
@@ -150,26 +150,38 @@ header = descriptor pointer | low tag bits
 Objects are 16-byte aligned, which leaves the low four bits for tags.
 `make.<[]T>(n)` objects carry a second word: the element count.
 
-A **type descriptor** is a constant global the compiler emits per laid-out
-type that is allocated or appears in a root:
+A **type descriptor** is a constant global the compiler emits per type that
+is allocated (implemented in step 1b, `nestc/src/lir/gc_desc.rs`). It is a
+`[N]u32` — the same on every pointer width and byte order — whose first three
+words Nest reads as `core.mem.Desc { size, flags, n }`:
 
 ```text
-struct Desc {
-    size:  u32            // bytes (element size for an array)
-    kind:  u8             // plain, array, tagged-union
-    nrefs: u16
-    refs:  [nrefs]Ref     // word offset + ref kind (pointer, slice-ptr, dyn-data)
-    // tagged-union: tag offset/width + one Desc per variant payload
-}
+Desc   := size flags Layout
+  size   bytes of the object (of one element, for a `make`)
+  flags  bit 0 ARRAY: a `make`; `count` elements of `size` bytes each
+Layout := n Entry{n}
+Entry  := kind offset [extra]           offsets in bytes
+  0 PTR    a *T (base or interior pointer)
+  1 SLICE  a slice's / str's data pointer; length in the next word;
+           not traced when the length is 0
+  2 DYN    a dyn's data pointer (the vtable word is not traced)
+  3 UNION  an enum, offset = its tag's. extra: width nvariants,
+           then per variant: tag_lo tag_hi Layout (same base as the UNION)
+  4 ARRAY  an inline [len]T. extra: len stride Layout (element-relative)
 ```
 
 Enums need the tagged-union form: the flattened payload is `[N]u8` and which
-words are references depends on the tag. A descriptor with no references is
-`nrefs = 0` and the collector never scans the object (large byte buffers,
-strings).
+words are references depends on the tag. Only variants holding a reference are
+listed; a tag none matches holds none. A nested enum or array is a nested
+entry, so the encoding stays linear in the type's size. A descriptor with no
+references is `size flags 0` and the collector never scans the object (large
+byte buffers, strings).
 
-Layouts come from `nestc/src/ir/layout.rs`; descriptors are emitted in LIR
-(`lir/` gains a `gc_desc` module) so the backend stays a translation.
+Layouts are LIR's flattened types (from `nestc/src/ir/layout.rs`); a pass over
+the finished LIR gives each `new` / `make` its descriptor as a first operand
+(`$new(&desc.T)`, `$make(&desc.[]T, n)`), and the backend passes it on. The
+descriptors of statics and frame maps (step 1c) reuse the same `Layout`
+encoding.
 
 ### Spaces
 
@@ -200,8 +212,9 @@ Layouts come from `nestc/src/ir/layout.rs`; descriptors are emitted in LIR
 
 ### The allocator interface changes
 
-`Allocator.alloc(size, align)` gains the descriptor:
-`alloc(desc: *gc.Desc, size: usize, align: usize)`. A non-collecting allocator
+`Allocator.alloc(size, align)` gained the descriptor in step 1b:
+`alloc(desc: *Desc, size: usize, align: usize)`, with `Desc` in `core/mem`
+(the collector package of step 1e can re-export it). A non-collecting allocator
 (bump, arena) ignores it. Whether codegen emits shadow-stack frames and write
 barriers is a build setting, `-C gc=precise|none`, recorded in every `.nlib` and
 checked at link (mixing is an error): a no-std program with a bump allocator
@@ -345,7 +358,7 @@ the Windows bridge (done).
 
 | # | Sub-step | Touches |
 |---|---|---|
-| 1b | **Type descriptors and the typed allocation path.** LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
+| 1b | **Type descriptors and the typed allocation path.** *(done)* LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
 | 1c | **Shadow-stack lowering.** `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
 | 1d | **Write barrier + interior-pointer rules.** Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
 | 1e | **The collector, in Nest (non-moving first).** `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
