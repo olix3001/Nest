@@ -51,7 +51,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS; links ws2_32).
 - Program link driver defaults to `clang` + `-rtlib=compiler-rt` on Windows;
   compiler runs on a 64 MiB thread; source paths normalized to `/`.
-- Tests: 858 pass / 4 fail / 4 ignored of 866 (`cargo test -p nestc --lib`, after 1c).
+- Tests: 861 pass / 4 fail / 4 ignored of 869 (`cargo test -p nestc --lib`, after 1d).
   Failing: 3 × `extern("c")` aggregates (Win64 C ABI not implemented), and
   `f128_computes_compares_converts_and_prints` (Win64 fp128/i128 convention into
   `nest_builtins.c`). Ignored on Windows: `many_units_make_one_object` (no `ld -r`),
@@ -66,7 +66,7 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors), 1c done (shadow stack, root tables, `-C gc`, `NEST_GC_VERIFY`). Next 1d per the plan in `docs/src/content/docs/internals/gc.md`. |
+| 1 | Replace Boehm with a precise, **moving** GC (in Nest if feasible, else C). Add a `Pin` mechanism for pointers handed to C; warn/error on unpinned managed pointers passed to C. | 1a done (Windows build + design), 1b done (type descriptors), 1c done (shadow stack, root tables, `-C gc`, `NEST_GC_VERIFY`), 1d done (write barrier, spec text, `--no-std` → `gc=none`). Next 1e per the plan in `docs/src/content/docs/internals/gc.md`. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support (build + tests). | partial: nestc builds, its tests run (see Windows status) |
 | 4 | Comptime/reflection + `#when` placement. | designed with the user (see Decisions); implement after 1–3 |
@@ -128,6 +128,38 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
   pointer escape analysis already freed — harmless for Boehm, but the 1e/1f
   collector must tolerate it (or liveness must cover memory roots).
 - Not checked on Linux (Boehm path) — run the suite in Docker before 1e.
+
+## Step 1d notes (for 1e and later)
+
+- `lir/barrier.rs` (after `safepoint::annotate`, only under `gc=precise`) sets
+  `Stmt::barrier` on: Assign / Call-dest whose place has a `Deref` and whose
+  type `Roots::is_root`; `Memcpy` whose dest is `*T` with `T` a root type.
+  Not on frame/static places (no `Deref`) nor `Memset`. Pretty dump: `@barrier`.
+- Elision: store through a local holding an object `New`/`Make` made in the
+  same block with no safepoint since (fresh-ness follows bare local copies;
+  address-taken locals never fresh; exactly one `Deref`, only `Field`s before
+  it). **1e/1f must allocate non-nursery objects (LOS, or mature in 1e) with
+  dirty cards / remembered**, since their first stores are unbarriered.
+- Codegen (`unit.rs::barrier`): after the store (and `settle`), calls
+  `_NEbarrier(slot: *u8, bytes: usize)` — Assign slot computed before the
+  store, Call dest re-taken after the call, Memcpy uses its dest/len operands.
+  Out-of-line call; 1f may inline the card mark.
+- `_NEbarrier` is defined by `entry::forward_allocator` (beside `_NEalloc`…)
+  as an empty function when the program is `precise` or links a precise
+  library. 1e: make it mark cards (e.g. forward to the collector).
+- `--no-std` **programs** default to `gc=none` (driver, before `-C` settings);
+  `--no-std` **libraries** stay `precise` (core is built `--no-std` and std
+  programs link it). Library check is now one-way: precise build refuses a
+  `none` library; a `none` build may load a precise one
+  (`Session::precise_libraries` → `RootTables::precise_libraries`), and then
+  still defines `nest_gc_top`/`_NEroots`/`_NEbarrier`. The 1e collector
+  exemption (`none` library in a precise program) is still to do.
+- Spec: §2 statics are roots; §3.3 empty slices have no pointer identity;
+  §6.4.1 precise/moving collector, roots, invisible write barrier. Docs:
+  `language/memory.md` (“What the collector sees”), toolchain table + `-C`
+  help, `no-std/allocator.md`, `no-std/index.md`, gc.md (1d as implemented).
+- Tests: `heap_stores_of_references_get_a_write_barrier`,
+  `a_no_std_program_defaults_to_gc_none`, `a_gc_none_build_reads_a_precise_library`.
 
 ## Decisions so far
 
