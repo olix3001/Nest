@@ -1791,11 +1791,69 @@ impl<'ctx> Cx<'ctx, '_> {
                 if let Some(sp) = &stmt.safepoint {
                     self.frame_spill(&fx, f, sp)?;
                 }
+                // An assignment's slot is taken before the store, which may
+                // overwrite something the place's path reads through.
+                let slot = match &stmt.kind {
+                    StmtKind::Assign { place, .. } if stmt.barrier => {
+                        Some(self.place(&fx, f, place)?)
+                    }
+                    _ => None,
+                };
                 self.stmt(&fx, f, &stmt.kind)?;
                 self.settle(&fx, f)?;
+                if stmt.barrier {
+                    self.barrier(&fx, f, &stmt.kind, slot)?;
+                }
             }
             self.terminator(&fx, f, &b.term.kind)?;
         }
+        Ok(())
+    }
+
+    /// The write barrier after a store `lir::barrier` marked:
+    /// `_NEbarrier(slot, bytes)`. A call's destination is taken after the
+    /// call, because the collector may have moved the object holding it.
+    fn barrier(
+        &self,
+        fx: &FnCx<'ctx>,
+        f: &Function,
+        kind: &StmtKind,
+        slot: Option<(PointerValue<'ctx>, Ty)>,
+    ) -> Result<()> {
+        let (addr, bytes) = match kind {
+            StmtKind::Call {
+                callee: Callee::Intrinsic(Intrinsic::Memcpy),
+                args,
+                ..
+            } => {
+                let addr = self
+                    .operand(fx, f, &args[0], &Ty::ptr(Ty::Bool))?
+                    .into_pointer_value();
+                let bytes = self
+                    .operand(fx, f, &args[2], &self.word_ty())?
+                    .into_int_value();
+                (addr, bytes)
+            }
+            StmtKind::Call { dest: Some(d), .. } => {
+                let (addr, ty) = self.place(fx, f, d)?;
+                (addr, self.word().const_int(self.size_of(&ty), false))
+            }
+            StmtKind::Assign { .. } => {
+                let Some((addr, ty)) = slot else {
+                    return Ok(());
+                };
+                (addr, self.word().const_int(self.size_of(&ty), false))
+            }
+            _ => return Ok(()),
+        };
+        let hook = self.runtime(
+            crate::lir::entry::BARRIER,
+            &[self.ptr().into(), self.word().into()],
+            None,
+        );
+        self.builder
+            .build_call(hook, &[addr.into(), bytes.into()], "")
+            .map_err(failed)?;
         Ok(())
     }
 

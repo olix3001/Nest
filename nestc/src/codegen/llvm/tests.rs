@@ -1729,6 +1729,49 @@ fn gc_none_emits_no_shadow_stack() {
     assert!(!none.contains("nest_gc_top"), "{none}");
 }
 
+/// A store of a reference through a pointer gets the write barrier; a store
+/// of a non-reference, a store into a local, and the stores that fill an
+/// object allocated since the last safepoint do not. `-C gc=none` emits none.
+#[test]
+fn heap_stores_of_references_get_a_write_barrier() {
+    use crate::common::options::GcMode;
+    let src = "{ new, copy_nonoverlapping } :: import <core/mem>\n\
+               Node :: struct { next: *Node, n: i64 }\n\
+               link :: func (a: *mut Node, b: *Node) { a.*.next = b }\n\
+               count :: func (a: *mut Node, k: i64) { a.*.n = k }\n\
+               fresh :: func (b: *Node) -> *Node {\n\
+                   const a := new.<Node>()\n\
+                   a.*.next = b\n\
+                   a.*.n = 1\n\
+                   return a\n\
+               }\n\
+               later :: func (b: *Node) -> *Node {\n\
+                   const a := new.<Node>()\n\
+                   count(a, 2)\n\
+                   a.*.next = b\n\
+                   return a\n\
+               }\n\
+               copy :: func (d: []mut *Node, s: []*Node) { copy_nonoverlapping(d, s) }\n\
+               bytes :: func (d: []mut u8, s: []u8) { copy_nonoverlapping(d, s) }\n";
+    let ir = ir_gc(src, OptLevel::O0, true, None, GcMode::Precise);
+    let body = |name: &str| -> String {
+        ir.lines()
+            .skip_while(|l| !(l.starts_with("define") && l.contains(name)))
+            .take_while(|l| *l != "}")
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let barriers = |name: &str| body(name).matches("call void @_NEbarrier").count();
+    assert_eq!(barriers("link"), 1, "{}", body("link"));
+    assert_eq!(barriers("count"), 0, "{}", body("count"));
+    assert_eq!(barriers("fresh"), 0, "{}", body("fresh"));
+    assert_eq!(barriers("later"), 1, "{}", body("later"));
+    assert_eq!(barriers("copy"), 1, "{}", body("copy"));
+    assert_eq!(barriers("bytes"), 0, "{}", body("bytes"));
+    let none = ir_gc(src, OptLevel::O0, true, None, GcMode::None);
+    assert!(!none.contains("_NEbarrier"), "{none}");
+}
+
 /// A leaked object outlives everything that reached it, until it is dropped,
 /// and dropping some leaked objects keeps the rest.
 #[test]

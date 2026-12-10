@@ -118,8 +118,8 @@ fn frame(cx: &Roots, f: &Function) -> Option<super::GcFrame> {
 
 /// What the root question needs: the flattened definitions, which is where a
 /// named type's members are (§7b).
-struct Roots<'a> {
-    defined: &'a [TypeDef],
+pub(super) struct Roots<'a> {
+    pub(super) defined: &'a [TypeDef],
 }
 
 fn annotate_function(cx: &Roots, f: &mut Function) {
@@ -360,7 +360,7 @@ impl Roots<'_> {
     /// as the pointer is, because the frame slot holding it is where that
     /// pointer lives. A slice is one for the same reason — it is `{ ptr, len }`
     /// by now (§7b), and the table is what says so.
-    fn is_root(&self, ty: &Ty, depth: usize) -> bool {
+    pub(super) fn is_root(&self, ty: &Ty, depth: usize) -> bool {
         // A type that reaches this deep has a pointer somewhere above it or is
         // recursive, and a recursive type is recursive *through* a pointer.
         if depth > 8 {

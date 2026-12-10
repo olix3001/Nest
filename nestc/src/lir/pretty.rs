@@ -321,6 +321,9 @@ impl Printer<'_> {
             let text = self.stmt(f, s);
             self.line(&format!("    {text}{}", self.at(s.span)));
             self.safepoint(f, s.safepoint.as_ref());
+            if s.barrier {
+                self.line("      @barrier");
+            }
         }
         let term = match &b.term.kind {
             TermKind::Goto(t) => format!("goto bb{}", t.0),

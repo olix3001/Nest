@@ -77,6 +77,7 @@ use crate::common::symbol::Symbol;
 use crate::ir::layout::Layout;
 use crate::sema::ty::CallConv;
 
+pub mod barrier;
 pub mod entry;
 pub mod escape;
 pub mod gc_desc;
@@ -548,6 +549,11 @@ pub struct Stmt {
     pub span: Option<FileSpan>,
     /// Set when collection may happen here (§6): a call, an allocation.
     pub safepoint: Option<Safepoint>,
+    /// Set when this statement stores a reference into memory that may be in
+    /// the heap, so a backend follows the store with the collector's write
+    /// barrier (`docs/.../internals/gc.md`). Only under `-C gc=precise`; set
+    /// by [`barrier::annotate`].
+    pub barrier: bool,
 }
 
 impl Stmt {
@@ -556,6 +562,7 @@ impl Stmt {
             kind,
             span,
             safepoint: None,
+            barrier: false,
         }
     }
 }

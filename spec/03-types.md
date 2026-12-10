@@ -452,6 +452,13 @@ constant, a `const` generic parameter, or arithmetic over those — `[8]T`,
 is an ordering fact rather than a rule about lengths: a function's body is not
 compiled until its types are known, and a length is one of those types.
 
+An **empty slice has no pointer identity**. A slice of length 0 cannot be
+read through, so the collector neither traces nor keeps alive what its pointer
+points at, and after a collection that pointer is unspecified (but not null):
+a sub-slice `s[s.len()..]` may point just past its object, which is the start
+of whatever comes next. Comparing the pointers of two empty slices, or of an
+empty slice and anything else, means nothing; their lengths are what to test.
+
 Slices, like pointers, are **immutable by default**: `s[i] = x` is legal only
 when `s : []mut T`. Indexing is `s[i]`, length is `s.len()`, sub-slicing is
 `s[lo..<hi]` (see the range operators in

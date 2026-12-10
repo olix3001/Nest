@@ -862,6 +862,10 @@ pub const ALLOC: &str = "_NEalloc";
 pub const FREE: &str = "_NEfree";
 pub const COLLECT: &str = "_NEcollect";
 pub const LEAK: &str = "_NEleak";
+/// The write barrier (`lir::barrier`): `(slot: *u8, bytes: usize)`, called
+/// after a store of references into memory that may be in the heap.
+/// Defined only under `-C gc=precise`, as a no-op until the collector exists.
+pub const BARRIER: &str = "_NEbarrier";
 
 /// Define the allocator's four slots in a program: each a call to the global
 /// allocator's method of the same job, with the static's address first.
@@ -874,6 +878,7 @@ pub fn forward_allocator(
     unit: &mut Unit,
     allocator: Option<(GlobalId, [FuncId; 4])>,
     target: Target,
+    barrier: bool,
 ) {
     let word = Ty::Int {
         bits: target.pointer_bits as u16,
@@ -884,7 +889,11 @@ pub fn forward_allocator(
         signed: false,
     }));
     let slots: [(&str, Vec<Ty>, Ty); 4] = [
-        (ALLOC, vec![ptr.clone(), word.clone(), word], ptr.clone()),
+        (
+            ALLOC,
+            vec![ptr.clone(), word.clone(), word.clone()],
+            ptr.clone(),
+        ),
         (FREE, vec![ptr.clone()], Ty::Void),
         (COLLECT, Vec::new(), Ty::Void),
         (LEAK, vec![ptr.clone()], Ty::Void),
@@ -939,6 +948,37 @@ pub fn forward_allocator(
                 id: BlockId(0),
                 stmts,
                 term,
+                label: Some("allocator".to_string()),
+            }],
+            extern_abi: Some(Symbol::new("c")),
+            span: None,
+            attrs: FunctionAttrs {
+                public: true,
+                exported: true,
+                ..FunctionAttrs::default()
+            },
+        });
+    }
+    // The write barrier: nothing to record until a collector moves objects
+    // between generations (step 1e of `docs/.../internals/gc.md`).
+    if barrier {
+        let ptr = Ty::Ptr(Box::new(Ty::Int {
+            bits: 8,
+            signed: false,
+        }));
+        let mut locals: Vec<Local> = Vec::new();
+        push_local(&mut locals, ptr, None);
+        push_local(&mut locals, word, None);
+        unit.funcs.push(Function {
+            name: "allocator.barrier".to_string(),
+            symbol: Symbol::new(BARRIER),
+            locals,
+            params: 2,
+            ret: Ty::Void,
+            blocks: vec![Block {
+                id: BlockId(0),
+                stmts: Vec::new(),
+                term: Terminator::new(TermKind::Return(None), None),
                 label: Some("allocator".to_string()),
             }],
             extern_abi: Some(Symbol::new("c")),

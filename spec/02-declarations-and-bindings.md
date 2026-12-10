@@ -390,12 +390,15 @@ are run-time bindings, so neither can name a region that outlives the call.
 - Reading a static is a **run-time** operation, so a static may not appear in a
   constant expression: its contents are whatever the running program last wrote.
 
-A static's initializer is not a place to build a heap value. Nest is garbage
-collected and a static is not a region the collector traces, so a global that
-needed to allocate could not be represented at all — which is why the constant
-requirement is a rule rather than a convenience. A lazily initialized global
-belongs in the standard library, as a `Lazy.<T>` over a static, not in the
-language.
+A static's initializer is not a place to build a heap value: it is a constant,
+fixed before the program runs, and no allocation has happened yet. A static
+may **hold** a heap reference once the program is running, though — a
+`#static mut` assigned a `new` object, or a `Lazy.<T>` filled on first use.
+Every static whose type can contain a reference (a pointer, a slice, a `str`,
+a `dyn`, or an aggregate holding one) is a **root** of the collector: what it
+refers to stays alive, and a moving collector updates the static when the
+object moves. A lazily initialized global belongs in the standard library, as
+a `Lazy.<T>` over a static, not in the language.
 
 See [09-directives-and-attributes.md](09-directives-and-attributes.md) for the
 `#static` directive.

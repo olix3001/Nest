@@ -412,7 +412,7 @@ fn name(types: &[TypeDef], ty: &Ty) -> String {
 }
 
 /// The type of `place`, whose base local has type `base`.
-fn place_ty(types: &[TypeDef], base: &Ty, place: &Place) -> Option<Ty> {
+pub(super) fn place_ty(types: &[TypeDef], base: &Ty, place: &Place) -> Option<Ty> {
     let mut ty = base.clone();
     for p in &place.projection {
         ty = match (p, &ty) {

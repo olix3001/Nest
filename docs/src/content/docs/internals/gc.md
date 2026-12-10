@@ -44,6 +44,12 @@ today), concurrent or incremental marking, finalizers.
   program defines `nest_gc_top` and the table list `_NEroots`. Boehm and the
   no-GC stand-in ignore all of it; `NEST_GC_VERIFY=1` makes the runtime walk
   and check it at every allocation.
+- **The write barrier (step 1d).** Under `-C gc=precise`,
+  `nestc/src/lir/barrier.rs` marks every store of a reference through a `.*`
+  (and every `memcpy` into a slice of references) with `Stmt::barrier`, and
+  codegen follows the store with `_NEbarrier(slot, bytes)`. A program defines
+  `_NEbarrier` beside the allocator's slots (`entry::forward_allocator`), as
+  a no-op until the collector exists.
 - **Type descriptors (step 1b).** Every `new` / `make` passes the allocated
   type's descriptor to the `#lang("global_allocator")` (`core/mem/alloc.nest`,
   `alloc(desc, size, align)`); `nestc/src/lir/gc_desc.rs` builds them. Boehm
@@ -225,6 +231,28 @@ encoding.
   `if (obj is mature && value is young) remember(obj)` — a card table (one byte
   per 512 bytes of mature space) keeps it to a few instructions.
 
+As implemented (1d): `lir::barrier` marks the stores and the backend calls
+`_NEbarrier(slot: *u8, bytes: usize)` **after** the store (after the call, for
+a call whose destination is a heap place, since the object may have moved
+during it) with the address and size written, so a store of a struct holding
+several references, or a `memcpy` of a slice of them, is one call covering
+every card it touches. No value filter is passed: the collector checks that
+`slot` is in its mature or large space, and the address may as well be a stack
+slot (a non-escaping `&x`) or a static, which it ignores. Stores into a frame
+slot or a static (a place with no `.*`) get none — both are roots, read in
+full at every collection. `memset` gets none: a byte pattern creates no young
+reference. The call is out of line for now; 1f may inline the card mark
+(`cards[(slot - base) >> 9] = 1` plus a range check) in codegen.
+
+The elision: a store through a local holding an object `new` / `make` made
+**in the same block with no safepoint since** (copies of that local into
+temporaries count, a local whose address is taken never does, and the place
+may go through only that one `.*`) gets no barrier. The collector's half of
+that bargain: an object allocated outside the nursery (the large-object
+space, or the mature space when 1e has no nursery yet) must start with its
+cards dirty, or be treated as remembered until the next collection, because
+its first stores are never barriered.
+
 ### Allocation and triggering
 
 - The allocation fast path is inline in Nest: bump `cursor`, compare to `limit`,
@@ -386,7 +414,7 @@ the Windows bridge (done).
 |---|---|---|
 | 1b | **Type descriptors and the typed allocation path.** *(done)* LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
 | 1c | **Shadow-stack lowering.** *(done)* `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
-| 1d | **Write barrier + interior-pointer rules.** Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
+| 1d | **Write barrier + interior-pointer rules.** *(done)* Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
 | 1e | **The collector, in Nest (non-moving first).** `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
 | 1f | **Moving nursery.** Block nursery, inline bump fast path (codegen or `#inline` Nest), Cheney evacuation with forwarding headers and derived-pointer relocation, remembered set from 1d's cards, pinned blocks promoted in place, triggers/tuning env vars. Stress mode `NEST_GC_STRESS=1` (collect at every allocation) run over the codegen test corpus. | `packages/core/gc/*`, `nestc/src/codegen/llvm/unit.rs` (inline alloc), `nestc/src/codegen/llvm/tests.rs` |
 | 1g | **`Pin` and the FFI lint.** `core/mem` `Pin.<T>`, `pin`, `new_pinned`, `make_pinned`, `c.from_ptr_unpinned`; `gc_pin` re-expressed; sema lint (warning) on `c.from_ptr` / `transmute` of managed refs, error on managed refs in `extern("c")` signatures; migrate `std`/`twig` call sites; spec §11 and §6.4.1, docs `c-ffi.md`/`memory.md`. | `packages/core/mem/*`, `packages/core/c` (`c.nest`), `nestc/src/sema/` (new lint), `packages/std/**`, `twig/src/**`, `spec/11-c-ffi.md`, `spec/06`, `docs/.../language/c-ffi.md`, `docs/.../language/memory.md` |

@@ -320,7 +320,12 @@ pub fn lower_against_libraries(
             let m = |d: DefId| cx.func_of.get(&defs.resolve_alias(d)).copied();
             Some((global, [m(a.alloc)?, m(a.free)?, m(a.collect)?, m(a.leak)?]))
         });
-        super::entry::forward_allocator(&mut unit, allocator, options.target);
+        super::entry::forward_allocator(
+            &mut unit,
+            allocator,
+            options.target,
+            options.gc == crate::common::options::GcMode::Precise,
+        );
         super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
     // Every allocation's type descriptor, which the global allocator is
@@ -347,6 +352,10 @@ pub fn lower_against_libraries(
         &mut unit,
         options.gc == crate::common::options::GcMode::Precise,
     );
+    // Which heap stores of a reference need the collector's write barrier.
+    if precise {
+        super::barrier::annotate(&mut unit);
+    }
     // Which functions can reach themselves, and so need a stack check in their
     // prologue. After the entry point is in, because it is a function like any
     // other and its calls are edges like any others.

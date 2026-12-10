@@ -66,6 +66,26 @@ is the one intrinsic whose correctness is partly the author's, which is
 also why its parameter is `*mut T`: the permission to do the most
 destructive write there is belongs in the type.
 
+## What the collector sees
+
+The collector is precise and may move objects, so it needs to know exactly
+where references are:
+
+- **Locals** that something later still reads, kept in a shadow stack the
+  compiler maintains.
+- **Statics** whose type holds a reference (a pointer, slice, `str`, `dyn`,
+  or a struct of them). A `#static mut` may hold a `new` object; it keeps it
+  alive and is updated if it moves.
+- **Objects**, through the words their type says are references.
+
+Two consequences. An **empty slice** has no pointer identity: it can't be
+read through, so the collector doesn't trace it, and after a collection its
+pointer is unspecified (never null) — compare lengths, not pointers. And
+storing a reference *into* an object (not into a local) is followed by a
+short **write barrier**, so a collection of young objects knows which old
+ones point at them. It is invisible to the program; `-C gc=none` (see
+[the toolchain](../../toolchain/)) emits none of this.
+
 ## GC intrinsics for C interop
 
 None of these are needed by ordinary code — they exist because two things

@@ -204,6 +204,17 @@ pointer that has escaped to C, and a pointer C will hold for longer than one cal
 — have no other expression. All four return `void`: what they do is change what
 the collector may do next.
 
+The collector is **precise** and may **move** objects. It finds them from its
+roots: every local still read after the point where it runs, every `#static`
+whose type can hold a reference (§2), and the objects `gc_leak` keeps; from
+there it follows exactly the words each object's type says are references.
+Moving an object updates every reference to it, so a program never observes
+an address change — except through an empty slice, whose pointer has no
+identity (§3.3), and through an address converted to an integer or handed to
+C, which is what `gc_pin` is for. Storing a reference into an object may cost
+a few instructions (a *write barrier*) so the collector can tell which old
+objects point at new ones; it is invisible to the program.
+
 | Intrinsic | Meaning |
 |---|---|
 | `gc_collect()` | Request a collection now. A hint, not a guarantee. |
