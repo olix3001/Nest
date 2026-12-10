@@ -123,6 +123,15 @@ cd nestc && cargo build --features llvm -p nestc && cargo test -p nestc --lib --
     data (`Member`/`TypeInfo` hold slices and strings).
   - Runtime reflection (`core/reflect`, `member_dyn`) stays; rewrite std users of
     it (serialize encode/decode, fmt, …) to the comptime system.
+- Step 7 (twig), decided with the user: twig supports only path dependencies
+  today (`twig/src/manifest.nest`). Git deps are a Cargo-style table,
+  `json = { git = "https://...", tag = "v1.2" }`, with at most one of
+  `tag`/`rev`/`branch` (default: the remote's default branch); twig spawns the
+  `git` CLI; checkouts are cached **per project** (under the project's build
+  dir); a `nest.lock` pins every git dep to an exact commit (`twig update`
+  re-resolves). Every package keeps its sources under `src/` (like Rust) —
+  this includes moving `packages/core` and `packages/std` sources (coordinate
+  with step 6). Then write a full `nest.toml` reference page in the docs.
 - `#when`: make placement consistent with the other directives (after `::`, as
   in `tests :: #when(test) namespace {...}`), and document the semantics: a false
   condition removes the declaration entirely (it does not become null).
