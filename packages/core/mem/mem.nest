@@ -38,7 +38,7 @@
 
 // Pinning an object for C: `pin(p)` and its `Pin` handle, and the allocations
 // that start out pinned (`pin.nest`).
-@public { Pin, pin, new_pinned, make_pinned } :: import "pin.nest"
+@public { Pin, PinMut, PinSlice, pin, new_pinned, make_pinned } :: import "pin.nest"
 
 // Allocation (§6.9).
 //

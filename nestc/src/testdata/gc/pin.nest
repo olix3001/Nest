@@ -15,7 +15,7 @@
 //   7  a `c.to_cstr` string
 
 c :: import <core/c>
-{ new, make, pin, new_pinned, make_pinned, drop } :: import <core/mem>
+{ new, make, pin, new_pinned, make_pinned } :: import <core/mem>
 { gc_pin, gc_collect } :: import <core/gc>
 
 Node :: struct { x: i64, pad: [8]i64 }
@@ -72,17 +72,17 @@ main :: func () -> i32 {
   gc_pin(node(held, 3, 40))
 
   const fresh := new_pinned.<Node>()
-  fresh.*.x = 50
-  held.offset(4).to_mut().* = c.from_ptr_unpinned(fresh).addr_of()
+  fresh.get().*.x = 50
+  held.offset(4).to_mut().* = fresh.c_ptr().addr_of()
 
-  let buf: []mut i64 := make_pinned.<i64>(16)
-  buf[7] = 60
-  held.offset(5).to_mut().* = c.from_ptr_unpinned(&buf[7]).addr_of()
+  let buf := make_pinned.<i64>(16)
+  buf.slice()[7] = 60
+  held.offset(5).to_mut().* = c.from_ptr_unpinned(&buf.slice()[7]).addr_of()
 
   held.offset(6).to_mut().* = c.to_cstr("seventy").c_ptr().addr_of()
 
   xs = make.<[]i64>(1)
-  buf = make.<[]i64>(1)
+  buf = make_pinned.<i64>(0)
 
   churn()
 
@@ -95,8 +95,10 @@ main :: func () -> i32 {
   const text: c.cstr := c.ptr.<c.char> { addr: held.offset(6).read() }
   if c.from_cstr(text) != "seventy" { return 7 }
 
-  // Freeing a pinned object ends its pins.
-  drop(fresh)
+  // A released handle's object is the collector's again, and an empty
+  // buffer has nothing to release.
+  fresh.release()
+  buf.release()
   churn()
   return 0
 }

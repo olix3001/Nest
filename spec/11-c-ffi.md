@@ -113,8 +113,11 @@ different and quarantined to `core/c`:
     `.release()`. A pinned object stays alive and does not move. Pins are
     counted, so an object pinned twice stays pinned until both are released.
     `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate an object
-    already pinned, until `drop` frees it, for memory C keeps for longer than
-    any one scope.
+    already pinned, for memory C keeps for longer than any one scope, and
+    return the pin's handle: a `PinMut.<T>` whose `.get()` is the `*mut T`, or
+    a `PinSlice.<T>` whose `.slice()` is the `[]mut T` and whose `.c_ptr()`
+    is its first element's address (null when it is empty). Both have
+    `.c_ptr()` and `.release()` as `Pin.<T>` does.
   - **Unpinned**: `c.from_ptr_unpinned(p)`, for C that neither keeps the
     address past the call nor calls back into the program, during which
     nothing can collect or move anything: `read`, `write`, `memcmp`.

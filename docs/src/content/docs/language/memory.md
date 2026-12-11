@@ -144,9 +144,12 @@ register_buffer(pinned.c_ptr())      // a c.ptr.<u8>
 - Pins are counted, so an object pinned twice stays pinned until both are
   released. A pin that is never released keeps its object as long as the
   process runs.
-- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate a `*mut T` or
-  `[]mut T` that starts out pinned and stays pinned until `drop` frees it.
-  `gc_pin(p)` pins an existing object the same way, with no handle.
+- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate an object
+  that starts out pinned and return its handle: a `PinMut.<T>` (`.get()` is
+  the `*mut T`) or a `PinSlice.<T>` (`.slice()` is the `[]mut T`), each with
+  `.c_ptr()` and `.release()`. After `.release()` the object is collected once
+  nothing reaches it.
+- `gc_pin(p)` pins an existing object with no handle, until `drop` frees it.
 - `drop` on a pinned object ends all its pins.
 
 For a C call that neither keeps the address nor calls back into Nest,

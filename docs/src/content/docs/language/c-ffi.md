@@ -126,10 +126,13 @@ c_fill(buf.c_ptr(), bytes.len())  // *u8 -> c.ptr.<u8>
   `.release()` takes the pin off. Pins are counted: an object pinned twice
   stays pinned until both are released. A pin never released keeps its
   object for the rest of the process.
-- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate an object (a
-  `*mut T`, a `[]mut T`) that starts out pinned and stays pinned until `drop`
-  frees it — for memory C keeps the address of for longer than any one
-  scope, such as a callback's context.
+- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate an object
+  that starts out pinned — for memory C keeps the address of for longer than
+  any one scope, such as a callback's context — and return the pin's handle.
+  `new_pinned` gives a `PinMut.<T>`, whose `.get()` is the `*mut T`;
+  `make_pinned` a `PinSlice.<T>`, whose `.slice()` is the `[]mut T` and whose
+  `.c_ptr()` is the first element's address (null when it is empty). Both
+  have `.c_ptr()` and `.release()`.
 - `c.to_cstr(s)` copies a `str` into NUL-terminated bytes and returns them
   pinned, as a `Pin.<c.char>`: `.c_ptr()` is the `c.cstr`.
 

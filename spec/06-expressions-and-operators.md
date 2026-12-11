@@ -244,10 +244,10 @@ whole object a pointer points into, interior pointers included, and pins are
 counted.
 
 The usual pin ends: `mem.pin(p)` (`core/mem`, §11.2) returns a `Pin.<T>`
-handle, and `.release()` on it takes the pin off. `gc_pin(p)` is a pin with no
-handle, which lasts until `drop(p)` frees the object; `mem.new_pinned` and
-`mem.make_pinned` allocate an object pinned that way. Freeing an object ends all
-of its pins.
+handle, and `.release()` on it takes the pin off. `mem.new_pinned` and
+`mem.make_pinned` allocate an object that starts out pinned, and return the
+handle for that pin. `gc_pin(p)` is a pin with no handle, which lasts until
+`drop(p)` frees the object. Freeing an object ends all of its pins.
 
 `gc_leak(p)` is that reference when the program has nowhere to put one: the
 object stays alive whether anything reaches it or not, until `drop(p)` releases

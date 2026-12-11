@@ -51,18 +51,59 @@ impl <T> Pin.<T> {
   @public get :: #inline func (self: Self) -> *T { return self.p }
 }
 
-// A new zeroed `T`, pinned until `drop(p)`: for an object C keeps the address
-// of for longer than any one scope.
-@public new_pinned :: func <T> () -> *mut T {
+// A new zeroed `T`, pinned until the handle's `release`: for an object C keeps
+// the address of for longer than any one scope.
+//
+//     const ctx := mem.new_pinned.<Ctx>()
+//     ctx.get().*.count = 0
+//     register(callback, ctx.c_ptr())
+//     ...
+//     unregister(callback)
+//     ctx.release()
+@public new_pinned :: func <T> () -> PinMut.<T> {
   const p := new.<T>()
   pin_object(p)
-  return p
+  return PinMut.<T> { p: p }
 }
 
-// `n` zeroed elements, pinned until `drop(&mut xs[0])`: a buffer C keeps. An
-// empty one has nothing to pin.
-@public make_pinned :: func <T> (n: usize) -> []mut T {
+// `n` zeroed elements, pinned until the handle's `release`: a buffer C keeps.
+// An empty one has nothing to pin.
+@public make_pinned :: func <T> (n: usize) -> PinSlice.<T> {
   const xs := make.<[]T>(n)
   if n > 0 { pin_object(&xs[0]) }
-  return xs
+  return PinSlice.<T> { xs: xs }
+}
+
+// The pin on a `new_pinned` object: a `Pin` that gives the object back
+// writable.
+@public PinMut :: struct <T> { p: *mut T }
+
+impl <T> PinMut.<T> {
+  // Take this pin off. The object is collected once nothing reaches it.
+  @public release :: func (self: Self) -> void { unpin_object(self.p) }
+
+  // The address, as C takes it.
+  @public c_ptr :: #inline func (self: Self) -> c.ptr.<T> { return c.from_ptr_unpinned(self.p) }
+
+  // The object.
+  @public get :: #inline func (self: Self) -> *mut T { return self.p }
+}
+
+// The pin on a `make_pinned` buffer.
+@public PinSlice :: struct <T> { xs: []mut T }
+
+impl <T> PinSlice.<T> {
+  // Take this pin off. The buffer is collected once nothing reaches it.
+  @public release :: func (self: Self) -> void {
+    if self.xs.len() > 0 { unpin_object(&self.xs[0]) }
+  }
+
+  // The address of the first element, as C takes it; null for an empty buffer.
+  @public c_ptr :: func (self: Self) -> c.ptr.<T> {
+    if self.xs.len() == 0 { return c.null.<T>() }
+    return c.from_ptr_unpinned(&self.xs[0])
+  }
+
+  // The elements.
+  @public slice :: #inline func (self: Self) -> []mut T { return self.xs }
 }
