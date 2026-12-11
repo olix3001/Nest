@@ -201,6 +201,15 @@ future option.
   type are resolved per copy** (user requirement: `v.[m]` must work with
   operators and be usable as a type, e.g. passed on to another
   `type_info`), i.e. deferred checks re-run per instantiation in mono.
+- **4f (user, 2026-12-11):** `#const func` may return custom structs holding
+  comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
+  `Member`), frozen into rodata, so const-generated tables can be `::`
+  constants. Proposed to keep the `#const func` name (callable at run time
+  too, like Rust `const fn`) and maybe add a compile-time-only `comptime
+  func` later; user hasn't confirmed the naming yet — ask before 4f.
+- **4g (user, 2026-12-11):** after step 4, a **full docs section on comptime
+  and const** (`::` constants, `#const func`, `comptime for/if/match`,
+  `v.[m]`, reflection/`type_info`, const generics, `#when`), user-facing only.
 - **Next: 4d** per-instantiation expansion (old plan text, superseded above): expand type-dependent comptime
   forms (generic `T`, `size_of`, `#const` calls, `m.offset`) in mono, using
   `ConstEval` (substitutes `T` via `ty_frames`) + `Describer`, re-parsing
