@@ -11326,8 +11326,6 @@ const BUMP: &str = "{ Allocator, Desc } :: import <core/mem>\n\
          free :: func (self: *Self, p: *mut u8) -> void {}\n\
          collect :: func (self: *Self) -> void {}\n\
          leak :: func (self: *Self, p: *mut u8) -> void {}\n\
-         pin :: func (self: *Self, p: *u8) -> void {}\n\
-         unpin :: func (self: *Self, p: *u8) -> void {}\n\
      }\n";
 
 /// Without `std` there is no global allocator, and a program that allocates

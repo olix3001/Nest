@@ -1597,18 +1597,16 @@ fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
         method("free"),
         method("collect"),
         method("leak"),
-        method("pin"),
-        method("unpin"),
     ) {
-        (Some(alloc), Some(free), Some(collect), Some(leak), Some(pin), Some(unpin)) => {
+        (Some(alloc), Some(free), Some(collect), Some(leak)) => {
             session.lang_items.allocator = Some(def::GlobalAllocator {
                 global: claim,
                 alloc,
                 free,
                 collect,
                 leak,
-                pin,
-                unpin,
+                pin: method("pin"),
+                unpin: method("unpin"),
             });
         }
         _ => {

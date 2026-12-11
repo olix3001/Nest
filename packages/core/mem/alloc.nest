@@ -53,9 +53,10 @@
     // which may be anywhere inside it. A pinned object stays alive and never
     // moves until each of its pins is taken off with `unpin`, or `free`
     // releases it. An allocator that never moves anything and does not trace
-    // ignores both.
-    pin :: func (self: *Self, p: *u8) -> void
+    // has nothing to do for either, which is what both do when an impl leaves
+    // them out.
+    pin :: func (self: *Self, p: *u8) -> void {}
 
     // One pin fewer on the object `p` points into.
-    unpin :: func (self: *Self, p: *u8) -> void
+    unpin :: func (self: *Self, p: *u8) -> void {}
 }

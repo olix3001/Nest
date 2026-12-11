@@ -21,16 +21,17 @@ Allocator :: #lang("allocator") trait {
     // `gc_leak(p)`: keep `p` alive until `free(p)`, whatever reaches it.
     leak :: func (self: *Self, p: *mut u8) -> void
     // `gc_pin(p)` / a `Pin`: one more pin on the object `p` points into.
-    pin :: func (self: *Self, p: *u8) -> void
+    pin :: func (self: *Self, p: *u8) -> void {}
     // One pin fewer on the object `p` points into.
-    unpin :: func (self: *Self, p: *u8) -> void
+    unpin :: func (self: *Self, p: *u8) -> void {}
 }
 ```
 
-All six are required. The memory `alloc` returns must be **zeroed**: `new` and
-`make` promise zeroed values and do not clear them again. `alloc` must not
-return without memory; an allocator that runs out fails the program itself
-(with `trap()`, or a panic).
+The first four are required; `pin` and `unpin` are optional and do nothing
+unless an impl defines them. The memory `alloc` returns must be **zeroed**:
+`new` and `make` promise zeroed values and do not clear them again. `alloc`
+must not return without memory; an allocator that runs out fails the program
+itself (with `trap()`, or a panic).
 
 `desc` is the allocated type's **descriptor**, a read-only table the compiler
 emits once per type it allocates: `Desc { size, flags, n }` (`core.mem.Desc`)
@@ -57,7 +58,8 @@ allocation is no longer reachable, and what `drop(p)` calls. The collector
 intrinsics in `<core/gc>` call `collect`, `leak` and `pin`, and releasing a
 `Pin` (`<core/mem>`) calls `unpin`. A pinned object must stay alive and must not
 move until its last pin is taken off or `free` releases it. An allocator that
-does not reuse memory implements all five as nothing.
+does not reuse memory implements `free`, `collect` and `leak` as nothing, and
+leaves out `pin` and `unpin`, since nothing it hands out moves or goes away.
 
 ## Claiming one
 
@@ -117,8 +119,6 @@ impl Allocator for Bump {
     free :: func (self: *Self, p: *mut u8) -> void {}
     collect :: func (self: *Self) -> void {}
     leak :: func (self: *Self, p: *mut u8) -> void {}
-    pin :: func (self: *Self, p: *u8) -> void {}
-    unpin :: func (self: *Self, p: *u8) -> void {}
 }
 
 #lang("global_allocator")

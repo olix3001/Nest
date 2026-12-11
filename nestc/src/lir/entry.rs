@@ -876,13 +876,14 @@ pub const BARRIER: &str = "_NEbarrier";
 /// With no global allocator (`None`), the program has nothing to allocate from:
 /// its own code does not allocate — analysis refuses it otherwise — so an
 /// allocation that arrives here is a library's, and stops the program. The
-/// others have nothing to do.
+/// others have nothing to do. So has a slot whose method the allocator left
+/// to the trait's default (`None`: `pin` and `unpin`, which do nothing).
 ///
 /// `barrier` is `Some` when the program defines [`BARRIER`], holding the
 /// `#lang("gc_barrier")` claim it forwards to, if any.
 pub fn forward_allocator(
     unit: &mut Unit,
-    allocator: Option<(GlobalId, [FuncId; 6])>,
+    allocator: Option<(GlobalId, [Option<FuncId>; 6])>,
     target: Target,
     barrier: Option<Option<FuncId>>,
 ) {
@@ -912,8 +913,8 @@ pub fn forward_allocator(
             push_local(&mut locals, ty.clone(), None);
         }
         let mut stmts = Vec::new();
-        let term = match allocator {
-            Some((global, methods)) => {
+        let term = match allocator.map(|(global, methods)| (global, methods[i])) {
+            Some((global, Some(method))) => {
                 let mut args = vec![Operand::Const(Constant::Global(global))];
                 args.extend(
                     (0..params.len()).map(|p| Operand::Copy(Place::local(LocalId(p as u32)))),
@@ -922,7 +923,7 @@ pub fn forward_allocator(
                 stmts.push(Stmt::new(
                     StmtKind::Call {
                         dest: dest.map(Place::local),
-                        callee: Callee::Static(methods[i]),
+                        callee: Callee::Static(method),
                         args,
                     },
                     None,
@@ -943,7 +944,7 @@ pub fn forward_allocator(
                 ));
                 Terminator::new(TermKind::Unreachable, None)
             }
-            None => Terminator::new(TermKind::Return(None), None),
+            Some((_, None)) | None => Terminator::new(TermKind::Return(None), None),
         };
         let n = params.len();
         unit.funcs.push(Function {

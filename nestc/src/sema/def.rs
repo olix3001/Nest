@@ -623,6 +623,8 @@ pub struct LangItems {
 
 /// The static `#lang("global_allocator")` claims, and its type's `Allocator`
 /// methods: what every allocation calls, with the static's address first.
+/// `pin` and `unpin` are `None` when the impl leaves them to the trait's
+/// defaults, which do nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct GlobalAllocator {
     pub global: DefId,
@@ -630,8 +632,8 @@ pub struct GlobalAllocator {
     pub free: DefId,
     pub collect: DefId,
     pub leak: DefId,
-    pub pin: DefId,
-    pub unpin: DefId,
+    pub pin: Option<DefId>,
+    pub unpin: Option<DefId>,
 }
 
 /// Whose a `#lang` claim is, lowest first: a claim overrides every claim of a
