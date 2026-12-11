@@ -1814,7 +1814,11 @@ fn a_pinned_object_lives_while_only_c_holds_it() {
     };
     let src = include_str!("../../testdata/gc/pin.nest");
     let out = run_on_host(src);
-    assert_eq!(out.status.code(), Some(0), "a pinned object was lost: {out:?}");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a pinned object was lost: {out:?}"
+    );
     let out = run_on_host_in(src, &[], &[("NEST_GC_VERIFY", "1")]);
     assert_eq!(out.status.code(), Some(0), "under NEST_GC_VERIFY: {out:?}");
 }

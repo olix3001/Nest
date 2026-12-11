@@ -43,11 +43,8 @@ pub(crate) fn check(session: &mut Session) {
         .into_iter()
         .flatten()
         .collect();
-    let collector = crate::lir::lower::CollectorDir::of(
-        &session.defs,
-        &session.lang_items,
-        &session.sources,
-    );
+    let collector =
+        crate::lir::lower::CollectorDir::of(&session.defs, &session.lang_items, &session.sources);
     let mut out = Vec::new();
     for f in session.linked.funcs() {
         let Some(file) = session.defs.get(f.def).file else {

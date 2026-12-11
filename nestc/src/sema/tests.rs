@@ -2956,10 +2956,26 @@ ok :: extern(\"c\") func (p: c.ptr.<S>, n: c.size_t, f: *extern(\"c\") func (c.p
     let errs = messages(src);
     let about = |needle: &str| errs.iter().filter(|m| m.contains(needle)).count();
     assert_eq!(errs.len(), 6, "{errs:#?}");
-    assert_eq!(about("parameter `p` of an `extern(\"c\")` function is `*S`"), 1, "{errs:#?}");
-    assert_eq!(about("parameter `s` of an `extern(\"c\")` function is `[]u8`"), 1, "{errs:#?}");
-    assert_eq!(about("parameter `t` of an `extern(\"c\")` function is `str`"), 1, "{errs:#?}");
-    assert_eq!(about("the result of an `extern(\"c\")` function is `*S`"), 1, "{errs:#?}");
+    assert_eq!(
+        about("parameter `p` of an `extern(\"c\")` function is `*S`"),
+        1,
+        "{errs:#?}"
+    );
+    assert_eq!(
+        about("parameter `s` of an `extern(\"c\")` function is `[]u8`"),
+        1,
+        "{errs:#?}"
+    );
+    assert_eq!(
+        about("parameter `t` of an `extern(\"c\")` function is `str`"),
+        1,
+        "{errs:#?}"
+    );
+    assert_eq!(
+        about("the result of an `extern(\"c\")` function is `*S`"),
+        1,
+        "{errs:#?}"
+    );
     assert_eq!(about("is `W` (which holds `*S`)"), 1, "{errs:#?}");
     assert_eq!(about("a C function pointer taking `*S`"), 1, "{errs:#?}");
 }
@@ -2978,8 +2994,14 @@ f :: func (p: *S, xs: []u8) {
 ";
     let warns = warnings(src);
     assert_eq!(warns.len(), 3, "{warns:#?}");
-    assert!(warns[0].contains("`c.from_ptr` hands C the address"), "{warns:#?}");
-    assert!(warns[1].contains("`transmute` of a managed reference"), "{warns:#?}");
+    assert!(
+        warns[0].contains("`c.from_ptr` hands C the address"),
+        "{warns:#?}"
+    );
+    assert!(
+        warns[1].contains("`transmute` of a managed reference"),
+        "{warns:#?}"
+    );
 }
 
 #[test]
