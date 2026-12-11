@@ -1364,6 +1364,7 @@ fn resolve_one(session: &mut Session, file: FileId) {
         diagnostics,
         pkg_of,
         lang_items,
+        decls,
         ..
     } = &mut *session;
     // The file's own tree is taken out of the map while it is resolved: a
@@ -1377,6 +1378,7 @@ fn resolve_one(session: &mut Session, file: FileId) {
             defs,
             diags: diagnostics,
             others: asts,
+            decls,
             lang: lang_items,
             tier,
             pkg_of,

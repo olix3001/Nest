@@ -45,9 +45,26 @@ main :: func () {
 }
 ```
 
-When the value is a number, `bool`, `char` or string, the loop variable is a
-constant. A member or variant is an ordinary value — `m.name`, `m.offset`,
-`m.attrs` all work — that the compiler also knows while compiling.
+The loop variable is a constant in each copy. A number, `bool`, `char` or string
+can be an array length or a generic argument; a member or variant is a
+description you can read anywhere a constant goes, including its layout:
+
+```nest
+io :: import <std/io>
+{ type_info } :: import <core/reflect>
+
+Header :: struct { tag: u8, len: u32, flags: u16 }
+
+main :: func () {
+  comptime for m in type_info.<Header>().members {
+    AT :: m.offset            // 0, then 4, then 8
+    io.println(f"{m.name} at {AT}, {m.size} bytes")
+  }
+}
+```
+
+A description is compile-time data, at the top level as well:
+`LEN_AT :: type_info.<Header>().members[1].offset` is the constant `4`.
 
 `break` and `continue` inside the body belong to the enclosing run-time loop,
 if there is one.
@@ -128,14 +145,40 @@ comptime match MODE {
 }
 ```
 
+## Choosing by target
+
+`OS`, `ARCH` and `PROFILE` from `<core/target>` are constants, so any
+`comptime` form can choose by the target being built. Only the matching code is
+compiled, so the other arms may call functions that exist only elsewhere:
+
+```nest
+{ OS } :: import <core/target>
+
+page_size :: func () -> usize {
+  return comptime match OS {
+    .Windows => windows_page_size(),
+    .Linux | .Macos => posix_page_size(),
+    _ => 4096,
+  }
+}
+```
+
+`ARCH` is one of `.X86_64`, `.Aarch64`, …, and `PROFILE` is `.Debug` or
+`.Release`.
+
 ## What the compiler can read
 
-Conditions, ranges and arrays are evaluated from literals, constants (`::`),
-the variables of enclosing `comptime for` loops, arithmetic, comparisons,
-`&&` / `||` / `!`, indexing into an array constant, `.len()` of a string or
-array, variants without a payload, and the `.name` and `.index` of a member or
-variant. A function call or a run-time variable is an error at the `comptime`
-form.
+Conditions, ranges and arrays are evaluated from literals, constants (`::`) —
+your own, a library's, and the target constants above — the variables of
+enclosing `comptime for` loops, arithmetic, comparisons, `&&` / `||` / `!`,
+indexing into an array constant, `.len()` of a string or array, variants without
+a payload, and the `.name` and `.index` of a member or variant.
+
+A `comptime` form decides which code exists before that code is type-checked,
+so it cannot use anything that needs types: a function call (`size_of`, a
+`#const` function) or a member's layout (`m.offset`, `m.size`, `m.attrs`). Those
+are errors at the `comptime` form, and constants everywhere else — read them in
+a `::` constant or in ordinary code. A run-time variable is an error too.
 
 A generic parameter has no value until its function is called with a concrete
 type, so `comptime for m in type_info.<T>().members` with a generic `T` is not

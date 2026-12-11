@@ -126,6 +126,16 @@ pub enum ConstValue {
         name: Symbol,
         payload: Vec<ConstValue>,
     },
+    /// The address of the type's description (§12) — what `Kind.Ptr(*TypeInfo)`
+    /// holds. It points into read-only data the compiler writes, so unlike an
+    /// address a program takes it has something to point at in the compiled
+    /// program (see [`crate::ir::reflect`]). Reading through one while compiling
+    /// builds the description it names.
+    TypeInfo(Ty),
+    /// The address of a read-only copy of `value`, at `ty`: the **comptime
+    /// heap**. It is frozen into the binary when the program refers to it and
+    /// is never written — an attribute's `data` is one.
+    Frozen { value: Box<ConstValue>, ty: Ty },
 }
 
 impl ConstValue {
@@ -160,6 +170,8 @@ impl ConstValue {
                 let inner: Vec<String> = payload.iter().map(|v| v.display()).collect();
                 format!(".{name}({})", inner.join(", "))
             }
+            ConstValue::TypeInfo(ty) => format!("&type_info({ty:?})"),
+            ConstValue::Frozen { value, ty } => format!("&({}: {ty:?})", value.display()),
         }
     }
 }
@@ -618,10 +630,18 @@ impl<'a> ConstEval<'a> {
                     };
                     Self::project(e.id, v, i as usize)
                 }
-                None => Err(ConstError::new(
-                    e.id,
-                    "reading through a pointer has no compile-time value",
-                )),
+                // A pointer into the comptime heap is the one pointer with
+                // something behind it while compiling: `Kind.Ptr(p)`'s `p.*` is
+                // the description `p` names.
+                None => match self.expr(base) {
+                    Ok(_) if self.unwinding() => Ok(ConstValue::Void),
+                    Ok(ConstValue::TypeInfo(ty)) => Ok(self.describer().info(&ty)),
+                    Ok(ConstValue::Frozen { value, .. }) => Ok(*value),
+                    _ => Err(ConstError::new(
+                        e.id,
+                        "reading through a pointer has no compile-time value",
+                    )),
+                },
             },
             ExprKind::DynCast { .. } => Err(ConstError::new(
                 e.id,
@@ -1348,10 +1368,38 @@ impl<'a> ConstEval<'a> {
                 };
                 Ok(ConstValue::Int(n.into()))
             }
+            // The description of a type is a value like any other (§12), and
+            // it is the value the running program would read out of read-only
+            // data — the one builder in [`super::reflect`] makes both. This is
+            // what lets a `comptime for m in type_info.<S>().members` bind `m`
+            // as a constant: `m.offset` and `m.size` are numbers here.
+            "type_info" | "type_id" => {
+                let ty = self.type_argument(e.id).ok_or_else(|| {
+                    ConstError::new(e.id, format!("`${name}` needs a type argument"))
+                })?;
+                if ty.mentions_error() {
+                    return Err(ConstError::already_reported(
+                        e.id,
+                        format!("`${name}` was given a type that is already in error"),
+                    ));
+                }
+                Ok(match name.as_str() {
+                    "type_id" => super::reflect::type_id(self.defs, &ty),
+                    _ => self.describer().info(&ty),
+                })
+            }
             other => Err(ConstError::new(
                 e.id,
                 format!("`${other}` has no compile-time value in this subset"),
             )),
+        }
+    }
+
+    fn describer(&self) -> super::reflect::Describer<'_> {
+        super::reflect::Describer {
+            defs: self.defs,
+            linked: self.linked,
+            layouts: self.layouts,
         }
     }
 

@@ -1179,6 +1179,13 @@ fn a_program_links_and_runs() {
             8,
         ),
     ] {
+        links_and_runs(src, status);
+    }
+}
+
+/// Compile `src` as `main` with `std`, link it and run it, expecting `status`.
+fn links_and_runs(src: &str, status: i32) {
+    {
         let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
         // The host's target, which the program is linked and run on: `std`
         // declares what it calls per target (`std/os/libc.nest`).
@@ -1226,6 +1233,91 @@ fn a_program_links_and_runs() {
 
         let ran = std::process::Command::new(&exe).status().expect("it runs");
         assert_eq!(ran.code(), Some(status), "{src:?} exited {ran}");
+    }
+}
+
+/// **Reflection data is compile-time data.** The variable of a `comptime for`
+/// over members is a constant, so its offset and size are numbers in a `::`
+/// constant, and the description it reads at run time — attributes included,
+/// whose values live in the comptime heap — is the one the evaluator built.
+#[test]
+fn reflection_data_is_known_while_compiling() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    for (src, status) in [
+        // Offset plus size, per member: `a` 0 + 1, `b` 8 + 8, `c` 16 + 1 = 34;
+        // and the same description read by two top-level constants.
+        (
+            "{ type_info } :: import <core/reflect>
+             S :: struct { a: u8, b: i64, c: bool }
+             OFF :: type_info.<S>().members[1].offset
+             SIZE :: type_info.<S>().size
+             main :: func () -> i32 {
+              let mut t: usize := 0
+              comptime for m in type_info.<S>().members {
+                AT :: m.offset
+                t = t + AT + m.size
+              }
+              if OFF != 8 { return 1 }
+              if SIZE != 24 { return 2 }
+              return cast.<i32>(t)
+             }
+",
+            34,
+        ),
+        // A member's attributes, read at run time out of the constant the loop
+        // variable is: the value behind `data` is frozen read-only data. The
+        // kind of a pointer member points at its target's description.
+        (
+            "r :: import <core/reflect>
+             @attribute Json :: struct { rename: str, skip: bool }
+             Node :: struct {
+              @Json(rename: \"value\", skip: false) v: i32,
+              next: *Node,
+             }
+             main :: func () -> i32 {
+              let mut t: i32 := 0
+              comptime for m in r.type_info.<Node>().members {
+                comptime if m.name == \"v\" {
+                  let j: Json := r.attr_of.<Json>(m.attrs).!
+                  if j.rename != \"value\" { return 1 }
+                  t = t + 1
+                } else {
+                  m.kind.match {
+                    .Ptr(p) => { if p.name != \"Node\" { return 2 }; t = t + 10 },
+                    _ => { return 3 },
+                  }
+                }
+              }
+              return t
+             }
+",
+            11,
+        ),
+        // The target is a constant too: only this host's arm is compiled, and
+        // the others name functions that exist nowhere.
+        (
+            "{ OS } :: import <core/target>
+             main :: func () -> i32 {
+              return comptime match OS {
+                .Linux => 1,
+                .Macos => 2,
+                .Windows => 3,
+                _ => nowhere(),
+              }
+             }
+",
+            if cfg!(windows) {
+                3
+            } else if cfg!(target_os = "macos") {
+                2
+            } else {
+                1
+            },
+        ),
+    ] {
+        links_and_runs(src, status);
     }
 }
 

@@ -35,6 +35,12 @@ support reflection and will not be walked back:
   and the `size_of` / `align_of` intrinsics already expose the scalar parts.
 - **Types are compile-time values**, passable to generics and bindable with `::`,
   which is the substrate a reflection API will build on.
+- **A description is a compile-time value**: `type_info.<T>()` of a concrete `T`
+  (`core/reflect`) is a constant, usable in a `::` binding
+  (`OFF :: type_info.<Header>().members[1].offset`) and as the variable of a
+  `comptime for` (§6.14). The data it points at — the description behind
+  `Kind.Ptr(*TypeInfo)`, an attribute's `data` — is read-only data in the
+  binary, the same value at compile time and at run time.
 
 ## 12.3 Open questions (not yet decided)
 

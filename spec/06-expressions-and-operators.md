@@ -848,13 +848,12 @@ sum_ints :: func (p: Point) -> i64 {
 
 `comptime for pattern in sequence block` **unrolls**: the body is repeated once
 per value of the sequence, in order, and each copy is type-checked on its own.
-The loop variable is bound in each copy:
-
-- to a **constant** when the value is an integer, `bool`, `char` or string — so
-  it may appear wherever a constant may, such as an array length
-  (`let a: [i]u8 := .{ 0; i }`) or another `comptime` form;
-- to an immutable local holding the element otherwise (a `Member`, a `Variant`,
-  an element of an array of structs).
+The loop variable is bound in each copy to a **constant**, so it may appear
+wherever a constant may: an integer, `bool`, `char` or string in an array length
+(`let a: [i]u8 := .{ 0; i }`) or another `comptime` form, and a `Member`, a
+`Variant` or an array element in a `::` constant or any expression. Reflection
+data is compile-time data (§12): `AT :: m.offset` inside the body is the
+member's offset, a constant like any other.
 
 The sequence is one of:
 
@@ -886,12 +885,23 @@ form, and its type is that branch's type.
 ### What a `comptime` form can read
 
 Conditions, scrutinees and sequences are evaluated from: literals; constants
-(`::` bindings), including the variables of enclosing `comptime for` loops;
-arithmetic, bitwise, comparison and logical operators (`&&` and `||`
-short-circuit); array literals and indexing into them; `.len()` of a string or
-array; payload-less enum variants; and a `Member`'s or `Variant`'s `.name` and
-`.index`. Anything else — a function call, a run-time variable, a `size_of` — is
-an error at the form.
+(`::` bindings), including those of precompiled libraries and the variables of
+enclosing `comptime for` loops; arithmetic, bitwise, comparison and logical
+operators (`&&` and `||` short-circuit); array literals and indexing into them;
+`.len()` of a string or array; payload-less enum variants; and a `Member`'s or
+`Variant`'s `.name` and `.index`.
+
+The build is readable this way through `core`'s target constants: `OS`, `ARCH`
+and `PROFILE` (from `<core/target>`) are constants of the enums `Os`, `Arch` and
+`Profile`, so `comptime match OS { .Windows => …, _ => … }` compiles only the arm
+for the target being built.
+
+A `comptime` form is decided before the program is typed, so what needs types is
+not available to it: a function call (including `size_of` and a `#const`
+function) and the layout half of a description (`m.offset`, `m.size`, `m.kind`,
+`m.attrs`, `type_info.<T>().size`) are errors at the form, as are run-time
+variables. All of them are constants elsewhere — in a `::` binding, for
+instance.
 
 A generic parameter has no value until its function is instantiated, so a
 `comptime` form that depends on one is an error for now.

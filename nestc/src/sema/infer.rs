@@ -9427,6 +9427,16 @@ impl Inferer<'_> {
             NodeKind::AssocConst {
                 default: Some(v), ..
             } => self.const_operand(file, v, what, depth + 1),
+            // A variant with no payload — `OS: Os :: .Linux`. It folds so that
+            // a library records it, and a `comptime` form in another package
+            // can choose by it.
+            NodeKind::VariantLit {
+                name,
+                args: crate::parser::ast::VariantArgs::None,
+            } => Some(ConstValue::Variant {
+                name,
+                payload: Vec::new(),
+            }),
             NodeKind::Unary { op, operand } => {
                 let v = self.const_operand(file, operand, what, depth + 1)?;
                 match crate::ir::const_eval::unary_op(op, &v) {

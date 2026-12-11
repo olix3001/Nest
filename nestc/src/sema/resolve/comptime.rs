@@ -23,18 +23,26 @@
 //! [`Parser::reparse_for`]): every stage stamps defs onto the nodes it walks,
 //! so a copy of a *tree* would share its bindings, and the tokens are the one
 //! copy of a body that shares nothing. Each copy becomes a block binding the
-//! loop variable — to a `#comptime` constant where the value is a scalar, so
-//! the body may use it in a type, and to a `let` of the element otherwise —
-//! followed by the body. The local items of each copy are collected then (see
-//! [`collect_fragment`]), since collection never looked inside the form.
+//! loop variable to a `#comptime` constant — its literal where the value is a
+//! scalar, the element of the iterable otherwise — followed by the body. Being
+//! a constant is what lets the body use it where only a constant will do: a
+//! scalar in a type, and a member's description in a `::` constant, where the
+//! const evaluator reads `m.offset` out of the description it builds for
+//! `type_info` (`ir::reflect`). The local items of each copy are collected then
+//! (see [`collect_fragment`]), since collection never looked inside the form.
 //!
 //! # Limits
 //!
-//! The evaluator reads literals, constants (in any file already resolved),
-//! arithmetic, comparisons and logic, array literals, and
-//! `type_info.<T>().members` / `.variants` of a **named** struct or enum. A
-//! generic parameter's members are not known until the function is
-//! instantiated, and are refused rather than guessed.
+//! The evaluator reads literals, constants — in any file already resolved, and
+//! those a precompiled library recorded, `core`'s `OS`, `ARCH` and `PROFILE`
+//! among them — arithmetic, comparisons and logic, array literals, and
+//! `type_info.<T>().members` / `.variants` of a **named** struct or enum,
+//! library ones included. What needs types is out of its reach: a call
+//! (`size_of`, a `#const` function) and the layout half of a description
+//! (`m.offset`) are answered by the const evaluator, which runs on typed code,
+//! and this decides which code exists before any is typed. Those are refused
+//! with that reason. A generic parameter's members are not known until the
+//! function is instantiated, and are refused rather than guessed.
 
 use num_bigint::BigInt;
 
@@ -44,6 +52,9 @@ use crate::common::span::Span;
 use super::super::def::DirectiveArg;
 use crate::parser::ast::{BinOp, CompositeBody, Comptime, Lit, MemberSelect, RangeKind, StructKind, UnOp};
 use crate::parser::parse::Parser;
+use crate::ir::const_eval::ConstValue;
+use crate::sema::decl::{ConstTy, Decl};
+use crate::sema::ty::Ty;
 
 /// A value known while the program is compiled, as this stage reads it.
 #[derive(Debug, Clone, PartialEq)]
@@ -222,48 +233,41 @@ impl Resolver<'_> {
             // The `for` node of the copy is only the wrapper its parts came in.
             self.ast.node_mut(fresh).kind = empty();
             self.ct_binds.insert(pattern, value.clone());
-            let bind = match value.literal() {
-                // A scalar is a `#comptime` constant, so the body may use it
-                // where only a constant will do — an array length, a generic
-                // argument, another `comptime` form.
+            // The variable is a `#comptime` constant, so the body may use it
+            // where only a constant will do — an array length, a generic
+            // argument, a `::` constant, another `comptime` form.
+            let rhs = match value.literal() {
+                // A scalar is written as its literal.
                 Some(lit) => {
                     self.discard(it);
-                    let rhs = self.alloc(span, NodeKind::Lit(lit));
-                    let bind = self.alloc(span, NodeKind::ConstBind { pattern, rhs });
-                    let directive = self.alloc(
-                        span,
-                        NodeKind::Directive {
-                            name: Symbol::new("comptime"),
-                            args: Vec::new(),
-                        },
-                    );
-                    self.alloc(
-                        span,
-                        NodeKind::Decl {
-                            attrs: Vec::new(),
-                            directives: vec![directive],
-                            item: bind,
-                        },
-                    )
+                    self.alloc(span, NodeKind::Lit(lit))
                 }
                 // Anything else is the element itself, read out of the
-                // iterable the copy was parsed with: a member's description is
-                // an ordinary value (§12), and its name is what `v.[m]` needs,
-                // which is in `ct_binds` either way.
+                // iterable the copy was parsed with. A member's description is
+                // a value the const evaluator builds (§12), so `m.offset` is a
+                // number while compiling, and its name — what `v.[m]` needs —
+                // is in `ct_binds` either way.
                 None => {
                     let index = self.alloc(span, NodeKind::Lit(Lit::Int(BigInt::from(i))));
-                    let value = self.alloc(span, NodeKind::Index { base: it, index });
-                    self.alloc(
-                        span,
-                        NodeKind::LocalDecl {
-                            is_const: false,
-                            pattern,
-                            ty: None,
-                            value,
-                        },
-                    )
+                    self.alloc(span, NodeKind::Index { base: it, index })
                 }
             };
+            let bind = self.alloc(span, NodeKind::ConstBind { pattern, rhs });
+            let directive = self.alloc(
+                span,
+                NodeKind::Directive {
+                    name: Symbol::new("comptime"),
+                    args: Vec::new(),
+                },
+            );
+            let bind = self.alloc(
+                span,
+                NodeKind::Decl {
+                    attrs: Vec::new(),
+                    directives: vec![directive],
+                    item: bind,
+                },
+            );
             copies.push(self.alloc(
                 span,
                 NodeKind::Block {
@@ -556,6 +560,17 @@ impl Resolver<'_> {
                         CtValue::Member { index, .. } | CtValue::VariantInfo { index, .. },
                         "index",
                     ) => CtValue::Int(BigInt::from(index)),
+                    // The rest of a description is a constant too, but one
+                    // that needs the types laid out, which is later than the
+                    // program's shape is decided.
+                    (CtValue::Member { .. } | CtValue::VariantInfo { .. }, field) => {
+                        return Err(format!(
+                            "`.{field}` of a member is known only once types are laid out, \
+                             after `comptime` forms are expanded: a `comptime` form reads a \
+                             member's `name` and `index`, and `m.{field}` is a constant \
+                             everywhere else"
+                        ));
+                    }
                     _ => return Err(NOT_COMPTIME.into()),
                 }
             }
@@ -579,8 +594,9 @@ impl Resolver<'_> {
                         _ => Err(NOT_COMPTIME.into()),
                     };
                 }
-                return Err(NOT_COMPTIME.into());
+                return Err(CALL.into());
             }
+            NodeKind::Call { .. } => return Err(CALL.into()),
             NodeKind::Block {
                 stmts,
                 tail: Some(t),
@@ -604,11 +620,32 @@ impl Resolver<'_> {
         if matches!(def.kind, DefKind::TypeParam | DefKind::ConstParam) {
             return Err(GENERIC.into());
         }
-        let (Some(file), Some(node)) = (def.file, def.node) else {
-            return Err(NOT_COMPTIME.into());
+        // A constant of a precompiled library has no tree here; its value is
+        // what the library recorded when it was compiled, if it folded then.
+        let library = || -> Option<CtValue> {
+            let (value, ty) = match self.decls.get(&d)? {
+                Decl::Const(c) => (
+                    c.value.as_ref()?,
+                    match &c.ty {
+                        ConstTy::Settled(t) => Some(t),
+                        _ => None,
+                    },
+                ),
+                Decl::Assoc(a) => (a.value.as_ref()?, a.ty.as_ref()),
+                _ => return None,
+            };
+            // A struct constant is a list of values too; only an array's
+            // type says it is a sequence.
+            if matches!(value, ConstValue::Aggregate(_))
+                && !matches!(ty, Some(Ty::Array { .. } | Ty::Slice { .. }))
+            {
+                return None;
+            }
+            from_const(value)
         };
-        let Some(ast) = self.tree(file) else {
-            return Err(NOT_COMPTIME.into());
+        let tree = def.file.zip(def.node).and_then(|(f, n)| Some((f, n, self.tree(f)?)));
+        let Some((file, node, ast)) = tree else {
+            return library().ok_or_else(|| NOT_COMPTIME.to_string());
         };
         if let Some(v) = self.ct_binds.get(&node) {
             return Ok(v.clone());
@@ -649,6 +686,11 @@ impl Resolver<'_> {
         if def.kind == DefKind::TypeParam {
             return Err(GENERIC.into());
         }
+        if matches!(field.as_str(), "members" | "variants")
+            && def.file.is_some_and(|f| self.tree(f).is_none())
+        {
+            return self.library_list(d, field).map(Some);
+        }
         let decl = def
             .file
             .zip(def.node)
@@ -662,7 +704,7 @@ impl Resolver<'_> {
             .ok_or_else(|| {
                 format!(
                     "the members of `{}` are not readable here: it is not a struct or enum \
-                     declared in this package",
+                     declared by name",
                     def.name
                 )
             })?;
@@ -694,19 +736,58 @@ impl Resolver<'_> {
             ("members" | "variants", _) => Vec::new(),
             _ => return Ok(None),
         };
-        let member = field.as_str() == "members";
-        Ok(Some(CtValue::Array(
-            names
-                .into_iter()
-                .enumerate()
-                .map(|(index, name)| match member {
-                    true => CtValue::Member { name, index },
-                    false => CtValue::VariantInfo { name, index },
-                })
-                .collect(),
-        )))
+        Ok(Some(described(field, names)))
     }
 
+    /// `.members` or `.variants` of a type a precompiled library declares,
+    /// read from what the library recorded rather than from a tree.
+    ///
+    /// A struct's member names are in its declaration record. An enum's
+    /// variants are its `Variant` defs, which a library keeps in the order
+    /// they were collected — declaration order — and loading only shifts.
+    fn library_list(&self, d: DefId, field: &Symbol) -> Eval {
+        let def = self.defs.get(d);
+        let names: Vec<Symbol> = match (field.as_str(), def.kind) {
+            ("members", DefKind::Struct) => match self.decls.get(&d) {
+                Some(Decl::Type(t)) if !t.tuple.is_empty() => (0..t.tuple.len())
+                    .map(|i| Symbol::new(&i.to_string()))
+                    .collect(),
+                Some(Decl::Type(t)) => t.fields.clone(),
+                _ => return Err(NOT_COMPTIME.into()),
+            },
+            ("variants", DefKind::Enum) => {
+                let mut vs: Vec<DefId> = def
+                    .ns
+                    .members
+                    .values()
+                    .copied()
+                    .filter(|&v| self.defs.get(v).kind == DefKind::Variant)
+                    .collect();
+                vs.sort();
+                vs.into_iter().map(|v| self.defs.get(v).name.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(described(field, names))
+    }
+}
+
+/// `type_info.<T>().members` or `.variants`, from the names in order.
+fn described(field: &Symbol, names: Vec<Symbol>) -> CtValue {
+    let member = field.as_str() == "members";
+    CtValue::Array(
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| match member {
+                true => CtValue::Member { name, index },
+                false => CtValue::VariantInfo { name, index },
+            })
+            .collect(),
+    )
+}
+
+impl Resolver<'_> {
     /// Whether `f` names `core.reflect`'s `type_info`, found by its intrinsic
     /// tag rather than its name.
     fn is_type_info(&self, ast: &Ast, f: NodeId) -> bool {
@@ -743,6 +824,14 @@ impl Resolver<'_> {
 const NOT_COMPTIME: &str = "this is not a value known while compiling: a `comptime` form reads \
      literals, constants, arithmetic, comparisons, arrays and `type_info.<T>().members`";
 
+/// Why a call has no value here, `size_of` and `#const` functions included:
+/// they are answered by the const evaluator, which runs on typed code, and a
+/// `comptime` form decides which code exists before anything is typed.
+const CALL: &str = "a call has no value in a `comptime` condition or sequence yet: \
+     `size_of`, `type_info.<T>().size` and `#const` functions are evaluated once the program \
+     is typed, which is after `comptime` forms are expanded; their results are constants \
+     everywhere else";
+
 const GENERIC: &str = "a generic parameter has no value until its function is instantiated; \
      a `comptime` form over one is not supported yet";
 
@@ -759,6 +848,24 @@ fn lit_value(lit: &Lit) -> Option<CtValue> {
         Lit::Bool(b) => CtValue::Bool(*b),
         Lit::Char(c) => CtValue::Char(*c),
         Lit::Str(s) => CtValue::Str(s.clone()),
+        _ => return None,
+    })
+}
+
+/// A value a library recorded for one of its constants, as this stage reads
+/// it. A float, or anything holding one, has no `comptime` meaning yet.
+fn from_const(v: &ConstValue) -> Option<CtValue> {
+    Some(match v {
+        ConstValue::Int(n) => CtValue::Int(n.clone()),
+        ConstValue::Bool(b) => CtValue::Bool(*b),
+        ConstValue::Char(c) => CtValue::Char(*c),
+        ConstValue::Str(s) => CtValue::Str(s.clone()),
+        ConstValue::Variant { name, payload } if payload.is_empty() => {
+            CtValue::Variant(name.clone())
+        }
+        ConstValue::Aggregate(items) => {
+            CtValue::Array(items.iter().map(from_const).collect::<Option<_>>()?)
+        }
         _ => return None,
     })
 }

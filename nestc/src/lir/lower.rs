@@ -1446,6 +1446,20 @@ impl Cx<'_> {
                     payload: parts,
                 }
             }
+            // The comptime heap (see [`crate::ir::reflect`]): a description is
+            // one global per type, claimed before it is filled so that one
+            // reaching itself gets the address, and a frozen value is a global
+            // of its own, shared by every reference to an equal one.
+            ConstValue::TypeInfo(t) => match self.type_info_global(t) {
+                Some(g) => Constant::Global(g),
+                None => Constant::Undef,
+            },
+            ConstValue::Frozen { value, ty: at } => {
+                let init = self.const_data(value, at);
+                let lty = self.lir(at);
+                let key = format!("frozen:{}:{}", self.key(at), value.display());
+                Constant::Global(self.data_global("frozen", lty, init, key))
+            }
         }
     }
 
@@ -1533,77 +1547,23 @@ impl Cx<'_> {
         })
     }
 
-    /// The identity of `ty`, as `core`'s `TypeId`.
-    ///
-    /// A hash of [`crate::ir::mono::type_key`] — the same whole-program string
-    /// every symbol in the binary is mangled from, which is what makes this
-    /// stable across units: two of them agree because they agree on the
-    /// mangling. The key keeps `distinct` and mutability where [`Cx::strip`]
-    /// erases both, so `usize` and `u64` have different identities, which is
-    /// the answer a checked read wants.
+    /// The identity of `ty`, as `core`'s `TypeId` (see [`crate::ir::reflect::type_id`]).
     fn type_id_const(&self, ty: &Ty) -> Constant {
-        let key = crate::ir::mono::type_key(self.defs, ty);
-        // One `u128`, which is what `core`'s `TypeId` is: the language has
-        // arbitrary integer widths, so there is no half to split this into.
-        Constant::Int(num_bigint::BigInt::from(fnv1a_128(key.as_bytes())))
-    }
-
-    /// Which variant of `core`'s `Kind` enum `ty` is, with the description of
-    /// the type it is made of where it is made of one.
-    ///
-    /// A `distinct` is asked about before `strip` erases it: it is the one kind
-    /// whose answer is about the declaration rather than the representation.
-    fn kind_const(&mut self, ty: &Ty) -> Constant {
-        let Some(kind_ty) = self.lang_nominal("reflect_kind") else {
-            return Constant::Undef;
-        };
-        let repr = match ty {
-            Ty::Nominal { def, .. }
-                if matches!(
-                    self.linked.ty(*def).map(|t| &t.kind),
-                    Some(TypeDefKind::Distinct { .. })
-                ) =>
-            {
-                self.layouts
-                    .member_types(ty)
-                    .and_then(|ms| ms.into_iter().next())
-                    .map(|(_, t)| t)
-            }
-            _ => None,
-        };
-        let (name, payload) = match (repr, ty) {
-            (Some(inner), _) => ("Distinct", self.info_ptr(&inner).into_iter().collect()),
-            (None, Ty::Ptr { inner, .. }) => ("Ptr", self.info_ptr(inner).into_iter().collect()),
-            (None, Ty::Slice { inner, .. }) => {
-                ("Slice", self.info_ptr(inner).into_iter().collect())
-            }
-            (None, Ty::Array { len, inner, .. }) => {
-                let n = len.value().unwrap_or(0) as i128;
-                let mut parts = vec![Constant::Int(n.into())];
-                parts.extend(self.info_ptr(inner));
-                ("Array", parts)
-            }
-            (None, _) => (kind_name(self, ty), Vec::new()),
-        };
-        let name = Symbol::new(name);
-        let (tag, _) = self.variant_info(&kind_ty, &name);
-        Constant::Variant { tag, name, payload }
-    }
-
-    /// The address of `ty`'s description, as a `*TypeInfo` constant.
-    fn info_ptr(&mut self, ty: &Ty) -> Option<Constant> {
-        self.type_info_global(ty).map(Constant::Global)
+        match crate::ir::reflect::type_id(self.defs, ty) {
+            ConstValue::Int(n) => Constant::Int(n),
+            _ => Constant::Undef,
+        }
     }
 
     /// The global holding the description of `ty`, built once per type.
     ///
     /// It is read-only data and the call to `type_info.<T>()` is a copy of it:
     /// `T` is concrete after monomorphization, so there is nothing left to
-    /// compute at run time.
+    /// compute at run time. What it holds is [`crate::ir::reflect`]'s value —
+    /// the same one the const evaluator reads — written out as any constant is.
     fn type_info_global(&mut self, ty: &Ty) -> Option<GlobalId> {
         let key = crate::ir::mono::type_key(self.defs, ty);
         let info_ty = self.lang_nominal("reflect_info")?;
-        let member_ty = self.lang_nominal("reflect_member")?;
         // A description can reach itself — `Node { next: *Node }` — so the
         // global is claimed before its contents are built, and a second request
         // for the same type on the way down is handed the address.
@@ -1613,319 +1573,15 @@ impl Cx<'_> {
         }
         let info_lty = self.lir(&info_ty);
         let slot = self.data_global("type_info", info_lty, Constant::Undef, info_key);
-        let text = Ty::Slice {
-            mutable: false,
-            inner: Box::new(Ty::u8()),
-        };
-
-        // One `Member` per member, in declaration order — the order every
-        // `Projection::Field` index is already counted in.
-        let members = match ty {
-            // A tuple's positions are members named `0`, `1`, … (§3.3), and
-            // `fields` below already lays them out.
-            Ty::Tuple(elems) => elems
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (Symbol::new(&i.to_string()), e.clone()))
-                .collect(),
-            // A `distinct` has a member in its layout and none in its
-            // description: it *is* its representation, not a wrapper round it.
-            Ty::Nominal { def, .. }
-                if matches!(
-                    self.linked.ty(*def).map(|t| &t.kind),
-                    Some(TypeDefKind::Struct { .. })
-                ) =>
-            {
-                self.layouts.member_types(ty).unwrap_or_default()
-            }
-            _ => Vec::new(),
-        };
-        let offsets = match self.layouts.fields(ty) {
-            Some(Ok(f)) => f.offsets,
-            _ => Vec::new(),
-        };
-        // A member's own def, so the attributes a program wrote on it can be
-        // found: `member_types` gives names and types, and the def table is
-        // what carries everything else about a declaration.
-        let defs_of: Vec<Option<DefId>> = match ty {
-            Ty::Nominal { def, .. } => match self.linked.ty(*def).map(|t| &t.kind) {
-                Some(TypeDefKind::Struct { members }) => members.iter().map(|m| m.def).collect(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-        let mut parts: Vec<Constant> = Vec::new();
-        for (i, (name, mty)) in members.iter().enumerate() {
-            let offset = *offsets.get(i).unwrap_or(&0);
-            let def = defs_of.get(i).copied().flatten();
-            parts.push(self.member_const(name, mty, offset, def, &key, i));
+        let value = crate::ir::reflect::Describer {
+            defs: self.defs,
+            linked: self.linked,
+            layouts: self.layouts,
         }
-        let count = parts.len() as u64;
-        let member_lty = self.lir(&member_ty);
-        let array = LirTy::Array {
-            len: count,
-            elem: Box::new(member_lty),
-        };
-        let table = self.data_global(
-            "members",
-            array,
-            Constant::Aggregate(parts),
-            format!("reflect.members:{key}"),
-        );
-
-        let layout = self
-            .layouts
-            .of(ty)
-            .unwrap_or(crate::ir::layout::Layout::ZERO);
-        let name_const = self.text_data(ty.display(self.defs).as_bytes(), &text);
-        let own = match ty {
-            Ty::Nominal { def, .. } => Some(*def),
-            _ => None,
-        };
-        let own_attrs = self.attrs_const(own, &key, usize::MAX);
-        let variants = self.variants_const(ty, &key);
-        let info = Constant::Aggregate(vec![
-            name_const,
-            Constant::Int((layout.size as i128).into()),
-            Constant::Int((layout.align as i128).into()),
-            self.kind_const(ty),
-            self.type_id_const(ty),
-            // A slice is `{ ptr, len }` (§7b), and the pointer is the table.
-            Constant::Aggregate(vec![
-                Constant::Global(table),
-                Constant::Int((count as i128).into()),
-            ]),
-            variants,
-            own_attrs,
-        ]);
+        .info(ty);
+        let info = self.const_data(&value, &info_ty);
         self.globals[slot.0 as usize].init = Some(info);
         Some(slot)
-    }
-
-    /// One `Member` descriptor, as a constant.
-    ///
-    /// `index` is both the member's position and what keys the globals its
-    /// attributes go to, which is why a variant's payload members count across
-    /// the whole enum: two descriptors with the same index would share one
-    /// attribute table.
-    fn member_const(
-        &mut self,
-        name: &Symbol,
-        ty: &Ty,
-        offset: u64,
-        def: Option<DefId>,
-        key: &str,
-        index: usize,
-    ) -> Constant {
-        let text = Ty::Slice {
-            mutable: false,
-            inner: Box::new(Ty::u8()),
-        };
-        let size = self.layouts.of(ty).map(|l| l.size).unwrap_or(0);
-        let name_const = self.text_data(name.as_str().as_bytes(), &text);
-        let attrs = self.attrs_const(def, key, index);
-        Constant::Aggregate(vec![
-            name_const,
-            Constant::Int((offset as i128).into()),
-            Constant::Int((size as i128).into()),
-            self.kind_const(ty),
-            self.type_id_const(ty),
-            attrs,
-            Constant::Int((index as i128).into()),
-        ])
-    }
-
-    /// The `[]Variant` slice of `ty`'s description — empty for everything that
-    /// is not an enum.
-    ///
-    /// A variant's payload members are described the way a struct's members
-    /// are, with the two differences that let the same two intrinsics take one
-    /// without knowing where it came from: the `offset` is from the start of
-    /// the **value** — where the payload begins, plus where the member sits
-    /// inside it — and the `index` counts across every variant of the enum,
-    /// which is the order [`crate::ir::mono::member_types`] builds the
-    /// `member_dyn` table in.
-    fn variants_const(&mut self, ty: &Ty, key: &str) -> Constant {
-        let (Some(variant_ty), Some(member_ty)) = (
-            self.lang_nominal("reflect_variant"),
-            self.lang_nominal("reflect_member"),
-        ) else {
-            return Constant::Aggregate(vec![Constant::Undef, Constant::Int(0.into())]);
-        };
-        // The names and shapes first, owned: building a descriptor needs `self`
-        // and the type table is what they were read from.
-        let shape: Vec<(Symbol, bool, Vec<Option<DefId>>, i128)> = match ty {
-            Ty::Nominal { def, .. } => match self.linked.ty(*def).map(|t| &t.kind) {
-                Some(TypeDefKind::Enum { variants }) => variants
-                    .iter()
-                    .map(|v| {
-                        (
-                            v.name.clone(),
-                            v.tuple,
-                            v.members.iter().map(|m| m.def).collect(),
-                            v.tag,
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-        let enum_layout = match self.layouts.enum_layout(ty) {
-            Some(Ok(l)) => Some(l),
-            _ => None,
-        };
-        let text = Ty::Slice {
-            mutable: false,
-            inner: Box::new(Ty::u8()),
-        };
-        let member_lty = self.lir(&member_ty);
-        let mut parts: Vec<Constant> = Vec::new();
-        let mut flat = 0usize;
-        for (i, (name, tuple, defs_of, tag)) in shape.iter().enumerate() {
-            let members = self.layouts.variant_member_types(ty, i).unwrap_or_default();
-            let offsets = enum_layout
-                .as_ref()
-                .and_then(|l| l.variants.get(i))
-                .map(|f| f.offsets.clone())
-                .unwrap_or_default();
-            let payload_at = enum_layout.as_ref().map(|l| l.payload_at).unwrap_or(0);
-            let mut payload: Vec<Constant> = Vec::new();
-            for (j, (mname, mty)) in members.iter().enumerate() {
-                let offset = payload_at + *offsets.get(j).unwrap_or(&0);
-                let def = defs_of.get(j).copied().flatten();
-                payload.push(self.member_const(mname, mty, offset, def, key, flat));
-                flat += 1;
-            }
-            let n = payload.len() as u64;
-            let table = self.data_global(
-                "payload",
-                LirTy::Array {
-                    len: n,
-                    elem: Box::new(member_lty.clone()),
-                },
-                Constant::Aggregate(payload),
-                format!("reflect.payload:{key}:{i}"),
-            );
-            let name_const = self.text_data(name.as_str().as_bytes(), &text);
-            // `tag` is what a value of the variant stores and `index` is where it
-            // sits in this table — the two `core`'s `Variant` has always kept
-            // apart, and which an explicit discriminant now separates (§3.3). A
-            // negative tag arrives here as its two's-complement bit pattern,
-            // because `Variant.tag` is a `u64`.
-            parts.push(Constant::Aggregate(vec![
-                name_const,
-                Constant::Int(tag_as_u64(*tag).into()),
-                Constant::Aggregate(vec![
-                    Constant::Global(table),
-                    Constant::Int((n as i128).into()),
-                ]),
-                Constant::Bool(*tuple),
-                Constant::Int((i as i128).into()),
-            ]));
-        }
-        let n = parts.len() as u64;
-        let variant_lty = self.lir(&variant_ty);
-        let table = self.data_global(
-            "variants",
-            LirTy::Array {
-                len: n,
-                elem: Box::new(variant_lty),
-            },
-            Constant::Aggregate(parts),
-            format!("reflect.variants:{key}"),
-        );
-        Constant::Aggregate(vec![
-            Constant::Global(table),
-            Constant::Int((n as i128).into()),
-        ])
-    }
-
-    /// The `[]Attr` slice for the attributes written on `def`, as a constant.
-    ///
-    /// Each value goes to a global of its own — read-only data, like every
-    /// other constant here — and the descriptor holds its address beside the
-    /// identity that says how to read it. `where` distinguishes one member's
-    /// table from another's in the global's key.
-    fn attrs_const(&mut self, def: Option<DefId>, key: &str, where_: usize) -> Constant {
-        // A slice with no elements still needs a *pointer*: a backend builds a
-        // global's initializer with no builder to hand, so an integer where an
-        // address belongs has nowhere to be converted. The empty table is a
-        // `[0]Attr` global, exactly as a zero-length string is a `[0]u8` one.
-        let Some(attr_ty) = self.lang_nominal("reflect_attr") else {
-            return Constant::Aggregate(vec![Constant::Undef, Constant::Int(0.into())]);
-        };
-        let written = match def {
-            Some(d) => self.defs.get(d).attrs.clone(),
-            None => Vec::new(),
-        };
-        let text = Ty::Slice {
-            mutable: false,
-            inner: Box::new(Ty::u8()),
-        };
-        let mut parts: Vec<Constant> = Vec::new();
-        for a in &written {
-            let ty = Ty::Nominal {
-                def: a.def,
-                args: Vec::new(),
-            };
-            // The arguments, put in the struct's *declaration* order — which is
-            // the order the layout engine reports members in, and the one thing
-            // name resolution could not know.
-            let names: Vec<Symbol> = self
-                .layouts
-                .member_types(&ty)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(n, _)| n)
-                .collect();
-            let mut ordered: Vec<ConstValue> = Vec::new();
-            for (i, n) in names.iter().enumerate() {
-                let found = a
-                    .args
-                    .iter()
-                    .find(|(an, _)| an.as_ref() == Some(n))
-                    .or_else(|| a.args.get(i).filter(|(an, _)| an.is_none()));
-                match found {
-                    Some((_, v)) => ordered.push(v.clone()),
-                    // Resolution checked the count and the names, so this is
-                    // a program that did not type-check; drop the attribute
-                    // rather than emit a half-written value.
-                    None => continue,
-                }
-            }
-            let value = self.const_data(&ConstValue::Aggregate(ordered), &ty);
-            let lty = self.lir(&ty);
-            let g = self.data_global(
-                "attr",
-                lty,
-                value,
-                format!("reflect.attr:{key}:{where_}:{}", parts.len()),
-            );
-            let name = self.defs.get(a.def).name.clone();
-            let name_const = self.text_data(name.as_str().as_bytes(), &text);
-            parts.push(Constant::Aggregate(vec![
-                name_const,
-                self.type_id_const(&ty),
-                Constant::Global(g),
-            ]));
-        }
-        let n = parts.len() as u64;
-        let attr_lty = self.lir(&attr_ty);
-        let array = LirTy::Array {
-            len: n,
-            elem: Box::new(attr_lty),
-        };
-        let table = self.data_global(
-            "attrs",
-            array,
-            Constant::Aggregate(parts),
-            format!("reflect.attrs:{key}:{where_}"),
-        );
-        Constant::Aggregate(vec![
-            Constant::Global(table),
-            Constant::Int((n as i128).into()),
-        ])
     }
 
     fn variant_info(&self, ty: &Ty, name: &Symbol) -> (i128, Vec<Ty>) {
@@ -1950,16 +1606,6 @@ impl Cx<'_> {
         // discriminant on (§3.3): this is what a value of the variant stores.
         (variants[i].tag, tys)
     }
-}
-
-/// A discriminant as `core`'s `Variant.tag` holds it: a `u64`.
-///
-/// A negative discriminant is its two's-complement pattern at 64 bits, which is
-/// the same pattern the tag member holds when it is narrower — an `i8` tag of
-/// `-1` read as a `u64` is `0xffff_ffff_ffff_ffff` either way, so a reflective
-/// comparison against `variant_tag` still finds its variant.
-fn tag_as_u64(tag: i128) -> i128 {
-    (tag as u64) as i128
 }
 
 /// What a function's directives *mean*, decided once (§7).
@@ -4875,6 +4521,10 @@ impl<'a, 'c> Lowerer<'a, 'c> {
                 let g = self.cx.data_global("data", lty, init, key);
                 Rvalue::Use(Operand::Copy(Place::global(g)))
             }
+            // An address into the comptime heap is the address of a global.
+            ConstValue::TypeInfo(_) | ConstValue::Frozen { .. } => {
+                Rvalue::Use(Operand::Const(self.cx.const_data(v, &ty)))
+            }
         }
     }
 
@@ -5797,54 +5447,6 @@ fn unique(taken: &mut std::collections::HashSet<Symbol>, symbol: Symbol) -> Symb
 /// and it is not a type a *machine* has: there is no register, no slot and no
 /// argument for it. So it is erased wherever a value would be held, which is
 /// what keeps `let _7: void` out of a frame.
-/// FNV-1a over 128 bits.
-///
-/// A hash and not a cryptographic one: the input is a type key the compiler
-/// generated, not anything an attacker chose, and what is wanted is that two
-/// different types differ — which 128 bits of any decent mixing gives with a
-/// margin nobody has to argue about. The constants are the published ones.
-fn fnv1a_128(bytes: &[u8]) -> u128 {
-    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-    let mut h = OFFSET;
-    for &b in bytes {
-        h ^= b as u128;
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-/// Which `core` `Kind` variant a type is.
-///
-/// The names are `reflect.nest`'s, in the one place the compiler has to know
-/// them — a variant is chosen by name here exactly as a `Location`'s members
-/// are filled positionally there. `Other` is the tail rather than a panic: a
-/// type this vocabulary does not name should be described as unknown, not
-/// described wrongly.
-fn kind_name(cx: &Cx<'_>, ty: &Ty) -> &'static str {
-    match cx.strip(ty) {
-        Ty::Void => "Void",
-        Ty::Never => "Never",
-        Ty::Bool => "Bool",
-        Ty::Char => "Char",
-        Ty::Int { signed: true, .. } => "Int",
-        Ty::Int { signed: false, .. } => "Uint",
-        Ty::Float(_) => "Float",
-        Ty::Ptr { .. } => "Ptr",
-        Ty::Slice { .. } => "Slice",
-        Ty::Array { .. } => "Array",
-        Ty::Tuple(_) => "Tuple",
-        Ty::Func { .. } => "Func",
-        Ty::Dyn { .. } => "Dyn",
-        Ty::Nominal { def, .. } => match cx.linked.ty(def).map(|t| &t.kind) {
-            Some(TypeDefKind::Enum { .. }) => "Enum",
-            Some(_) => "Struct",
-            None => "Other",
-        },
-        _ => "Other",
-    }
-}
-
 fn is_void(ty: &Ty) -> bool {
     matches!(ty, Ty::Void)
 }

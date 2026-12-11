@@ -503,6 +503,33 @@ main :: func () {
         );
     }
 
+    /// A `comptime` form reads a library's constants and the members and
+    /// variants of its types from what the library recorded, having no tree
+    /// for them. Each surviving copy compiles, and the dead branch — which
+    /// names nothing that exists — is never resolved.
+    #[test]
+    fn a_comptime_form_reads_a_library() {
+        let (session, file) = program(
+            r#"{ type_info } :: import <core/reflect>
+{ SIDES, NAME, Square, Either } :: import <shapes>
+
+main :: func () {
+    let mut n := 0
+    comptime if SIDES == 6 && NAME == "circle" { n = n + 1 } else { n = missing }
+    comptime for m in type_info.<Square>().members {
+        comptime if m.name != "side" { n = missing }
+    }
+    comptime for v in type_info.<Either>().variants {
+        comptime if v.index == 0 && v.name != "left" { n = missing }
+        comptime if v.index == 1 && v.name != "right" { n = missing }
+    }
+}
+"#,
+            &[core(), shapes()],
+        );
+        clean(&session, file);
+    }
+
     /// A constant is an **array length** in another package, folded expression
     /// included: that needs the value, not the type.
     #[test]

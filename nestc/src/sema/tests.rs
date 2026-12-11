@@ -659,6 +659,59 @@ f :: func (s: S, i: usize) -> i32 {
 }
 
 #[test]
+fn a_member_variable_is_a_constant_but_its_layout_comes_later() {
+    // `m` is a `#comptime` constant: its offset is a constant in a `::`
+    // binding. A `comptime if` is decided before types are laid out, so there
+    // it is refused with the reason, as a call is.
+    let src = "{ type_info } :: import <core/reflect>
+{ size_of } :: import <core/mem>
+S :: struct { a: u8, b: i64 }
+f :: func () -> usize {
+  let mut n: usize := 0
+  comptime for m in type_info.<S>().members {
+    AT :: m.offset
+    n = n + AT
+    comptime if m.offset == 0 { n = n + 1 }
+  }
+  comptime if size_of.<S>() > 8 { n = n + 1 }
+  return n
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert_eq!(d.matches("known only once types are laid out").count(), 2, "{d}");
+    assert!(d.contains("a call has no value in a `comptime` condition"), "{d}");
+    assert!(!d.contains("could not be evaluated"), "{d}");
+}
+
+#[test]
+fn a_comptime_form_reads_the_target() {
+    // `OS`, `ARCH` and `PROFILE` are `core`'s constants, so every `comptime`
+    // form reads them, and an arm for another target names what this one does
+    // not have without being resolved.
+    let src = "{ OS, ARCH, PROFILE } :: import <core/target>
+f :: func () -> i32 {
+  let mut n: i32 := 0
+  comptime match OS {
+    .Linux | .Macos => { n = n + 1 },
+    .Windows => { n = n + 2 },
+    _ => { n = only_elsewhere() },
+  }
+  comptime if ARCH == .X86_64 || ARCH == .Aarch64 || ARCH == .Riscv64 { n = n + 1 } else { n = missing }
+  comptime if PROFILE == .Debug || PROFILE == .Release { n = n + 1 } else { n = missing }
+  comptime for i in 0..<(comptime_n()) { }
+  return n
+}
+comptime_n :: func () -> i32 { return 0 }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // The only complaint is the call bounding the loop.
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("a call has no value"), "{d}");
+}
+
+#[test]
 fn the_members_of_a_generic_parameter_are_refused() {
     let src = "{ type_info } :: import <core/reflect>
 f :: func <T> (v: T) {

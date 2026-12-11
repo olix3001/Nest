@@ -35,6 +35,9 @@ pub struct Inputs<'a> {
     pub diags: &'a mut Vec<Diagnostic>,
     /// Every other file's tree, for the constants a `comptime` form reads.
     pub others: &'a HashMap<FileId, Ast>,
+    /// What precompiled libraries declare: the value of a library's constant,
+    /// and the members of its types, for a `comptime` form that reads them.
+    pub decls: &'a super::decl::DeclTable,
     /// For collecting the parts of a `comptime` form that survive (see
     /// [`collect::collect_fragment`](super::collect::collect_fragment)).
     pub lang: &'a mut LangItems,
@@ -55,6 +58,7 @@ pub fn resolve_file(
         defs,
         diags,
         others,
+        decls,
         lang,
         tier,
         pkg_of,
@@ -64,6 +68,7 @@ pub fn resolve_file(
         diags,
         ast,
         others,
+        decls,
         lang,
         tier,
         ct_binds: HashMap::new(),
@@ -96,6 +101,7 @@ struct Resolver<'a> {
     diags: &'a mut Vec<Diagnostic>,
     ast: &'a mut Ast,
     others: &'a HashMap<FileId, Ast>,
+    decls: &'a super::decl::DeclTable,
     lang: &'a mut LangItems,
     tier: LangTier,
     /// The value each `comptime for` copy binds its variable to, keyed by the
