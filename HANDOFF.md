@@ -173,6 +173,13 @@ future option.
     reflection data.
   - Runtime reflection (`core/reflect`, `member_dyn`) stays; rewrite std users
     (serialize, fmt, …) to comptime.
+  - `comptime if` / `comptime match` are only the statement/expression forms
+    above (user, 2026-12-11): **no** declaration-level `comptime if`, no
+    `X :: comptime if …` constants, no choosing a namespace by `comptime if`;
+    `#when` stays as is. Possible later: build settings as constants and
+    declaration-level `comptime if` limited to them, replacing `#when`.
+  - Update `editors/tree-sitter-nest`, `editors/vscode` and `editors/zed`
+    (grammar, highlighting) in the same step for every new syntax.
 - `#when`: placement after `::` like other directives
   (`tests :: #when(test) namespace {...}`); a false condition removes the
   declaration entirely (it does not become null). Document it.
