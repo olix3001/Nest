@@ -179,6 +179,9 @@ impl Codegen for LlvmBackend {
         let module = unit::build(&context, unit, pointer_bytes, &data, arch)?;
         module.set_triple(&triple);
         module.set_data_layout(&data.get_data_layout());
+        if triple.as_str().to_string_lossy().contains("windows") {
+            coff_comdats(&module);
+        }
 
         // Verification is not optional. A module LLVM rejects is a bug in the
         // lowering or in this file, and the message it gives naming the
@@ -218,6 +221,31 @@ impl Codegen for LlvmBackend {
             // LLVM's own textual form is `.ll`, not the generic `.ir`.
             OutputKind::Ir => "ll",
             other => other.extension(),
+        }
+    }
+}
+
+/// Give every `weak_odr` / `linkonce_odr` definition a COMDAT of its own name.
+///
+/// An instantiation is defined in every object that needed it (`weak_odr`, see
+/// `unit.rs`). ELF and Mach-O merge those by name; COFF merges only what is in
+/// a COMDAT, and without one LLVM writes each as a *weak external* with a
+/// default of its own, which the MSVC linker refuses to see twice ("conflicting
+/// weak extern definition").
+fn coff_comdats(module: &inkwell::module::Module<'_>) {
+    use inkwell::module::Linkage;
+    let shared = |l: Linkage| matches!(l, Linkage::WeakODR | Linkage::LinkOnceODR | Linkage::WeakAny | Linkage::LinkOnceAny);
+    for f in module.get_functions() {
+        let g = f.as_global_value();
+        if f.count_basic_blocks() > 0 && shared(g.get_linkage()) && g.get_comdat().is_none() {
+            let name = f.get_name().to_string_lossy().into_owned();
+            g.set_comdat(module.get_or_insert_comdat(&name));
+        }
+    }
+    for g in module.get_globals() {
+        if g.get_initializer().is_some() && shared(g.get_linkage()) && g.get_comdat().is_none() {
+            let name = g.get_name().to_string_lossy().into_owned();
+            g.set_comdat(module.get_or_insert_comdat(&name));
         }
     }
 }
