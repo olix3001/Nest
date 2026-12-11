@@ -52,14 +52,15 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Next: **1g follow-ups**, then **GC stress speed**, then **1h (performance)**, then **step 3
+Next: **1g follow-ups**, then **GC stress speed**, merge `gc-1g`, then **step 3
 (Windows) in full before anything else** (user): the whole language — nestc,
 std, twig, the core/std/twig suites, examples — must work on Windows before
 steps 2, 4–8.
 
 Deferred by the user (future, not now): **1f moving nursery** — a first,
 untested cut is parked on branch `wip/1f-nursery` (5baef9c, 504047d); and
-**mature-space compaction**. No Boehm benchmark is needed.
+**mature-space compaction**; **1h (performance)** — nice to have, not
+required (user, 2026-12-11). No Boehm benchmark is needed.
 
 Old WIP that can be dropped: branches `gc-1e`, `wip/1e-collector`,
 `git stash@{0}`.
@@ -119,7 +120,7 @@ when missing) so existing allocators keep working.
 Known gaps (not planned now): `*T` in a `#c_vararg` tail and C fn-pointer
 types outside `extern("c")` signatures are not linted.
 
-## GC stress speed (after 1g, before 1h)
+## GC stress speed (after 1g, before step 3)
 
 `NEST_GC_STRESS=1` on allocation-heavy tests takes minutes: `collects.nest`
 does 4M allocations at ~125 µs per collection of a tiny heap. User chose:
@@ -127,7 +128,7 @@ cap stress per test (collects/leak override to e.g. `NEST_GC_STRESS=1000`
 under the stress hook in `codegen/llvm/tests.rs`) **and** profile/speed up
 collections so their cost follows live data, not heap size.
 
-## 1h: performance
+## 1h: performance (deferred, future)
 
 `nogc` call-graph analysis to drop safepoints/frames, shared frame maps,
 possibly inlining the barrier (`lir/safepoint.rs`, `codegen/llvm/roots.rs`).
@@ -138,7 +139,7 @@ future option.
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e done. 1g, 1h next. 1f (moving nursery) and compaction deferred. |
+| 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done (1g follow-ups in progress). 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). **Right after step 1; blocks 2, 4–8.** Open: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int sockets, no WSAStartup, no process spawning); `--no-std` own-entry link uses GNU flags; re-check `nestc --emit ast`. | partial: nestc builds and its tests pass |
 | 4 | Comptime/reflection + `#when` placement. | designed (see Decisions) |
