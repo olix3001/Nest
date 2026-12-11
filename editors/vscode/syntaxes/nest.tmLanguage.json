@@ -247,6 +247,11 @@
           "match": "\\bself\\b"
         },
         {
+          "comment": "`comptime` is contextual: a keyword only before for/if/match (spec 6.14)",
+          "name": "keyword.control.comptime.nest",
+          "match": "\\bcomptime(?=\\s+(for|if|match)\\b)"
+        },
+        {
           "name": "keyword.control.conditional.nest",
           "match": "\\b(if|else|match)\\b"
         },

@@ -479,6 +479,7 @@ module.exports = grammar({
       $.if_expression,
       $.if_match_expression,
       $.match_expression,
+      $.comptime_expression,
       $.func_expression,
       $.overload_set,
       $.loop_expression,
@@ -488,6 +489,7 @@ module.exports = grammar({
       $.binary_expression,
       $.range_expression,
       $.field_expression,
+      $.member_select_expression,
       $.generic_expression,
       $.call_expression,
       $.index_expression,
@@ -582,6 +584,13 @@ module.exports = grammar({
 
     match_expression: $ => seq('match', field('value', $._expression), field('body', $.match_block)),
 
+    // `comptime for` / `comptime if` / `comptime match` (spec §6.14): the same
+    // forms, run while compiling. `comptime` is contextual in the compiler.
+    comptime_expression: $ => seq(
+      'comptime',
+      field('body', choice($.for_statement, $.if_expression, $.match_expression)),
+    ),
+
     method_match_expression: $ => prec(PREC.postfix, seq(
       field('value', $._expression),
       '.',
@@ -634,6 +643,15 @@ module.exports = grammar({
       field('value', $._expression),
       '.',
       field('field', choice(alias($.identifier, $.field_identifier), $.integer)),
+    )),
+
+    // `v.[m]`: the member a `comptime for` is iterating (spec §6.14).
+    member_select_expression: $ => prec(PREC.postfix, seq(
+      field('value', $._expression),
+      '.',
+      '[',
+      field('member', $._expression),
+      ']',
     )),
 
     generic_expression: $ => prec(PREC.postfix, seq(

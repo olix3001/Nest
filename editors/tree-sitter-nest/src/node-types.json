@@ -48,6 +48,10 @@
         "named": true
       },
       {
+        "type": "comptime_expression",
+        "named": true
+      },
+      {
         "type": "dereference_expression",
         "named": true
       },
@@ -101,6 +105,10 @@
       },
       {
         "type": "match_expression",
+        "named": true
+      },
+      {
+        "type": "member_select_expression",
         "named": true
       },
       {
@@ -922,6 +930,30 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "comptime_expression",
+    "named": true,
+    "fields": {
+      "body": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "for_statement",
+            "named": true
+          },
+          {
+            "type": "if_expression",
+            "named": true
+          },
+          {
+            "type": "match_expression",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -2053,6 +2085,32 @@
     }
   },
   {
+    "type": "member_select_expression",
+    "named": true,
+    "fields": {
+      "member": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "_expression",
+            "named": true
+          }
+        ]
+      },
+      "value": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "_expression",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "method_match_expression",
     "named": true,
     "fields": {
@@ -3102,6 +3160,10 @@
   {
     "type": "char",
     "named": true
+  },
+  {
+    "type": "comptime",
+    "named": false
   },
   {
     "type": "const",
