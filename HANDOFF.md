@@ -114,6 +114,7 @@ suites, examples — must work on Windows before steps 2, 4–7.
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, package sources under `src/`, document `nest.toml` fully in the docs. Needs process spawning on Windows (step 3). | pending — design decided (see Decisions) |
+| 8 | **Last, after everything else** (user, 2026-12-11): Rust-style numeric intrinsics as methods on integers and floats — `trailing_zeros`, `leading_zeros`, `count_ones`, `rotate_left/right`, `swap_bytes`, `checked_*`/`wrapping_*`/`saturating_*`/`overflowing_*`, `pow`, `abs`, `signum`, `min`/`max`/`clamp`, float `sqrt`/`floor`/`ceil`/`round`/`trunc`/`abs`/`mul_add`/`is_nan`/…, lowered to LLVM intrinsics. Then move existing free functions / helpers doing the same (e.g. hand-rolled bit counting in `packages/core/gc/`, `core`/`std` math) onto them. Don't do it earlier even if a step wants it — work around it until then. | pending |
 
 ## Step 1b notes (for 1c and later)
 
