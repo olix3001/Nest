@@ -232,6 +232,19 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
         command.arg(format!("-l{lib}"));
     }
 
+    // Windows will not let a running program be overwritten — twig building
+    // itself, say — but will let it be renamed. So an existing output is moved
+    // aside first, and removed afterwards if nothing is running it any more.
+    let aside = if cfg!(windows) && out.exists() {
+        let mut aside = out.as_os_str().to_owned();
+        aside.push(".old");
+        let aside = PathBuf::from(aside);
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(out, &aside).ok().map(|_| aside)
+    } else {
+        None
+    };
+
     let done = command.output().map_err(|e| {
         format!(
             "cannot run the linker `{}`: {e}\nset another with `-C linker=<path>`",
@@ -240,6 +253,9 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     })?;
     say(&done.stdout, &mut std::io::stdout());
     say(&done.stderr, &mut std::io::stderr());
+    if let Some(aside) = aside {
+        let _ = std::fs::remove_file(aside);
+    }
     if !done.status.success() {
         return Err(format!("`{}` failed: {}", options.linker, done.status));
     }

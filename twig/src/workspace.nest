@@ -148,7 +148,7 @@ impl Workspace {
   let mut dir: str := path.normalize(start)
   loop {
     if fs.exists(path.join(dir, manifest.FILE_NAME)) { return .ok(dir) }
-    if dir == "/" || dir == "." {
+    if dir == "." || path.parent(dir) == dir {
       return .err(f"could not find `{manifest.FILE_NAME}` in `{start}` or any parent directory")
     }
     dir = path.parent(dir)

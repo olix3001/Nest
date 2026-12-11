@@ -48,8 +48,7 @@ export PATH="$PWD/nestc/target/release:$PWD/twig/build/release:$PATH"
 
 ## Windows
 
-Windows support is partial. Run `just` from Git Bash, which provides the `sh`
-its recipes run in. You need:
+Run `just` from Git Bash, which provides the `sh` its recipes run in. You need:
 
 - Rust through rustup, with the MSVC toolchain (Visual Studio's C++ build
   tools).
@@ -59,12 +58,13 @@ its recipes run in. You need:
   [LLVM's releases](https://github.com/llvm/llvm-project/releases), with
   `LLVM_SYS_211_PREFIX` set to where it is unpacked.
 
-`just build` and `just test` build and test `nestc`, `nest-lsp` and the
-tree-sitter grammar. Everything that builds or runs twig (its bootstrap,
-`build-twig`, and the `core`, `std` and twig suites) says it is skipped,
-because twig does not run on Windows yet: `std` cannot spawn processes there.
-A few compiler tests are ignored on Windows for the same kind of gap, such as
-`extern("c")` aggregates, which do not follow the Win64 calling convention yet.
+Everything builds and runs there, twig and the `core`, `std` and twig suites
+included, and the line the build prints puts both directories on Git Bash's
+`PATH`. Programs are `.exe` files. A few compiler tests are ignored on Windows
+for what is not supported there yet: `extern("c")` functions taking or
+returning structs by value (the Win64 C calling convention for aggregates),
+`f128` across the C boundary, and several codegen units merged into one object
+(there is no `ld -r` for COFF).
 
 ## Keep the checkout where you built it
 
