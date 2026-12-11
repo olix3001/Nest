@@ -423,6 +423,57 @@ impl Abi for SysV64 {
     }
 }
 
+/// The Microsoft x64 convention: an aggregate of 1, 2, 4 or 8 bytes travels
+/// as the integer of its width, in one register or stack slot — floats
+/// inside it included — and any other is a pointer to a copy the **caller**
+/// made. A returned one of those sizes comes back in `rax`; any other through
+/// a hidden pointer, as everywhere. A 128-bit integer argument is passed the
+/// way a 16-byte aggregate is, as clang and MSVC do.
+struct Win64;
+
+impl Win64 {
+    fn class(&self, shape: &Shape) -> Class {
+        if !shape.aggregate && shape.size == 16 && shape.integer() {
+            return Class::Indirect;
+        }
+        if !shape.aggregate || shape.size == 0 {
+            return Class::Direct;
+        }
+        match shape.size {
+            1 | 2 | 4 | 8 => {
+                Class::Coerced(Coercion::Chunks(vec![Chunk::Int((shape.size * 8) as u32)]))
+            }
+            _ => Class::Indirect,
+        }
+    }
+}
+
+impl Abi for Win64 {
+    fn name(&self) -> &'static str {
+        "c (Microsoft x64)"
+    }
+
+    fn ret(&self, shape: &Shape) -> Result<Class> {
+        if !shape.aggregate && shape.size == 16 && shape.integer() {
+            // In `xmm0`, which no rule here says how to read back yet.
+            return Err(unsupported(
+                "a 128-bit integer returned at the Microsoft x64 convention".to_string(),
+            ));
+        }
+        Ok(self.class(shape))
+    }
+
+    fn args(&self, _ret: &Class, shapes: &[Shape]) -> Result<Vec<Class>> {
+        // Every argument is one slot whatever it is, so there is no register
+        // file to run out of that LLVM does not already track.
+        Ok(shapes.iter().map(|s| self.class(s)).collect())
+    }
+
+    fn indirect_by_val(&self) -> bool {
+        false
+    }
+}
+
 /// AAPCS64. A Homogeneous Floating-point Aggregate travels in the FP registers
 /// whatever its size; anything else up to 16 bytes travels in whole 64-bit
 /// integer registers — so an argument rounds *up* to them — and a larger one
@@ -477,18 +528,19 @@ impl Abi for Aapcs64 {
     }
 }
 
-/// The [`Abi`] for a convention on `arch`, the architecture spelled the way
-/// [`names`] spells it.
+/// The [`Abi`] for a convention on `arch` and `os`, spelled the way [`names`]
+/// spells them.
 ///
 /// `convention` is a function's `extern_abi`: `None` is Nest's own. An
 /// architecture this compiler has no C rules for falls back to AAPCS64's
 /// rather than refusing outright, but an unknown *convention* is an error —
 /// guessing which registers a name like `"stdcall"` means would produce calls
 /// that link and then misbehave.
-fn abi_for(convention: Option<&str>, arch: &str) -> Result<Box<dyn Abi>> {
+fn abi_for(convention: Option<&str>, arch: &str, os: &str) -> Result<Box<dyn Abi>> {
     Ok(match convention {
         None => Box::new(Native),
         Some("c") => match arch {
+            "x86_64" if os == "windows" => Box::new(Win64) as Box<dyn Abi>,
             "x86_64" => Box::new(SysV64) as Box<dyn Abi>,
             _ => Box::new(Aapcs64),
         },
@@ -501,7 +553,7 @@ fn abi_for(convention: Option<&str>, arch: &str) -> Result<Box<dyn Abi>> {
 }
 
 /// An [`Abi`] for every convention `unit` names, Nest's own included.
-fn abis_for(unit: &Unit, arch: &str) -> Result<Vec<(Option<String>, Box<dyn Abi>)>> {
+fn abis_for(unit: &Unit, arch: &str, os: &str) -> Result<Vec<(Option<String>, Box<dyn Abi>)>> {
     let mut names: Vec<Option<String>> = vec![None];
     for f in &unit.funcs {
         let name = f.extern_abi.as_ref().map(|s| s.as_str().to_string());
@@ -511,7 +563,7 @@ fn abis_for(unit: &Unit, arch: &str) -> Result<Vec<(Option<String>, Box<dyn Abi>
     }
     names
         .into_iter()
-        .map(|n| Ok((n.clone(), abi_for(n.as_deref(), arch)?)))
+        .map(|n| Ok((n.clone(), abi_for(n.as_deref(), arch, os)?)))
         .collect()
 }
 
@@ -535,6 +587,7 @@ pub fn build<'ctx>(
     pointer_bytes: u64,
     data: &TargetData,
     arch: &str,
+    os: &str,
 ) -> Result<Module<'ctx>> {
     let module = context.create_module(&unit.name);
     let mut cx = Cx {
@@ -543,8 +596,9 @@ pub fn build<'ctx>(
         module,
         unit,
         pointer_bytes,
+        win64: arch == "x86_64" && os == "windows",
         data,
-        abis: abis_for(unit, arch)?,
+        abis: abis_for(unit, arch, os)?,
         types: Vec::new(),
         globals: Vec::new(),
         funcs: Vec::new(),
@@ -572,6 +626,9 @@ struct Cx<'ctx, 'u> {
     module: Module<'ctx>,
     unit: &'u Unit,
     pointer_bytes: u64,
+    /// Whether this is x86-64 Windows, whose C convention the builtins'
+    /// 128-bit arguments cross at (`f128_call`).
+    win64: bool,
     /// LLVM's own statement about the target, used to check that a struct type
     /// built here lays out the way LIR said it does.
     data: &'u TargetData,
@@ -1035,7 +1092,17 @@ impl<'ctx> Cx<'ctx, '_> {
         }
         let size = self.size_of(ty);
         let align = self.align_of(ty);
-        let addr = self.aggregate_addr(fx, f, op, ty)?;
+        // A scalar that does not travel as itself (Win64's `i128`) is given an
+        // address of its own to be read or copied from.
+        let addr = match self.llty(ty)? {
+            BasicTypeEnum::IntType(_) | BasicTypeEnum::FloatType(_) => {
+                let value = self.operand(fx, f, op, ty)?;
+                let slot = self.entry_alloca(value.get_type())?;
+                self.builder.build_store(slot, value).map_err(failed)?;
+                slot
+            }
+            _ => self.aggregate_addr(fx, f, op, ty)?,
+        };
         match class {
             Class::Direct => unreachable!("handled above"),
             // Chunk `i` is the bytes at `i * 8` — the eightbyte grid the
@@ -2182,6 +2249,9 @@ impl<'ctx> Cx<'ctx, '_> {
         args: &[BasicValueEnum<'ctx>],
         ret: BasicTypeEnum<'ctx>,
     ) -> Result<BasicValueEnum<'ctx>> {
+        if self.win64 {
+            return self.f128_call_win64(name, args, ret);
+        }
         let params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
             args.iter().map(|a| a.get_type().into()).collect();
         let decl = self.runtime(name, &params, Some(ret));
@@ -2193,6 +2263,69 @@ impl<'ctx> Cx<'ctx, '_> {
             .try_as_basic_value()
             .basic()
             .ok_or_else(|| failed(format!("`{name}` returned nothing")))
+    }
+
+    /// A stack slot in the function's entry block, so that one made for a
+    /// call inside a loop is one slot rather than one per iteration.
+    fn entry_alloca(&self, ty: BasicTypeEnum<'ctx>) -> Result<PointerValue<'ctx>> {
+        let entry = self
+            .builder
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+            .and_then(|f| f.get_first_basic_block())
+            .ok_or_else(|| failed("a stack slot outside a function"))?;
+        let at = self.context.create_builder();
+        match entry.get_first_instruction() {
+            Some(i) => at.position_before(&i),
+            None => at.position_at_end(entry),
+        }
+        let slot = at.build_alloca(ty, "").map_err(failed)?;
+        // Sixteen at least: clang reads a 128-bit value through the pointer
+        // with aligned vector loads, whatever LLVM's own `i128` alignment is.
+        if let Some(i) = slot.as_instruction_value() {
+            let _ = i.set_alignment(16);
+        }
+        Ok(slot)
+    }
+
+    /// [`Self::f128_call`] at the Microsoft x64 convention, which is what
+    /// clang compiled the builtins to: a 128-bit integer argument is a pointer
+    /// to a copy, and one returned comes back in `xmm0` (a `<2 x i64>`).
+    /// LLVM's own lowering of `i128` there is a register pair either way.
+    fn f128_call_win64(
+        &self,
+        name: &str,
+        args: &[BasicValueEnum<'ctx>],
+        ret: BasicTypeEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let wide = |t: BasicTypeEnum<'ctx>| matches!(t, BasicTypeEnum::IntType(i) if i.get_bit_width() == 128);
+        let pair = self.context.i64_type().vec_type(2);
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = Vec::new();
+        let mut values: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = Vec::new();
+        for &a in args {
+            if wide(a.get_type()) {
+                let slot = self.entry_alloca(a.get_type())?;
+                self.builder.build_store(slot, a).map_err(failed)?;
+                params.push(self.ptr().into());
+                values.push(slot.into());
+            } else {
+                params.push(a.get_type().into());
+                values.push(a.into());
+            }
+        }
+        let returns: BasicTypeEnum<'ctx> = if wide(ret) { pair.into() } else { ret };
+        let decl = self.runtime(name, &params, Some(returns));
+        let got = self
+            .builder
+            .build_call(decl, &values, "")
+            .map_err(failed)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| failed(format!("`{name}` returned nothing")))?;
+        if wide(ret) {
+            return self.builder.build_bit_cast(got, ret, "").map_err(failed);
+        }
+        Ok(got)
     }
 
     fn f128_op(

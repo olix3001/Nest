@@ -60,11 +60,10 @@ Run `just` from Git Bash, which provides the `sh` its recipes run in. You need:
 
 Everything builds and runs there, twig and the `core`, `std` and twig suites
 included, and the line the build prints puts both directories on Git Bash's
-`PATH`. Programs are `.exe` files. A few compiler tests are ignored on Windows
-for what is not supported there yet: `extern("c")` functions taking or
-returning structs by value (the Win64 C calling convention for aggregates),
-`f128` across the C boundary, and several codegen units merged into one object
-(there is no `ld -r` for COFF).
+`PATH`. Programs are `.exe` files. One compiler test is ignored on Windows:
+merging several codegen units into one object (`--emit obj` with
+`-C codegen-units` above 1), which needs a partial link (`ld -r`) that COFF has
+no equivalent of.
 
 ## Keep the checkout where you built it
 

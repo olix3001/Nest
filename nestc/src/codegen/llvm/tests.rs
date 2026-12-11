@@ -1153,6 +1153,12 @@ fn a_program_links_and_runs() {
         ),
     ] {
         let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+        // The host's target, which the program is linked and run on: `std`
+        // declares what it calls per target (`std/os/libc.nest`).
+        session.options.target = LlvmBackend::default()
+            .target_info(None)
+            .expect("the host resolves")
+            .target();
         session.options.std_runtime = true;
         let file = session.load_entry("main").expect("entry loads");
         analyze(&mut session, file);
@@ -2977,10 +2983,6 @@ int64_t bump_big24(Big24 x) {
 "#;
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_aggregate_crosses_at_the_real_machine_convention() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3040,10 +3042,6 @@ pair16_after7 :: extern("c") func (
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_aggregate_on_the_stack_takes_the_slot_the_abi_says() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3149,10 +3147,6 @@ float f2_after7(double a, double b, double c, double d, double e, double f,
 "#;
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_float_aggregate_crosses_at_the_real_machine_convention() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3299,6 +3293,12 @@ crowded :: extern("c") func (a: i64, b: i64, c: i64, d: i64, e: i64, v: P16) -> 
 fn run_status(src: &str) -> Option<i32> {
     crate::codegen::link::built_runtime()?;
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    // The host's target, which the program is linked and run on: `std`
+    // declares what it calls per target (`std/os/libc.nest`).
+    session.options.target = LlvmBackend::default()
+        .target_info(None)
+        .expect("the host resolves")
+        .target();
     session.options.std_runtime = true;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
@@ -4220,10 +4220,6 @@ main :: func () -> i32 {
 /// libcalls a platform may not have (`__addtf3` is not on macOS), and it
 /// prints its own exact shortest digits.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "f128 does not cross into nest_builtins.c at the Win64 calling convention yet"
-)]
 fn f128_computes_compares_converts_and_prints() {
     let src = r#"
 { Buf, start, end, Display } :: import <core/fmt>
