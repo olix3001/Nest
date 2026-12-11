@@ -14,7 +14,7 @@ c :: import <core/c>
 io :: import "../io/io.nest"
 sys :: import "sys.nest"
 libc :: import "libc.nest"
-{ transmute, make } :: import <core/mem>
+{ make, Pin, pin } :: import <core/mem>
 
 // ===< Ending >===
 
@@ -87,6 +87,7 @@ impl Child {
 /// and returning from here would run the rest of this program a second time.
 @public spawn :: func (program: str, args: []str) -> Result.<Child, io.Error> {
   let argv: Argv := build_argv(program, args)
+  defer argv.release()
   let forked: sys.Res := sys.fork()
   if forked.failed() { return .err(io.error_of("spawn", program, forked)) }
   if forked.n == 0 {
@@ -111,6 +112,7 @@ impl Child {
 /// and a person is still on the other end of this process's.
 @public output :: func (program: str, args: []str) -> Result.<Output, io.Error> {
   let argv: Argv := build_argv(program, args)
+  defer argv.release()
   let p: sys.Res := sys.pipe()
   if p.failed() { return .err(io.error_of("spawn", program, p)) }
   let read_end: c.int := cast.<c.int>(p.n % 4294967296)
@@ -156,48 +158,34 @@ close_quietly :: func (fd: c.int) -> void {
 // The `char **` `execvp` wants: the program's name, then the arguments, then a
 // null pointer.
 //
-// It is built in **two passes** on purpose. The NUL-terminated copies come
-// first, into a slice of byte slices the collector traces; only then is the
-// table of addresses allocated and filled. Done the other way round, the table
-// would be the only thing holding those copies — and it holds addresses, which
-// are integers, which the collector does not follow (`core/c`).
-//
-// **Both stay slices until `exec`**: the caller holds the `Argv` across
-// whatever it allocates before then (a pipe, an error), and only `exec` itself,
-// which allocates nothing, sees the table as an address.
+// Every C string is pinned, and so is the table of their addresses: the
+// caller holds the `Argv` across whatever it allocates before `exec` (a pipe,
+// an error), and the table holds addresses, which the collector does not
+// follow. `release` takes the pins off once the parent is done with it.
 build_argv :: func (program: str, args: []str) -> Argv {
   let n: usize := args.len() + 1
-  let owned: []mut []u8 := make.<[][]u8>(n)
-  owned[0] = nul_terminated(program)
-  for i in 0..<args.len() { owned[i + 1] = nul_terminated(args[i]) }
+  let owned: []mut Pin.<c.char> := make.<[]Pin.<c.char>>(n)
+  owned[0] = c.to_cstr(program)
+  for i in 0..<args.len() { owned[i + 1] = c.to_cstr(args[i]) }
 
   let table: []mut usize := make.<[]usize>(n + 1)
-  for i in 0..<n { table[i] = sys.cstr_at(owned[i]).addr_of() }
+  for i in 0..<n { table[i] = owned[i].c_ptr().addr_of() }
   table[n] = 0
-  return Argv { owned: cast.<[][]u8>(owned), table: cast.<[]usize>(table) }
+  return Argv { owned: cast.<[]Pin.<c.char>>(owned), table: pin(&table[0]) }
 }
 
 // An `argv` and the copies its addresses point at.
-Argv :: struct { owned: [][]u8, table: []usize }
+Argv :: struct { owned: []Pin.<c.char>, table: Pin.<usize> }
 
 impl Argv {
-  // The `char **` itself. Nothing may allocate between this and `exec`.
+  // The `char **` itself.
   ptr :: func (self: Self) -> c.ptr.<c.cstr> {
-    return c.ptr.<c.cstr> { addr: transmute.<Words>(self.table).ptr }
+    return c.ptr.<c.cstr> { addr: self.table.c_ptr().addr_of() }
   }
-}
 
-// A slice's two words (`design/lir.md` §7b).
-Words :: struct { ptr: usize, len: usize }
-
-// `s`'s bytes with a NUL after them.
-//
-// It hands back an immutable view: the copy is finished, and `owned` below is a
-// slice of `[]u8` because that is what a list of finished buffers is.
-nul_terminated :: func (s: str) -> []u8 {
-  let src: []u8 := s.as_bytes()
-  let out: []mut u8 := make.<[]u8>(src.len() + 1)
-  for i in 0..<src.len() { out[i] = src[i] }
-  out[src.len()] = 0
-  return cast.<[]u8>(out)
+  // Take every pin off.
+  release :: func (self: Self) -> void {
+    for i in 0..<self.owned.len() { self.owned[i].release() }
+    self.table.release()
+  }
 }

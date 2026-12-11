@@ -31,6 +31,7 @@
 
 { C_LONG, C_ULONG, C_CHAR, C_VOID } :: import "../target.nest"
 { transmute, size_of, make } :: import "mem.nest"
+{ Pin, pin } :: import "pin.nest"
 
 // ===< The scalar types >===
 //
@@ -114,9 +115,22 @@
 // from somewhere: `c.null.<u8>()`, or from the context it is passed into.
 @public null :: func <T> () -> ptr.<T> { return ptr.<T> { addr: 0 } }
 
-// A traced pointer as a raw one. Always sound — a `*T` is a valid address —
-// and always a loss of information, which is why the way back is checked.
-@public from_ptr :: func <T> (p: *T) -> ptr.<T> {
+// A traced pointer as a raw one, always a loss of information, which is why
+// the way back is checked.
+//
+// The address is only the object's while the collector keeps it there, and
+// the raw pointer is not what keeps it. The compiler warns at every call: pin
+// the object (`mem.pin(p).c_ptr()`), or write `from_ptr_unpinned` where C
+// neither keeps the address past the call nor calls back into the program.
+@public from_ptr :: #lang("c_from_ptr") func <T> (p: *T) -> ptr.<T> {
+  return ptr.<T> { addr: transmute.<usize>(p) }
+}
+
+// `from_ptr` for C that neither keeps the address past the call nor calls back
+// into the program, so nothing can collect or move the object while C holds
+// the address: `read`, `write`, `memcmp`. The caller still keeps the object
+// alive across the call (`gc_keep_alive`), as it does for any reference.
+@public from_ptr_unpinned :: #lang("c_from_ptr_unpinned") #inline func <T> (p: *T) -> ptr.<T> {
   return ptr.<T> { addr: transmute.<usize>(p) }
 }
 
@@ -178,7 +192,7 @@ impl <T> ptr.<T> {
 // whatever claims the tag, exactly the way `f"..."` is desugared into calls to
 // `Display.display`.
 @public cstr_of :: #lang("cstr_of") #inline func (s: str) -> cstr {
-  return ptr.<char> { addr: transmute.<usize>(&s.as_bytes()[0]) }
+  return ptr.<char> { addr: from_ptr_unpinned(&s.as_bytes()[0]).addr }
 }
 
 // The length of a C string, in bytes, not counting the NUL. The scan C's
@@ -201,9 +215,13 @@ impl <T> ptr.<T> {
 }
 
 // A `str` as a C string: an allocation and a copy, because the NUL has to go
-// somewhere and a `str` has nowhere to put one. The bytes are GC-managed, so
-// the result is only valid while something still holds it.
-@public to_cstr :: func (s: str) -> cstr {
+// somewhere and a `str` has nowhere to put one. The copy is pinned, so it
+// stays where C was told it is until `release`:
+//
+//     const path := c.to_cstr(name)
+//     defer path.release()
+//     unlink(path.c_ptr())
+@public to_cstr :: func (s: str) -> Pin.<char> {
   let b: []u8 := s.as_bytes()
   let out: []mut u8 := make.<[]u8>(b.len() + 1)
   let mut i: usize := 0
@@ -212,7 +230,8 @@ impl <T> ptr.<T> {
     i = i + 1
   }
   out[b.len()] = 0
-  return ptr.<char> { addr: transmute.<usize>(&out[0]) }
+  // The bytes are the same bytes whichever way `char` is signed.
+  return pin(transmute.<*char>(&out[0]))
 }
 
 // The two words a slice is (`design/lir.md` §7b), so that one can be built out

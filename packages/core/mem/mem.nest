@@ -36,6 +36,10 @@
 // implements, and the type descriptor it is handed (`alloc.nest`).
 @public { Allocator, Desc } :: import "alloc.nest"
 
+// Pinning an object for C: `pin(p)` and its `Pin` handle, and the allocations
+// that start out pinned (`pin.nest`).
+@public { Pin, PinMut, PinSlice, pin, new_pinned, make_pinned } :: import "pin.nest"
+
 // Allocation (§6.9).
 //
 // `new.<T>()` yields one zeroed `T`, from the global allocator.

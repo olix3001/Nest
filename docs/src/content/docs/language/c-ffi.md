@@ -1,6 +1,6 @@
 ---
 title: C FFI
-description: core/c, C pointers, extern("c"), crossing the boundary, and #c_vararg.
+description: core/c, C pointers, null, pinning, extern("c"), crossing the boundary, and #c_vararg.
 ---
 
 C interop is a first-class concern. Compiling to LLVM, Nest shares C's
@@ -47,7 +47,7 @@ A C function that *returns* `void` returns nothing — Nest's unit type.
 `c.void` is that type, under the name a C programmer looks for:
 
 ```nest
-free :: extern("c") func (p: *c.anyopaque) -> c.void
+free :: extern("c") func (p: c.ptr.<c.anyopaque>) -> c.void
 ```
 
 A C `void *`, and every handle a C library hands back without publishing
@@ -57,8 +57,8 @@ pointee, an alias for the `opaque` primitive, which has no size and no
 values:
 
 ```nest
-fopen  :: extern("c") func (path: c.cstr, mode: c.cstr) -> *c.anyopaque
-fclose :: extern("c") func (f: *c.anyopaque) -> c.int
+fopen  :: extern("c") func (path: c.cstr, mode: c.cstr) -> c.ptr.<c.anyopaque>
+fclose :: extern("c") func (f: c.ptr.<c.anyopaque>) -> c.int
 ```
 
 `opaque`'s rules hold unchanged: it's a type only behind a pointer, nothing
@@ -67,13 +67,13 @@ directions. A program can't accidentally acquire a `c.anyopaque` by value,
 because there's no such value — the difference from `c.void`, which has
 one.
 
-A binding that wants each handle kept apart — so a `*Sqlite` can't be
-passed where a `*SDL_Window` is expected — declares its own nominal handle,
+A binding that wants each handle kept apart — so a `c.ptr.<Sqlite>` can't be
+passed where a `c.ptr.<SDL_Window>` is expected — declares its own nominal handle,
 a `distinct` over the same type:
 
 ```nest
 Sqlite :: distinct opaque
-sqlite3_close :: extern("c") func (db: *Sqlite) -> c.int
+sqlite3_close :: extern("c") func (db: c.ptr.<Sqlite>) -> c.int
 ```
 
 Both spellings compile to the same pointer; the difference is entirely
@@ -85,29 +85,89 @@ Nest's `*T`/`*mut T` are GC-managed and never null; C pointers are
 different and quarantined to `core/c`:
 
 - `c.ptr.<T>` is a **raw** pointer: untracked by the collector, and
-  **nullable**. Its null value is `c.null.<T>()`.
-- A language `*T`/`*mut T` becomes a `c.ptr.<T>` through `c.from_ptr(p)`,
-  written explicitly at every call site — there's no implicit coercion at
-  the C boundary. `from_ptr` is always sound (a `*T` is always a valid
-  address) and always a loss of information.
+  **nullable**.
+- A language `*T`/`*mut T` becomes a `c.ptr.<T>` by pinning it or through
+  `c.from_ptr_unpinned(p)` (below), written explicitly at every call site —
+  there's no implicit coercion at the C boundary.
 - Going back — `c.ptr.<T>` to a language `*T` — is `p.to_ptr()` (or
   `p.to_mut()` for `*mut T`), and is **checked**: it panics if `p` is null.
 
-```nest
-const p: c.ptr.<c.char> := c.null.<c.char>()   // a null C pointer
-if p.is_null() { ... }
+### The null pointer — `c.null()`
 
-const gp: *mut Buffer := &mut buf
-some_c_func(c.from_ptr(gp))   // *mut Buffer -> c.ptr.<Buffer>, explicit
+Nest's own pointers are never null; a C pointer may be. `c.null()` is the
+null `c.ptr`, with `T` taken from where it goes, and `is_null()` tests for
+it:
+
+```nest
+const p: c.ptr.<c.char> := c.null()      // T from the annotation
+some_c_func(c.null())                    // T from the parameter
+const q := c.null.<u8>()                 // nothing says, so T is written
+
+if p.is_null() { ... }
+```
+
+### Pinning — handing C a managed object
+
+The collector keeps an object alive while the program reaches it and may
+move it. A `c.ptr` is an address, which keeps the object neither alive nor
+in place. So a managed object goes to C **pinned**: alive and not moving
+until the pin is released.
+
+```nest
+mem :: import <std/mem>
+
+const buf := mem.pin(&bytes[0])   // pins all of `bytes`
+defer buf.release()
+c_fill(buf.c_ptr(), bytes.len())  // *u8 -> c.ptr.<u8>
+```
+
+- `mem.pin(p)` pins the whole object `p` points into and returns a
+  `Pin.<T>`; `.c_ptr()` is the `c.ptr.<T>`, `.get()` the `*T`, and
+  `.release()` takes the pin off. Pins are counted: an object pinned twice
+  stays pinned until both are released. A pin never released keeps its
+  object for the rest of the process.
+- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate an object
+  that starts out pinned — for memory C keeps the address of for longer than
+  any one scope, such as a callback's context — and return the pin's handle.
+  `new_pinned` gives a `PinMut.<T>`, whose `.get()` is the `*mut T`;
+  `make_pinned` a `PinSlice.<T>`, whose `.slice()` is the `[]mut T` and whose
+  `.c_ptr()` is the first element's address (null when it is empty). Both
+  have `.c_ptr()` and `.release()`.
+- `c.to_cstr(s)` copies a `str` into NUL-terminated bytes and returns them
+  pinned, as a `Pin.<c.char>`: `.c_ptr()` is the `c.cstr`.
+
+```nest
+const path := c.to_cstr(name)
+defer path.release()
+if unlink(path.c_ptr()) < 0 { ... }
+```
+
+A C function that neither keeps the address after it returns nor calls back
+into Nest — `read`, `write`, `memcmp`, most of libc — gives the collector no
+chance to run while it has the address, so it needs no pin:
+`c.from_ptr_unpinned(p)` is the plain conversion.
+
+```nest
+write(fd, c.from_ptr_unpinned(&bytes[0]), bytes.len())
+```
+
+`c.from_ptr(p)` is the same conversion, and the compiler warns at every
+use of it — as it does for a `transmute` of a pointer, slice, `str` or
+trait object to an integer or a `c.ptr` — because nothing there says the
+address is safe to hand over:
+
+```
+warning: `c.from_ptr` hands C the address of an object the collector may move or free
+ = pin it (`mem.pin(p).c_ptr()`), or write `c.from_ptr_unpinned` for C that neither keeps the address nor calls back
 ```
 
 ## Declaring external functions — `extern("c")`
 
 ```nest
 strlen :: extern("c") func (s: c.ptr.<c.char>) -> c.size_t
-malloc :: extern("c") func (n: c.size_t) -> *c.anyopaque
-qsort  :: extern("c") func (base: *c.anyopaque, n: c.size_t, size: c.size_t,
-                            cmp: *extern("c") func (*c.anyopaque, *c.anyopaque) -> c.int)
+malloc :: extern("c") func (n: c.size_t) -> c.ptr.<c.anyopaque>
+qsort  :: extern("c") func (base: c.ptr.<c.anyopaque>, n: c.size_t, size: c.size_t,
+                            cmp: *extern("c") func (c.ptr.<c.anyopaque>, c.ptr.<c.anyopaque>) -> c.int)
 ```
 
 A callback parameter like `cmp` is `*extern("c") func(...)` — a different
@@ -134,7 +194,7 @@ conventions pass an aggregate differently; neither converts to the other.
   ```nest
   @link_name("MessageBoxW")
   message_box :: #callconv("stdcall") extern("c") func (
-    owner: *c.anyopaque, text: c.ptr.<u16>, caption: c.ptr.<u16>, flags: c.uint
+    owner: c.ptr.<c.anyopaque>, text: c.ptr.<u16>, caption: c.ptr.<u16>, flags: c.uint
   ) -> c.int
   ```
 
@@ -144,7 +204,7 @@ pure surface sugar that desugars to the same per-function bindings:
 ```nest
 extern("c") {
     strlen :: func (s: c.ptr.<c.char>) -> c.size_t
-    malloc :: func (n: c.size_t) -> *c.anyopaque
+    malloc :: func (n: c.size_t) -> c.ptr.<c.anyopaque>
 }
 ```
 
@@ -154,11 +214,17 @@ There's **no implicit coercion** at the C boundary, either direction:
 
 - Scalar `core/c` types are aliases, so a language value of the matching
   type crosses with no conversion at all — `c.int` *is* `i32`.
-- A pointer is **never** passed directly: a `*T`/`*mut T` crosses through
-  `c.from_ptr(p)`, and a `c.ptr.<T>` coming back is read with
-  `.to_ptr()`/`.to_mut()`. There's no `[]T` or `str` parameter form at the
-  boundary — a caller passing a slice or string writes out the pointer and
-  length (or NUL-terminated bytes via `c.to_cstr`/`c.from_cstr`) itself.
+- A pointer is **never** passed directly: a `*T`/`*mut T` crosses as a
+  `c.ptr.<T>`, pinned or through `c.from_ptr_unpinned(p)`, and a `c.ptr.<T>`
+  coming back is read with `.to_ptr()`/`.to_mut()`. There's no `[]T` or `str`
+  parameter form at the boundary — a caller passing a slice or string writes
+  out the pointer and length (or NUL-terminated bytes via
+  `c.to_cstr`/`c.from_cstr`) itself.
+- A reference the collector manages in an `extern("c")` signature is an
+  **error**: a `*T` (`*c.anyopaque` included), `[]T`, `str`, `dyn Trait`,
+  closure, or a struct holding one, as a parameter or result — of the
+  function itself or of a `*extern("c") func(...)` in it. C takes a
+  `c.ptr.<T>`.
 - Aggregates cross by the shape their type declares — `#repr("C")` is what
   makes that shape match a C declaration's.
 
@@ -198,8 +264,10 @@ for a binding that has to agree with a header.
 
 ## Safety at the boundary
 
-- Passing a language pointer to C is safe: `c.from_ptr` can't fail, since
-  a `*T`/`*mut T` is always a valid address.
+- Making a `c.ptr` from a language pointer can't fail, since a
+  `*T`/`*mut T` is always a valid address. Keeping that address valid is
+  what pinning is for; an unpinned one is valid only while C neither keeps
+  it nor calls back.
 - Receiving a `c.ptr` and using it requires a checked `.to_ptr()`/`.to_mut()`
   (null-trapping), or an explicit `#unsafe` scope to skip the check.
 - Reading a `#raw`/uninitialized buffer C is expected to fill is only legal

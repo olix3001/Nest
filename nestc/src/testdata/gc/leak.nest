@@ -8,18 +8,19 @@
 // Exits 0 when they did, 1 when a leaked node was collected, 2 when one of the
 // half still leaked was lost after the others were dropped.
 
-{ new, make, drop, transmute } :: import <core/mem>
+c :: import <core/c>
+{ new, make, drop } :: import <core/mem>
 { gc_leak, gc_collect } :: import <core/gc>
 
 Node :: struct { x: i64, pad: [8]i64 }
 
 extern("c") {
-  malloc :: func (n: usize) -> *mut *mut Node
+  malloc :: func (n: c.size_t) -> c.ptr.<*mut Node>
 }
 
 // The `i`th slot of the `malloc`ed array.
-slot :: func (held: *mut *mut Node, i: usize) -> *mut *mut Node {
-  return transmute.<*mut *mut Node>(transmute.<usize>(held) + i * 8)
+slot :: func (held: c.ptr.<*mut Node>, i: usize) -> *mut *mut Node {
+  return held.offset(i).to_mut()
 }
 
 churn :: func () {

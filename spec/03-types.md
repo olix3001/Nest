@@ -818,7 +818,7 @@ aggregate differently (§11), so neither converts to the other: only an
 `extern("c")` function is a `*extern("c") func`.
 
 ```
-cmp :: extern("c") func (a: *c.anyopaque, b: *c.anyopaque) -> c.int { ... }
+cmp :: extern("c") func (a: c.ptr.<c.anyopaque>, b: c.ptr.<c.anyopaque>) -> c.int { ... }
 qsort(base, n, size, cmp)          // qsort's parameter: *extern("c") func(...) -> c.int
 ```
 

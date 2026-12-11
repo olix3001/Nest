@@ -19,7 +19,7 @@
 { transmute } :: import "../mem/mem.nest"
 { Floor, install, installed, options, stress_every, verified } :: import "floor.nest"
 { trap } :: import "../rt/fail.nest"
-{ heap, allocate, release, add_leak, sweep, card } :: import "heap.nest"
+{ heap, allocate, release, add_leak, add_pin, take_pin, mark_pinned, sweep, card } :: import "heap.nest"
 { roots, drain } :: import "mark.nest"
 
 // The collector as an allocator. It has no state of its own — the heap is one
@@ -46,6 +46,15 @@ impl Allocator for Collector {
   leak :: func (self: *Self, p: *mut u8) -> void {
     if !heap().ready { start() }
     add_leak(transmute.<usize>(p))
+  }
+
+  pin :: func (self: *Self, p: *u8) -> void {
+    if !heap().ready { start() }
+    add_pin(transmute.<usize>(p))
+  }
+
+  unpin :: func (self: *Self, p: *u8) -> void {
+    take_pin(transmute.<usize>(p))
   }
 }
 
@@ -106,6 +115,7 @@ collect_now :: func () -> void {
   drain()
   h.marking = false
   sweep()
+  mark_pinned()
 }
 
 // `NEST_GC_VERIFY`: walk every root, checking each, and count the walk.

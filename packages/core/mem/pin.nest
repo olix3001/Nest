@@ -1,0 +1,109 @@
+// Pinning: handing C the address of an object the collector manages.
+//
+// A reference the program holds is followed by the collector, which keeps its
+// object alive and is free to move it. An address handed to C is neither: C
+// holds an integer. `pin(p)` closes that gap for as long as the handle is
+// held — the object stays alive and stays where it is until `release` — and
+// `c_ptr()` is then the address to give C.
+//
+// Pins are counted per object, and the pin is on the whole object `p` points
+// into, so pinning `&xs[i]` pins all of `xs`. Pinning something that is not on
+// the collector's heap (a `#static`, memory C allocated) does nothing, since
+// that never moves or goes away under the collector anyway.
+//
+// The counting is the global allocator's (`Allocator.pin` / `unpin`, through
+// the two intrinsics below), so an allocator that never moves anything pays
+// nothing for it.
+
+c :: import "c.nest"
+{ new, make } :: import "mem.nest"
+
+// One pin more, or one fewer, on the object `p` points into. `gc_pin` in
+// `core/gc` is the first of these, public: a pin nobody releases.
+pin_object :: #intrinsic("gc_pin") func <T> (p: *T) -> void
+unpin_object :: #intrinsic("gc_unpin") func <T> (p: *T) -> void
+
+// A pin on the object a `*T` points into, held until `release`.
+//
+//     const buf := mem.pin(&bytes[0])
+//     defer buf.release()
+//     c_write(fd, buf.c_ptr(), bytes.len())
+//
+// Releasing it is the program's job: a pin never released keeps its object
+// alive for the rest of the process.
+@public Pin :: struct <T> { p: *T }
+
+// Pin the object `p` points into until the handle's `release`.
+@public pin :: func <T> (p: *T) -> Pin.<T> {
+  pin_object(p)
+  return Pin.<T> { p: p }
+}
+
+impl <T> Pin.<T> {
+  // Take this pin off. The object may move or be collected after it once
+  // nothing else pins or reaches it, so C must be done with the address.
+  @public release :: func (self: Self) -> void { unpin_object(self.p) }
+
+  // The address, as C takes it.
+  @public c_ptr :: #inline func (self: Self) -> c.ptr.<T> { return c.from_ptr_unpinned(self.p) }
+
+  // The reference the pin was made from.
+  @public get :: #inline func (self: Self) -> *T { return self.p }
+}
+
+// A new zeroed `T`, pinned until the handle's `release`: for an object C keeps
+// the address of for longer than any one scope.
+//
+//     const ctx := mem.new_pinned.<Ctx>()
+//     ctx.get().*.count = 0
+//     register(callback, ctx.c_ptr())
+//     ...
+//     unregister(callback)
+//     ctx.release()
+@public new_pinned :: func <T> () -> PinMut.<T> {
+  const p := new.<T>()
+  pin_object(p)
+  return PinMut.<T> { p: p }
+}
+
+// `n` zeroed elements, pinned until the handle's `release`: a buffer C keeps.
+// An empty one has nothing to pin.
+@public make_pinned :: func <T> (n: usize) -> PinSlice.<T> {
+  const xs := make.<[]T>(n)
+  if n > 0 { pin_object(&xs[0]) }
+  return PinSlice.<T> { xs: xs }
+}
+
+// The pin on a `new_pinned` object: a `Pin` that gives the object back
+// writable.
+@public PinMut :: struct <T> { p: *mut T }
+
+impl <T> PinMut.<T> {
+  // Take this pin off. The object is collected once nothing reaches it.
+  @public release :: func (self: Self) -> void { unpin_object(self.p) }
+
+  // The address, as C takes it.
+  @public c_ptr :: #inline func (self: Self) -> c.ptr.<T> { return c.from_ptr_unpinned(self.p) }
+
+  // The object.
+  @public get :: #inline func (self: Self) -> *mut T { return self.p }
+}
+
+// The pin on a `make_pinned` buffer.
+@public PinSlice :: struct <T> { xs: []mut T }
+
+impl <T> PinSlice.<T> {
+  // Take this pin off. The buffer is collected once nothing reaches it.
+  @public release :: func (self: Self) -> void {
+    if self.xs.len() > 0 { unpin_object(&self.xs[0]) }
+  }
+
+  // The address of the first element, as C takes it; null for an empty buffer.
+  @public c_ptr :: func (self: Self) -> c.ptr.<T> {
+    if self.xs.len() == 0 { return c.null.<T>() }
+    return c.from_ptr_unpinned(&self.xs[0])
+  }
+
+  // The elements.
+  @public slice :: #inline func (self: Self) -> []mut T { return self.xs }
+}

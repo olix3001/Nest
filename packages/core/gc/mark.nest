@@ -1,5 +1,5 @@
 // Marking: from the roots — the shadow stack, the static root tables, the
-// `gc_leak` set — through every object the type descriptors say holds a
+// `gc_leak` set, the pins — through every object the type descriptors say holds a
 // reference. The same walk, with `checking` on, is `NEST_GC_VERIFY`.
 //
 // The descriptor encoding is `nestc/src/lir/gc_desc.rs`'s, a `[N]u32`:
@@ -186,7 +186,7 @@ scan_object :: func (a: usize) -> void {
 // ===< Roots >===
 
 // Visit every root: each shadow-stack frame's live slots, each static root,
-// each leaked object.
+// each leaked object, each pinned one.
 @public(package) roots :: func () -> void {
   const h := heap()
   const checking := h.checking
@@ -229,6 +229,13 @@ scan_object :: func (a: usize) -> void {
       const a := find(p)
       if a != 0 && mark(a) { push(a) }
     }
+    i = i + 1
+  }
+  // The pins, by object start.
+  i = 0
+  while i < h.pins.cap {
+    const a := load(h.pins.keys + i * W)
+    if a != 0 && mark(a) { push(a) }
     i = i + 1
   }
 }

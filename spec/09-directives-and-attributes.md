@@ -526,7 +526,7 @@ guarantee.
   // A Win32 entry point: a C function, C types, called __stdcall.
   @link_name("MessageBoxW")
   message_box :: #callconv("stdcall") extern("c") func (
-    owner: *c.anyopaque, text: c.ptr.<u16>, caption: c.ptr.<u16>, flags: c.uint
+    owner: c.ptr.<c.anyopaque>, text: c.ptr.<u16>, caption: c.ptr.<u16>, flags: c.uint
   ) -> c.int
   ```
 

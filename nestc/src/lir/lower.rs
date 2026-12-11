@@ -318,7 +318,23 @@ pub fn lower_against_libraries(
         let allocator = lang.allocator.and_then(|a| {
             let global = *cx.global_of.get(&a.global)?;
             let m = |d: DefId| cx.func_of.get(&defs.resolve_alias(d)).copied();
-            Some((global, [m(a.alloc)?, m(a.free)?, m(a.collect)?, m(a.leak)?]))
+            // `pin` and `unpin` an impl left out are the trait's defaults,
+            // which do nothing: their slots just return.
+            let optional = |d: Option<DefId>| match d {
+                Some(d) => m(d).map(Some),
+                None => Some(None),
+            };
+            Some((
+                global,
+                [
+                    Some(m(a.alloc)?),
+                    Some(m(a.free)?),
+                    Some(m(a.collect)?),
+                    Some(m(a.leak)?),
+                    optional(a.pin)?,
+                    optional(a.unpin)?,
+                ],
+            ))
         });
         // The write barrier goes to whichever function claims
         // `#lang("gc_barrier")` (`std`'s: the collector's), else nowhere.

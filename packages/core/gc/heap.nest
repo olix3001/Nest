@@ -14,6 +14,13 @@
 // and a division — which is how an interior pointer (a slice into the middle
 // of an array, the data pointer of a `dyn`) keeps its object alive.
 //
+// A **pin** (`gc_pin`, `core/mem`'s `Pin`) is counted per object, in a table
+// from the object's start to its count; a pinned object is a root. A small
+// block holding a pinned object carries `PINNED`: set by the pin, cleared by
+// the sweep and set again for what is still pinned after it, so it is exact
+// after a collection and conservative between two. Nothing reads it while
+// nothing moves; a large object is never moved and needs no flag.
+//
 // Nothing moves. Freed cells go back on their class's free list; an empty
 // block, and a dead large object, go back to the OS.
 
@@ -36,6 +43,7 @@ CLASS: usize :: 2
 NEXT: usize :: 3
 CELLS: usize :: 4
 DIRTY: usize :: 5
+PINNED: usize :: 6
 TOTAL: usize :: 1
 OBJ: usize :: 2
 SIZE: usize :: 3
@@ -79,6 +87,8 @@ MIN_THRESHOLD: usize :: 8388608
   blocks: Table,
   // The `gc_leak` set: payload addresses, to 1.
   leaks: Table,
+  // The pins: object starts, to how many pins each has.
+  pins: Table,
   // Per class: the first free cell (linked through each cell's second word)
   // and the first block (linked through `NEXT`).
   free: [NCLASS]usize,
@@ -115,6 +125,7 @@ MIN_THRESHOLD: usize :: 8388608
   countdown: 0,
   blocks: EMPTY,
   leaks: EMPTY,
+  pins: EMPTY,
   free: .{ 0; NCLASS },
   first: .{ 0; NCLASS },
   large: 0,
@@ -351,12 +362,13 @@ unlink_large :: func (rec: usize) -> void {
 // `free(p)`: the escape analysis or a `drop` says nothing reads `p` again. A
 // hint, taken only when `p` is the payload of a live object; under
 // `NEST_GC_POISON` the object is filled with 0xDB and never reused. It also
-// ends a `gc_leak`.
+// ends a `gc_leak` and every pin.
 @public(package) release :: func (p: usize) -> void {
   if p == 0 { return }
   remove(&mut HEAP.leaks, p)
   const a := find(p)
   if a == 0 || a + HEADER != p { return }
+  remove(&mut HEAP.pins, a)
   const rec := owner(a)
   if field(rec, KIND) == SMALL {
     clear_bit(rec + STARTS, granule(rec, a))
@@ -383,6 +395,42 @@ unlink_large :: func (rec: usize) -> void {
 // `gc_leak(p)`: keep `p`'s object alive until `release(p)`.
 @public(package) add_leak :: func (p: usize) -> void {
   if p != 0 { put(&mut HEAP.leaks, p, 1) }
+}
+
+// One pin more on the object `p` points into; nothing when `p` is not in the
+// heap (a static, the stack, C's memory), which never moves anyway.
+@public(package) add_pin :: func (p: usize) -> void {
+  const a := find(p)
+  if a == 0 { return }
+  put(&mut HEAP.pins, a, get(&mut HEAP.pins, a) + 1)
+  const rec := owner(a)
+  if field(rec, KIND) == SMALL { set_field(rec, PINNED, 1) }
+}
+
+// One pin fewer on the object `p` points into: the last one ends it.
+@public(package) take_pin :: func (p: usize) -> void {
+  const a := find(p)
+  if a == 0 { return }
+  const n := get(&mut HEAP.pins, a)
+  if n > 1 {
+    put(&mut HEAP.pins, a, n - 1)
+  } else if n == 1 {
+    remove(&mut HEAP.pins, a)
+  }
+}
+
+// After a sweep, which cleared `PINNED`: set it again on every small block
+// holding an object still pinned.
+@public(package) mark_pinned :: func () -> void {
+  let mut i: usize := 0
+  while i < HEAP.pins.cap {
+    const a := load(HEAP.pins.keys + i * W)
+    if a != 0 {
+      const rec := owner(a)
+      if rec != 0 && field(rec, KIND) == SMALL { set_field(rec, PINNED, 1) }
+    }
+    i = i + 1
+  }
 }
 
 // ===< Sweeping >===
@@ -471,6 +519,7 @@ sweep_block :: func (b: usize) -> usize {
   }
   fill(b + MARKS, 0, BITMAP)
   set_field(b, DIRTY, 0)
+  set_field(b, PINNED, 0)
   return used + kept
 }
 

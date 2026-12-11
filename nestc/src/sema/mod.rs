@@ -45,6 +45,7 @@ pub mod collect;
 pub mod decl;
 pub mod def;
 pub mod desugar;
+pub mod ffi;
 pub mod fields;
 pub mod impls;
 pub mod imports;
@@ -551,6 +552,7 @@ pub fn analyze(session: &mut Session, entry: FileId) {
     check_lang_hooks(session);
     resolve_global_allocator(session, entry_pkg.as_deref());
     report_collector_allocations(session);
+    ffi::check(session);
 
     // The backstop, and it runs **only when nothing else spoke**: an error type
     // that reached here with no diagnostic behind it is a defect in this
@@ -1603,6 +1605,8 @@ fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
                 free,
                 collect,
                 leak,
+                pin: method("pin"),
+                unpin: method("unpin"),
             });
         }
         _ => {

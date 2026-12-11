@@ -153,10 +153,12 @@ pub const INTRINSICS: &[IntrinsicRow] = &[
     // It is declared by whatever library owns the trait, which is why the row
     // is not tied to one: `core` cannot name a trait `std` has not written.
     plain("member_dyn"),
-    // The collector (§6.4.1). All four yield `void`.
+    // The collector (§6.4.1). All of them yield `void`. `gc_unpin` is
+    // `core/mem`'s `Pin` releasing what `gc_pin` took.
     plain("gc_collect"),
     plain("gc_keep_alive"),
     plain("gc_pin"),
+    plain("gc_unpin"),
     plain("gc_leak"),
 ];
 

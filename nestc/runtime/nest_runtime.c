@@ -31,7 +31,8 @@
  *   checks the shadow stack and the static root tables; at exit the counts
  *   are printed to stderr, so a test can see that roots were found at all.
  * - `NEST_GC_STRESS=<n>`: collect at every `n`th allocation (`1`, or any
- *   value that is not a number: every one) — what shakes out a missing root.
+ *   value that is not a number: every one; empty: never) — what shakes out
+ *   a missing root.
  *
  * ## Building
  *
@@ -358,10 +359,10 @@ uint32_t nest_gc_options(void) {
 }
 
 /* Every how many allocations a collection is forced: 0 for never (no
- * `NEST_GC_STRESS`). */
+ * `NEST_GC_STRESS`, or an empty one). */
 size_t nest_gc_stress(void) {
     const char *s = getenv("NEST_GC_STRESS");
-    if (!s) {
+    if (!s || !*s) {
         return 0;
     }
     char *end;

@@ -718,8 +718,10 @@ pub enum Intrinsic {
     GcCollect,
     /// Keep this reference reachable across the point (§6.4.1).
     GcKeepAlive,
-    /// Pin this object for the duration (§6.4.1).
+    /// Pin this object: one more pin on its count (§6.4.1).
     GcPin,
+    /// Take one pin off this object's count (`core/mem`'s `Pin`).
+    GcUnpin,
     /// Keep this object alive until it is dropped (§6.4.1).
     GcLeak,
     /// An intrinsic this lowering has no case for.
@@ -745,6 +747,7 @@ impl Intrinsic {
             Intrinsic::GcCollect => "gc_collect",
             Intrinsic::GcKeepAlive => "gc_keep_alive",
             Intrinsic::GcPin => "gc_pin",
+            Intrinsic::GcUnpin => "gc_unpin",
             Intrinsic::GcLeak => "gc_leak",
             Intrinsic::Unknown(s) => s.as_str(),
         }
@@ -763,6 +766,7 @@ impl Intrinsic {
             "gc_collect" => Intrinsic::GcCollect,
             "gc_keep_alive" => Intrinsic::GcKeepAlive,
             "gc_pin" => Intrinsic::GcPin,
+            "gc_unpin" => Intrinsic::GcUnpin,
             "gc_leak" => Intrinsic::GcLeak,
             _ => Intrinsic::Unknown(name.clone()),
         }

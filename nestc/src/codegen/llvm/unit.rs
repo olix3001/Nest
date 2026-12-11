@@ -3238,11 +3238,24 @@ impl<'ctx> Cx<'ctx, '_> {
                 self.builder.build_call(collect, &[], "").map_err(failed)?;
                 Ok(())
             }
-            // Both are statements *about* a conservative collector that it does
-            // not need: it scans the stack, so a value still in a slot is
-            // already alive and a pinned one already never moves. They become
-            // instructions the day the collector does.
-            Intrinsic::GcKeepAlive | Intrinsic::GcPin => Ok(()),
+            // A use and nothing more: what it does is extend the live range
+            // the root analysis sees, which already happened in LIR.
+            Intrinsic::GcKeepAlive => Ok(()),
+            // One pin more or less on the object, the global allocator's to
+            // count: a pinned object is a root and never moves.
+            Intrinsic::GcPin | Intrinsic::GcUnpin => {
+                let v = self.operand(fx, f, &args[0], &Ty::ptr(Ty::Bool))?;
+                let symbol = if matches!(which, Intrinsic::GcPin) {
+                    crate::lir::entry::PIN
+                } else {
+                    crate::lir::entry::UNPIN
+                };
+                let pin = self.runtime(symbol, &[self.ptr().into()], None);
+                self.builder
+                    .build_call(pin, &[v.into()], "")
+                    .map_err(failed)?;
+                Ok(())
+            }
             // The object becomes a root until `drop` releases it, which is
             // the global allocator's to track: its `free` is where a drop ends
             // up.

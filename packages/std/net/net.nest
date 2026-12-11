@@ -70,7 +70,7 @@ impl TcpListener {
     let len: *mut c.uint := new.<c.uint>()
     loop {
       len.* = cast.<c.uint>(SOCKADDR_ROOM)
-      let fd: c.int := libc.accept(self.fd, c.from_ptr.<u8>(&room[0]), c.from_ptr.<c.uint>(len))
+      let fd: c.int := libc.accept(self.fd, c.from_ptr_unpinned.<u8>(&room[0]), c.from_ptr_unpinned.<c.uint>(len))
       if fd >= 0 {
         no_sigpipe(fd)
         return .ok(TcpStream { fd: fd, peer: address_text(cast.<[]u8>(room)) })
@@ -120,7 +120,7 @@ impl io.Read for TcpStream {
   read :: func (self: *mut TcpStream, into: []mut u8) -> Result.<usize, io.Error> {
     if into.len() == 0 { return .ok(0) }
     loop {
-      let n: c.ssize_t := libc.recv(self.fd, c.from_ptr.<u8>(&into[0]), into.len(), 0)
+      let n: c.ssize_t := libc.recv(self.fd, c.from_ptr_unpinned.<u8>(&into[0]), into.len(), 0)
       if n >= 0 { return .ok(cast.<usize>(n)) }
       let r: sys.Res := failure()
       if r.interrupted() == false { return .err(io.error_of("read", self.peer, r)) }
@@ -132,7 +132,7 @@ impl io.Write for TcpStream {
   write :: func (self: *mut TcpStream, bytes: []u8) -> Result.<usize, io.Error> {
     if bytes.len() == 0 { return .ok(0) }
     loop {
-      let n: c.ssize_t := libc.send(self.fd, c.from_ptr.<u8>(&bytes[0]), bytes.len(), libc.MSG_NOSIGNAL)
+      let n: c.ssize_t := libc.send(self.fd, c.from_ptr_unpinned.<u8>(&bytes[0]), bytes.len(), libc.MSG_NOSIGNAL)
       if n >= 0 { return .ok(cast.<usize>(n)) }
       let r: sys.Res := failure()
       if r.interrupted() == false { return .err(io.error_of("write", self.peer, r)) }
@@ -157,12 +157,12 @@ open :: func (addr: str, listening: bool) -> Result.<c.int, io.Error> {
   hints.socktype = libc.SOCK_STREAM
   if listening { hints.flags = libc.AI_PASSIVE }
   let found: *mut c.ptr.<AddrInfo> := new.<c.ptr.<AddrInfo>>()
-  // Both strings stay slices the collector traces until the call
-  // (`sys.nul_terminated`).
-  let host_bytes: []u8 := sys.nul_terminated(host)
-  let port_bytes: []u8 := sys.nul_terminated(port)
-  let node: c.cstr := if host.len() == 0 { c.null.<c.char>() } else { sys.cstr_at(host_bytes) }
-  if libc.getaddrinfo(node, sys.cstr_at(port_bytes), c.from_ptr.<AddrInfo>(hints), c.from_ptr.<c.ptr.<AddrInfo>>(found)) != 0 {
+  const host_c := c.to_cstr(host)
+  defer host_c.release()
+  const port_c := c.to_cstr(port)
+  defer port_c.release()
+  let node: c.cstr := if host.len() == 0 { c.null() } else { host_c.c_ptr() }
+  if libc.getaddrinfo(node, port_c.c_ptr(), c.from_ptr_unpinned(hints), c.from_ptr_unpinned(found)) != 0 {
     return .err(io.error_of("resolve", addr, sys.Res { n: -1, err: libc.EHOSTUNREACH }))
   }
   let mut last: sys.Res := sys.Res { n: -1, err: libc.EHOSTUNREACH }
@@ -229,7 +229,7 @@ set_option :: func (fd: c.int, name: c.int) -> void {
   one.* = 1
   // A flag that does not take is not worth failing the socket over: each one
   // here makes a socket behave better, and none is what makes it work.
-  if libc.setsockopt(fd, libc.SOL_SOCKET, name, c.from_ptr.<c.int>(one), cast.<c.uint>(size_of.<c.int>())) < 0 { return }
+  if libc.setsockopt(fd, libc.SOL_SOCKET, name, c.from_ptr_unpinned.<c.int>(one), cast.<c.uint>(size_of.<c.int>())) < 0 { return }
 }
 
 // A write to a closed peer answers `EPIPE` rather than stopping the process.
@@ -250,7 +250,7 @@ local :: func (fd: c.int) -> Result.<str, io.Error> {
   let room: []mut u8 := make.<[]u8>(SOCKADDR_ROOM)
   let len: *mut c.uint := new.<c.uint>()
   len.* = cast.<c.uint>(SOCKADDR_ROOM)
-  if libc.getsockname(fd, c.from_ptr.<u8>(&room[0]), c.from_ptr.<c.uint>(len)) < 0 {
+  if libc.getsockname(fd, c.from_ptr_unpinned.<u8>(&room[0]), c.from_ptr_unpinned.<c.uint>(len)) < 0 {
     return .err(io.error_of("local address", "", failure()))
   }
   return .ok(address_text(cast.<[]u8>(room)))
@@ -269,7 +269,7 @@ address_text :: func (sa: []u8) -> str {
   let port: u32 := cast.<u32>(sa[2]) * 256 + cast.<u32>(sa[3])
   let text: []mut u8 := make.<[]u8>(64)
   let (at, v6) := if family == libc.AF_INET { (4, false) } else if family == libc.AF_INET6 { (8, true) } else { return "" }
-  let host: c.cstr := libc.inet_ntop(family, c.from_ptr.<u8>(&sa[at]), c.from_ptr.<u8>(&text[0]), 64)
+  let host: c.cstr := libc.inet_ntop(family, c.from_ptr_unpinned.<u8>(&sa[at]), c.from_ptr_unpinned.<u8>(&text[0]), 64)
   if host.is_null() { return "" }
   if v6 { return f"[{c.from_cstr(host)}]:{port}" }
   return f"{c.from_cstr(host)}:{port}"
