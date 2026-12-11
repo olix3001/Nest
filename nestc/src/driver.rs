@@ -31,7 +31,8 @@ usage: nestc [options] <file.nest>
 
 options:
   -o <path>              where to write the output; with several codegen units,
-                         the base that each unit's name is appended to
+                         the base that each unit's name is appended to. A
+                         program for Windows named with no extension gets .exe
   --target <triple>      the machine to generate code for (default: the host)
   --emit <list>          comma-separated, any of:
                            link                 an executable, linked (default)
@@ -776,6 +777,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<ExitCode, String> {
             let mut link_options = link_options.clone();
             link_options.std_runtime = session.options.std_runtime;
             link_options.entry = own_entry(&session);
+            link_options.windows = session.options.target.os == "windows";
             link_program(
                 backend.as_mut(),
                 &program,
@@ -1006,10 +1008,15 @@ fn link_program(
 
     // With no `-o`, the entry file's stem and no extension: `prog.nest` becomes
     // `prog`, which is what a person who just typed the file name wants back.
-    let program_path = match out {
+    // Except on Windows, which finds a program by its `.exe`: there a name
+    // with no extension gets that one.
+    let mut program_path = match out {
         Some(p) => p.to_path_buf(),
         None => PathBuf::from(Path::new(entry).file_stem().unwrap_or_default()),
     };
+    if options.windows && program_path.extension().is_none() {
+        program_path.set_extension("exe");
+    }
 
     let scratch = Scratch::new(obj_dir, entry)?;
     let objects = write_units(

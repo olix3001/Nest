@@ -1153,6 +1153,12 @@ fn a_program_links_and_runs() {
         ),
     ] {
         let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+        // The host's target, which the program is linked and run on: `std`
+        // declares what it calls per target (`std/os/libc.nest`).
+        session.options.target = LlvmBackend::default()
+            .target_info(None)
+            .expect("the host resolves")
+            .target();
         session.options.std_runtime = true;
         let file = session.load_entry("main").expect("entry loads");
         analyze(&mut session, file);
@@ -1293,8 +1299,10 @@ fn many_units_make_one_object() {
 /// the arguments the synthesized entry point now takes from the startup and
 /// hands to the runtime. A failure anywhere shows up here as a status naming
 /// the check that failed, which is why each one returns its own number.
+///
+/// On Windows, `true` is whichever is on `PATH` (Git for Windows has one), and
+/// a program that is not found is `spawn`'s error rather than a status 127.
 #[test]
-#[cfg_attr(windows, ignore = "`std` has no Windows backing for processes yet")]
 fn the_std_floor_reads_writes_spawns_and_reads_its_arguments() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -1314,8 +1322,11 @@ process :: import <std/os/process>
 env :: import <std/os/env>
 s :: import <std/text/str>
 col :: import <std/collections>
+{{ OS }} :: import <core/target>
 
 PATH_OF: str :: \"{path}\"
+
+windows :: func () -> bool {{ return OS.match {{ .Windows => true, _ => false }} }}
 
 main :: func () -> i32 {{
   // Written, read back, and gone again.
@@ -1351,17 +1362,18 @@ main :: func () -> i32 {{
   // A child process, run to completion, and one that does not exist.
   let ran: process.Status := process.run(\"true\", .{{ }}).match {{ .ok(st) => st, .err(_) => {{ return 18 }} }}
   if ran.ok() == false {{ return 19 }}
-  let missing: process.Status := process.run(\"nest_no_such_program\", .{{ }}).match {{
-    .ok(st) => st, .err(_) => {{ return 20 }},
+  process.run(\"nest_no_such_program\", .{{ }}).match {{
+    .ok(st) => {{ if windows() || st.code() != 127 {{ return 21 }} }},
+    .err(e) => {{ if windows() == false || e.not_found() == false {{ return 20 }} }},
   }}
-  if missing.code() != 127 {{ return 21 }}
 
   // And stdout, which is what the test reads back.
   io.println(\"the floor holds\")
   return 0
 }}
 ",
-        path = scratch.to_string_lossy()
+        // A Nest string reads `\` as an escape; Windows takes `/` as well.
+        path = scratch.to_string_lossy().replace('\\', "/")
     );
 
     // **The target has to be the host's**, and asking the backend is the only
@@ -1598,15 +1610,20 @@ fn run_on_host_in_mode(
     objects.extend(extra_objects.iter().cloned());
     // Without `std`, without its runtime: a program that still needed any of
     // it does not link.
-    let link = crate::codegen::link::LinkOptions {
+    let mut link = crate::codegen::link::LinkOptions {
         std_runtime: !no_std,
         entry: crate::driver::own_entry(&session),
         ..Default::default()
     };
+    // On Windows a stack's size is the executable's own, set when it is linked
+    // (there is no `ulimit` to set it with when it starts; see `with_stack`).
+    if let (true, Some(bytes)) = (cfg!(windows), stack) {
+        link.args.push(format!("-Wl,/STACK:{bytes}"));
+    }
     crate::codegen::link::link(&objects, &exe, &link).unwrap_or_else(|e| panic!("linking:\n{e}"));
     let mut command = match stack {
-        None => std::process::Command::new(&exe),
-        Some(bytes) => with_stack(&exe, bytes),
+        Some(bytes) if !cfg!(windows) => with_stack(&exe, bytes),
+        _ => std::process::Command::new(&exe),
     };
     command.envs(env.iter().copied());
     let mut out = command.output().expect("it runs");
@@ -1902,10 +1919,6 @@ fn trapped(status: &std::process::ExitStatus) -> bool {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "limits the stack with `sh -c ulimit`, which Windows does not have"
-)]
 fn recursion_past_the_end_of_the_stack_traps() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -2720,9 +2733,10 @@ fn a_no_std_program_allocates_from_its_own_allocator() {
 /// A program that claims `#lang("start")` itself is started there: no entry
 /// is generated, and its claim is the process's entry point — what a program
 /// for bare metal writes. Run on macOS, where the kernel still loads
-/// `libSystem` and a returned status is the exit status.
+/// `libSystem`, and on Windows, where the image's entry is called by the
+/// loader: on both a returned status is the exit status.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn a_program_s_own_start_is_where_it_starts() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
@@ -2969,10 +2983,6 @@ int64_t bump_big24(Big24 x) {
 "#;
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_aggregate_crosses_at_the_real_machine_convention() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3032,10 +3042,6 @@ pair16_after7 :: extern("c") func (
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_aggregate_on_the_stack_takes_the_slot_the_abi_says() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3141,10 +3147,6 @@ float f2_after7(double a, double b, double c, double d, double e, double f,
 "#;
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the Win64 C calling convention for aggregates is not implemented yet"
-)]
 fn an_extern_c_float_aggregate_crosses_at_the_real_machine_convention() {
     let ran = run_on_host_with_c_shim(
         r#"
@@ -3291,6 +3293,12 @@ crowded :: extern("c") func (a: i64, b: i64, c: i64, d: i64, e: i64, v: P16) -> 
 fn run_status(src: &str) -> Option<i32> {
     crate::codegen::link::built_runtime()?;
     let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
+    // The host's target, which the program is linked and run on: `std`
+    // declares what it calls per target (`std/os/libc.nest`).
+    session.options.target = LlvmBackend::default()
+        .target_info(None)
+        .expect("the host resolves")
+        .target();
     session.options.std_runtime = true;
     let file = session.load_entry("main").expect("entry loads");
     analyze(&mut session, file);
@@ -4212,10 +4220,6 @@ main :: func () -> i32 {
 /// libcalls a platform may not have (`__addtf3` is not on macOS), and it
 /// prints its own exact shortest digits.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "f128 does not cross into nest_builtins.c at the Win64 calling convention yet"
-)]
 fn f128_computes_compares_converts_and_prints() {
     let src = r#"
 { Buf, start, end, Display } :: import <core/fmt>

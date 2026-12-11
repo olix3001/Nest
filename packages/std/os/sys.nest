@@ -6,6 +6,10 @@
 // the same signatures, syscalls underneath — and `io`, `fs` and `process` do
 // not change. Only the libc backing is written today.
 //
+// Windows is the same file: most of POSIX is in its C runtime under the same
+// names, and where it is not, a function here comes twice under `#when` —
+// starting a process (`spawn`), waiting for one, and an error's message.
+//
 // It is not re-exported from `std.nest`, so `import <std/os/sys>` does not
 // resolve: the names here are `std`'s own business, and a program that wants
 // the raw surface has `<std/os/libc>`, which is exposed on purpose.
@@ -31,6 +35,7 @@ c :: import <core/c>
 { install_collector } :: import "../rt/alloc.nest"
 libc :: import "libc.nest"
 { transmute, new, make } :: import <core/mem>
+{ OS } :: import <core/target>
 
 /// What a call to the outside world answered: what it did, or why it did not.
 ///
@@ -76,10 +81,18 @@ impl Res {
 @public open :: func (path: str, flags: c.int, mode: c.uint) -> Res {
   const name := c.to_cstr(path)
   defer name.release()
-  let fd: c.int := libc.open(name.c_ptr(), flags, mode)
+  let fd: c.int := libc.open(name.c_ptr(), flags + open_flags(), mode)
   if fd < 0 { return failed() }
   return ok(cast.<isize>(fd))
 }
+
+// What every `open` adds on this target: on Windows, bytes untranslated and a
+// descriptor a started process does not inherit, which is what POSIX's are
+// without asking (`exec` keeps only what is dup'd onto 0, 1 and 2).
+#when(not(os = .Windows))
+open_flags :: #inline func () -> c.int { return 0 }
+#when(os = .Windows)
+open_flags :: #inline func () -> c.int { return libc.O_BINARY + libc.O_NOINHERIT }
 
 @public close :: func (fd: c.int) -> Res {
   if libc.close(fd) < 0 { return failed() }
@@ -219,8 +232,51 @@ impl Res {
 
 // ===< Processes >===
 
+/// Start `argv[0]` (searched for on `PATH`) with `argv`, its stdout `out`
+/// unless that is negative, and answer its id.
+///
+/// On POSIX this is `fork` and `exec`, and the child also closes `also_close` when
+/// that is not negative — the end of a pipe it must not hold. **A failed `exec`
+/// ends the child**, with status 127, the status a shell uses for "command not
+/// found": the child is a copy of this process, and returning from here would
+/// run the rest of the program a second time. **It allocates nothing** between
+/// the `fork` and the `exec`: the table `argv` is addresses, which the
+/// collector does not follow.
+@public
+#when(not(os = .Windows))
+spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
+  let forked: Res := fork()
+  if forked.failed() { return forked }
+  if forked.n == 0 {
+    if out >= 0 {
+      if dup2(out, libc.STDOUT).failed() { exit(127) }
+      let closed: Res := close(out)
+    }
+    if also_close >= 0 {
+      let closed: Res := close(also_close)
+    }
+    exec(argv)
+    exit(127)
+  }
+  return forked
+}
+
+/// On Windows a process is started whole (`CreateProcessW`, by way of the
+/// runtime), so there is no child until the program is found: one that is not
+/// there is this call's error, `ENOENT`, rather than a status. `also_close` is
+/// unused — nothing is inherited unless it is asked for.
+@public
+#when(os = .Windows)
+spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
+  let pid: c.int := libc.nest_spawn(argv, out)
+  if pid < 0 { return failed() }
+  return ok(cast.<isize>(pid))
+}
+
 /// Duplicate this process. `0` in the child, the child's id in the parent.
-@public fork :: func () -> Res {
+@public
+#when(not(os = .Windows))
+fork :: func () -> Res {
   let pid: c.int := libc.fork()
   if pid < 0 { return failed() }
   return ok(cast.<isize>(pid))
@@ -233,7 +289,9 @@ impl Res {
 ///
 /// **It allocates nothing**: `argv` is a table of addresses, which the
 /// collector does not follow, so an allocation here could collect it.
-@public exec :: func (argv: c.ptr.<c.cstr>) -> Res {
+@public
+#when(not(os = .Windows))
+exec :: func (argv: c.ptr.<c.cstr>) -> Res {
   let file: c.cstr := c.ptr.<c.char> { addr: transmute.<*usize>(argv.addr_of()).* }
   libc.execvp(file, argv)
   return failed()
@@ -242,9 +300,20 @@ impl Res {
 /// Wait for `pid` and answer the raw status word.
 ///
 /// Reading that word is `process`'s job: `WIFEXITED` and friends are macros, and
-/// what they are macros *over* is the same on every target here — the low seven
-/// bits are the terminating signal and the next eight are the exit code.
-@public wait :: func (pid: c.int) -> Res {
+/// what they are macros *over* is the same on every POSIX target — the low seven
+/// bits are the terminating signal and the next eight are the exit code. On
+/// Windows the word is the exit code, all 32 bits of it.
+@public
+#when(os = .Windows)
+wait :: func (pid: c.int) -> Res {
+  let slot: *mut c.uint := new.<c.uint>()
+  if libc.nest_wait(pid, c.from_ptr_unpinned(slot)) < 0 { return failed() }
+  return ok(cast.<isize>(cast.<i32>(slot.*)))
+}
+
+@public
+#when(not(os = .Windows))
+wait :: func (pid: c.int) -> Res {
   let slot: *mut c.int := new.<c.int>()
   loop {
     let got: c.int := libc.waitpid(pid, c.from_ptr_unpinned(slot), 0)
@@ -358,7 +427,29 @@ _exit_now :: #inline func (status: c.int) -> never { libc._exit(status) }
 /// The copy is not optional: `strerror` returns a pointer into a buffer the
 /// library owns and may reuse on the next call, so a `str` borrowing it would
 /// change underneath whoever kept it.
-@public message :: func (code: c.int) -> str {
+@public
+#when(not(os = .Windows))
+message :: func (code: c.int) -> str { return c_message(code) }
+
+/// On Windows a socket call's code is Winsock's, numbered from 10000, and the
+/// system has the words for it rather than the C runtime.
+@public
+#when(os = .Windows)
+message :: func (code: c.int) -> str {
+  if code < 10000 { return c_message(code) }
+  let buf: []mut u8 := make.<[]u8>(512)
+  let mut n: usize := cast.<usize>(libc.FormatMessageA(
+    libc.FORMAT_MESSAGE_SYSTEM, c.null(), cast.<c.uint>(code), 0,
+    c.from_ptr_unpinned.<u8>(&buf[0]), 512, c.null()))
+  if n == 0 { return c_message(code) }
+  // The system ends its messages with a full stop and a line break, which the
+  // C runtime's do not.
+  while n > 0 && (buf[n - 1] == 10 || buf[n - 1] == 13 || buf[n - 1] == 32 || buf[n - 1] == 46) { n = n - 1 }
+  return cast.<str>(buf[0..<n])
+}
+
+// The C runtime's message for an `errno`.
+c_message :: func (code: c.int) -> str {
   let borrowed: str := c.from_cstr(libc.strerror(code))
   let src: []u8 := borrowed.as_bytes()
   let out: []mut u8 := make.<[]u8>(src.len())

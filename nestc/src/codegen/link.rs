@@ -76,6 +76,10 @@ pub struct LinkOptions {
     /// with no C startup before it, and a program built with `--no-std` is
     /// linked without the C library too.
     pub entry: Option<String>,
+    /// Whether the program is for Windows, whose linker (MSVC's, driven by
+    /// clang) takes other flags than `ld` and whose executables end in `.exe`.
+    /// The host's answer by default; the driver sets the target's.
+    pub windows: bool,
 }
 
 impl Default for LinkOptions {
@@ -91,6 +95,7 @@ impl Default for LinkOptions {
             runtime: None,
             std_runtime: true,
             entry: None,
+            windows: cfg!(windows),
         }
     }
 }
@@ -175,14 +180,29 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     if let Some(builtins) = built("libnest_builtins.a", BUILTINS) {
         command.arg(builtins);
     }
-    if cfg!(windows) {
+    if options.windows && options.entry.is_none() {
         // What `libgcc` is elsewhere: the arithmetic no instruction does that
         // LLVM lowers to calls (`__extendhfsf2` for an `f16`, and kin). MSVC's
         // libraries have none of it; clang's own builtins do.
         command.arg("-rtlib=compiler-rt");
     }
     if let Some(entry) = &options.entry {
-        if cfg!(target_os = "macos") {
+        if options.windows {
+            // No C runtime: the entry is the image's, and a console program's.
+            // `nest_mem` brings what the C library would have (`memcpy`,
+            // `_fltused`, `__chkstk`), and clang's builtins the arithmetic —
+            // named by path, since `-nostdlib` leaves out the `-rtlib` one.
+            // `/nodefaultlib` keeps the libraries the runtime's own objects
+            // ask for by name out too.
+            command.args(["-nostdlib", "-Wl,/nodefaultlib", "-Wl,/subsystem:console"]);
+            command.arg(format!("-Wl,/entry:{entry}"));
+            if let Some(mem) = built("libnest_mem.a", MEM) {
+                command.arg(mem);
+            }
+            if let Some(rt) = compiler_rt(&options.linker) {
+                command.arg(rt);
+            }
+        } else if cfg!(target_os = "macos") {
             // Every macOS executable links `libSystem`, and the kernel starts
             // none without it: only the entry changes. A C symbol there carries
             // a leading underscore the program's name does not.
@@ -212,6 +232,19 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
         command.arg(format!("-l{lib}"));
     }
 
+    // Windows will not let a running program be overwritten — twig building
+    // itself, say — but will let it be renamed. So an existing output is moved
+    // aside first, and removed afterwards if nothing is running it any more.
+    let aside = if cfg!(windows) && out.exists() {
+        let mut aside = out.as_os_str().to_owned();
+        aside.push(".old");
+        let aside = PathBuf::from(aside);
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(out, &aside).ok().map(|_| aside)
+    } else {
+        None
+    };
+
     let done = command.output().map_err(|e| {
         format!(
             "cannot run the linker `{}`: {e}\nset another with `-C linker=<path>`",
@@ -220,10 +253,27 @@ pub fn link(objects: &[PathBuf], out: &Path, options: &LinkOptions) -> Result<()
     })?;
     say(&done.stdout, &mut std::io::stdout());
     say(&done.stderr, &mut std::io::stderr());
+    if let Some(aside) = aside {
+        let _ = std::fs::remove_file(aside);
+    }
     if !done.status.success() {
         return Err(format!("`{}` failed: {}", options.linker, done.status));
     }
     Ok(())
+}
+
+/// The path of clang's builtins library, as the linker driver reports it, or
+/// `None` when it does not answer (it is not clang).
+fn compiler_rt(linker: &str) -> Option<PathBuf> {
+    let out = Command::new(linker)
+        .args(["-rtlib=compiler-rt", "--print-libgcc-file-name"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    path.exists().then_some(path)
 }
 
 /// Write what the linker said, **as bytes**: a linker names files, and a path

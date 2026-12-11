@@ -100,7 +100,9 @@ Without `std`, such a program is linked with **no C library and no C startup**
 (`-nostdlib -static`), only with what generated code itself needs: the
 builtins (`f128` in software) and `memcpy`, `memset`, `memmove` and `memcmp`,
 which a compiler lowers some copies to. On macOS, where every executable links
-`libSystem`, only the entry point changes.
+`libSystem`, only the entry point changes. On Windows the program is a console
+program whose image entry is the claiming function, linked with no C runtime;
+returning from it ends the process with that status.
 
 A program *with* `std` may claim `#lang("start")` too; it then starts before
 `std`'s runtime is initialized, and should call `std`'s start sequence

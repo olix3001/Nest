@@ -26,6 +26,13 @@
 // IPv6 one in brackets (`[::1]:8080`), and an empty host (`":8080"`) listens on
 // every interface. `getaddrinfo` does the resolving, so both families work and
 // the first address that accepts the call is the one used.
+//
+// ### On Windows
+//
+// The calls are Winsock's, which are the same ones with a socket that is a
+// handle rather than a descriptor (`libc.Socket`), closed by `closesocket`, and
+// failures reported by `WSAGetLastError` rather than `errno`. Those three are
+// the functions below that come twice, under `#when`.
 
 io :: import "../io/io.nest"
 sys :: import "../os/sys.nest"
@@ -37,14 +44,14 @@ c :: import <core/c>
 
 /// A socket waiting for connections, made by `listen`.
 @public(fields: package) TcpListener :: struct {
-  fd: c.int,
+  fd: libc.Socket,
 }
 
 /// One connection, made by `connect` or handed out by `TcpListener.accept`.
 ///
 /// It is **not closed for you**: `close` it when done, as a `File` is.
 @public(fields: package) TcpStream :: struct {
-  fd: c.int,
+  fd: libc.Socket,
   /// The other end, `host:port`.
   peer: str,
 }
@@ -53,13 +60,13 @@ c :: import <core/c>
 /// interface, or port `0` for whichever one the system has free (ask
 /// `local_addr()` which it was).
 @public listen :: func (addr: str) -> Result.<TcpListener, io.Error> {
-  let fd: c.int := open(addr, true).?
+  let fd: libc.Socket := open(addr, true).?
   return .ok(TcpListener { fd: fd })
 }
 
 /// Connect to `addr`, `"example.com:80"` or `"[::1]:8080"`.
 @public connect :: func (addr: str) -> Result.<TcpStream, io.Error> {
-  let fd: c.int := open(addr, false).?
+  let fd: libc.Socket := open(addr, false).?
   return .ok(TcpStream { fd: fd, peer: addr })
 }
 
@@ -70,8 +77,8 @@ impl TcpListener {
     let len: *mut c.uint := new.<c.uint>()
     loop {
       len.* = cast.<c.uint>(SOCKADDR_ROOM)
-      let fd: c.int := libc.accept(self.fd, c.from_ptr_unpinned.<u8>(&room[0]), c.from_ptr_unpinned.<c.uint>(len))
-      if fd >= 0 {
+      let fd: libc.Socket := libc.accept(self.fd, c.from_ptr_unpinned.<u8>(&room[0]), c.from_ptr_unpinned.<c.uint>(len))
+      if fd != libc.INVALID_SOCKET {
         no_sigpipe(fd)
         return .ok(TcpStream { fd: fd, peer: address_text(cast.<[]u8>(room)) })
       }
@@ -120,7 +127,7 @@ impl io.Read for TcpStream {
   read :: func (self: *mut TcpStream, into: []mut u8) -> Result.<usize, io.Error> {
     if into.len() == 0 { return .ok(0) }
     loop {
-      let n: c.ssize_t := libc.recv(self.fd, c.from_ptr_unpinned.<u8>(&into[0]), into.len(), 0)
+      let n: isize := recv(self.fd, into)
       if n >= 0 { return .ok(cast.<usize>(n)) }
       let r: sys.Res := failure()
       if r.interrupted() == false { return .err(io.error_of("read", self.peer, r)) }
@@ -132,13 +139,43 @@ impl io.Write for TcpStream {
   write :: func (self: *mut TcpStream, bytes: []u8) -> Result.<usize, io.Error> {
     if bytes.len() == 0 { return .ok(0) }
     loop {
-      let n: c.ssize_t := libc.send(self.fd, c.from_ptr_unpinned.<u8>(&bytes[0]), bytes.len(), libc.MSG_NOSIGNAL)
+      let n: isize := send(self.fd, bytes)
       if n >= 0 { return .ok(cast.<usize>(n)) }
       let r: sys.Res := failure()
       if r.interrupted() == false { return .err(io.error_of("write", self.peer, r)) }
     }
   }
 }
+
+// One `recv` into `into` (not empty): how many bytes arrived, or `-1`.
+#when(not(os = .Windows))
+recv :: func (fd: libc.Socket, into: []mut u8) -> isize {
+  return libc.recv(fd, c.from_ptr_unpinned.<u8>(&into[0]), into.len(), 0)
+}
+
+// Winsock counts in `int`, so a larger buffer is offered a part at a time.
+#when(os = .Windows)
+recv :: func (fd: libc.Socket, into: []mut u8) -> isize {
+  let n: usize := if into.len() > CHUNK { CHUNK } else { into.len() }
+  return cast.<isize>(libc.recv(fd, c.from_ptr_unpinned.<u8>(&into[0]), cast.<c.int>(n), 0))
+}
+
+// One `send` of `bytes` (not empty): how many were taken, or `-1`.
+#when(not(os = .Windows))
+send :: func (fd: libc.Socket, bytes: []u8) -> isize {
+  return libc.send(fd, c.from_ptr_unpinned.<u8>(&bytes[0]), bytes.len(), libc.MSG_NOSIGNAL)
+}
+
+#when(os = .Windows)
+send :: func (fd: libc.Socket, bytes: []u8) -> isize {
+  let n: usize := if bytes.len() > CHUNK { CHUNK } else { bytes.len() }
+  return cast.<isize>(libc.send(fd, c.from_ptr_unpinned.<u8>(&bytes[0]), cast.<c.int>(n), 0))
+}
+
+// The most one Winsock call is offered: a whole number of pages below `int`'s
+// limit.
+#when(os = .Windows)
+CHUNK: usize :: 1073741824
 
 // ===< Opening a socket >===
 
@@ -147,7 +184,7 @@ SOCKADDR_ROOM: usize :: 128
 
 // A socket for `addr`, listening on it or connected to it: the first address
 // `getaddrinfo` answers that takes the call.
-open :: func (addr: str, listening: bool) -> Result.<c.int, io.Error> {
+open :: func (addr: str, listening: bool) -> Result.<libc.Socket, io.Error> {
   let (host, port) := split(addr).match {
     .some(hp) => hp,
     .none => { return .err(io.error_of("resolve", addr, sys.Res { n: -1, err: libc.EHOSTUNREACH })) },
@@ -167,29 +204,29 @@ open :: func (addr: str, listening: bool) -> Result.<c.int, io.Error> {
   }
   let mut last: sys.Res := sys.Res { n: -1, err: libc.EHOSTUNREACH }
   let mut at: c.ptr.<AddrInfo> := found.*
-  let mut fd: c.int := -1
+  let mut fd: libc.Socket := libc.INVALID_SOCKET
   while at.is_null() == false {
     let a: AddrInfo := at.read()
     fd = libc.socket(a.family, a.socktype, a.protocol)
-    if fd >= 0 {
+    if fd != libc.INVALID_SOCKET {
       no_sigpipe(fd)
       let ok: bool := if listening {
-        set_option(fd, libc.SO_REUSEADDR)
+        reuse_address(fd)
         libc.bind(fd, a.addr, a.addrlen) == 0 && libc.listen(fd, BACKLOG) == 0
       } else {
         libc.connect(fd, a.addr, a.addrlen) == 0
       }
       if ok { break }
       last = failure()
-      libc.close(fd)
-      fd = -1
+      close_socket(fd)
+      fd = libc.INVALID_SOCKET
     } else {
       last = failure()
     }
     at = a.next
   }
   libc.freeaddrinfo(found.*)
-  if fd < 0 {
+  if fd == libc.INVALID_SOCKET {
     return .err(io.error_of(if listening { "listen" } else { "connect" }, addr, last))
   }
   return .ok(fd)
@@ -224,7 +261,7 @@ OPEN: u8 :: 91
 CLOSE: u8 :: 93
 
 // Turn on a socket-level flag.
-set_option :: func (fd: c.int, name: c.int) -> void {
+set_option :: func (fd: libc.Socket, name: c.int) -> void {
   let one: *mut c.int := new.<c.int>()
   one.* = 1
   // A flag that does not take is not worth failing the socket over: each one
@@ -234,10 +271,22 @@ set_option :: func (fd: c.int, name: c.int) -> void {
 
 // A write to a closed peer answers `EPIPE` rather than stopping the process.
 // Linux says so on every `send` (`MSG_NOSIGNAL`); the BSDs say it once, here.
-no_sigpipe :: func (fd: c.int) -> void {
+// Windows has no signals to stop it with.
+no_sigpipe :: func (fd: libc.Socket) -> void {
   OS.match {
     .Linux => (),
+    .Windows => (),
     _ => set_option(fd, SO_NOSIGPIPE_BSD),
+  }
+}
+
+// Let a restarted server bind its port again at once. Not on Windows, where
+// `SO_REUSEADDR` means something else — another socket may bind the same port
+// while this one holds it — and a port is free again at once without it.
+reuse_address :: func (fd: libc.Socket) -> void {
+  OS.match {
+    .Windows => (),
+    _ => set_option(fd, libc.SO_REUSEADDR),
   }
 }
 
@@ -246,7 +295,7 @@ no_sigpipe :: func (fd: c.int) -> void {
 SO_NOSIGPIPE_BSD: c.int :: 4130
 
 // The address `fd` is bound to.
-local :: func (fd: c.int) -> Result.<str, io.Error> {
+local :: func (fd: libc.Socket) -> Result.<str, io.Error> {
   let room: []mut u8 := make.<[]u8>(SOCKADDR_ROOM)
   let len: *mut c.uint := new.<c.uint>()
   len.* = cast.<c.uint>(SOCKADDR_ROOM)
@@ -258,12 +307,13 @@ local :: func (fd: c.int) -> Result.<str, io.Error> {
 
 // A `struct sockaddr`, as `host:port`.
 //
-// Read as bytes: the family is a `u16` at offset 0 on Linux and a `u8` at
-// offset 1 on the BSDs (after a length byte); from there on the two agree —
-// the port at 2, big-endian, then an IPv4 address at 4 or an IPv6 one at 8.
+// Read as bytes: the family is a `u16` at offset 0 on Linux and Windows and a
+// `u8` at offset 1 on the BSDs (after a length byte); from there on they agree
+// — the port at 2, big-endian, then an IPv4 address at 4 or an IPv6 one at 8.
 address_text :: func (sa: []u8) -> str {
   let family: c.int := OS.match {
     .Linux => cast.<c.int>(sa[0]) + cast.<c.int>(sa[1]) * 256,
+    .Windows => cast.<c.int>(sa[0]) + cast.<c.int>(sa[1]) * 256,
     _ => cast.<c.int>(sa[1]),
   }
   let port: u32 := cast.<u32>(sa[2]) * 256 + cast.<u32>(sa[3])
@@ -275,14 +325,28 @@ address_text :: func (sa: []u8) -> str {
   return f"{c.from_cstr(host)}:{port}"
 }
 
-close_fd :: func (fd: c.int) -> Result.<void, io.Error> {
-  if libc.close(fd) < 0 { return .err(io.error_of("close", "", failure())) }
+close_fd :: func (fd: libc.Socket) -> Result.<void, io.Error> {
+  if close_socket(fd) < 0 { return .err(io.error_of("close", "", failure())) }
   return .ok(())
 }
 
+#when(not(os = .Windows))
+close_socket :: func (fd: libc.Socket) -> c.int { return libc.close(fd) }
+
+#when(os = .Windows)
+close_socket :: func (fd: libc.Socket) -> c.int { return libc.closesocket(fd) }
+
 // A failed call, reading `errno` now.
+#when(not(os = .Windows))
 failure :: func () -> sys.Res {
   let e: c.int := libc.nest_errno()
+  return sys.Res { n: -1, err: if e == 0 { -1 } else { e } }
+}
+
+// A failed call, reading Winsock's error now.
+#when(os = .Windows)
+failure :: func () -> sys.Res {
+  let e: c.int := libc.WSAGetLastError()
   return sys.Res { n: -1, err: if e == 0 { -1 } else { e } }
 }
 

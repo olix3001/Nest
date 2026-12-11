@@ -24,7 +24,8 @@ path :: import <std/fs/path>
 }
 
 // The message for a compiler that could not be started, which a child that
-// could not `exec` reports only as status 127 (`process.spawn`).
+// could not `exec` reports only as status 127, and Windows as `spawn`'s error
+// (`process.spawn`).
 @public not_found :: func (program: str) -> str {
   return f"could not run `{program}`: put `nestc` on `PATH`, or set `NESTC` to it"
 }
@@ -41,7 +42,10 @@ path :: import <std/fs/path>
   let args: []str := .{ "-C", "print=packages" }
   let out: process.Output := process.output(program, args).match {
     .ok(o) => o,
-    .err(e) => { return .err(f"could not run `{program}`: {e.describe()}") },
+    .err(e) => {
+      if e.not_found() { return .err(not_found(program)) }
+      return .err(f"could not run `{program}`: {e.describe()}")
+    },
   }
   let failed: bool := out.status.match {
     .exited(0) => false,

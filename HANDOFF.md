@@ -43,19 +43,28 @@ Keep it current and short: what is done, what is next, what was decided.
   `llvm-ar`; program link driver `clang -rtlib=compiler-rt`.
 - `nest_runtime.c` has Windows stand-ins (stack limit, environ, dir listing,
   binary stdio, pipe/setenv/poll via WSAPoll; fork/waitpid → ENOSYS).
-- Baseline (2026-12-11, main): nestc 865 pass / 7 ignored, nest-lsp 41/41,
-  `just test-gc-stress` 865 pass. Ignored on Windows: 3 × `extern("c")`
-  aggregates (Win64 C ABI), `f128_computes_…` (Win64 fp128), `many_units_…`
-  (no `ld -r`), `the_std_floor_…` (fork), `recursion_past_the_end_…` (ulimit).
-  twig and the core/std/twig suites don't run on Windows yet (no process
-  spawning).
+- Baseline (2026-12-11, main after step 3): nestc 876 pass / 1 ignored
+  (`many_units_…`: no `ld -r` on COFF), nest-lsp 41/41, `just test-core`
+  passes, test-std 37/37 + http_json 1/1, test-twig 23/23, twig bootstraps
+  and builds itself, all examples run.
+- Windows notes: `nest_runtime.c` provides `nest_read`/`nest_write`, no-inherit
+  `pipe`, `setenv`/`unsetenv`, `nest_spawn`/`nest_wait` (CreateProcessW) and
+  `WSAStartup` in `nest_init`; `std/os/libc.nest` splits declarations per
+  target with `#when`; linked programs end in `.exe`; shared definitions get
+  COMDATs on COFF (`coff_comdats`); the x86_64 Windows C ABI is `Win64` in
+  `codegen/llvm/unit.rs`. A missing program is a spawn error on Windows
+  rather than status 127 (open question to the user).
+- Windows gaps: no `ld -r` (codegen-units>1 `--emit obj`); file paths use
+  narrow ANSI CRT calls (non-ASCII paths not UTF-8 correct); empty env value
+  removes the variable; `.bat`/`.cmd` not spawnable; self-rebuilt twig leaves
+  `twig.exe.old`; `i128` return from user `extern("c")` refused on Win64;
+  aarch64 Windows untested. Not Windows-specific: `--up-to-date` ignores a
+  rebuilt compiler, so stale `.nlib`s survive a nestc change.
 
 ## Resume here (2026-12-11)
 
-Step 1 is done as far as planned (1g merged 2026-12-11). Next: **step 3
-(Windows) in full before anything else** (user): the whole language — nestc,
-std, twig, the core/std/twig suites, examples — must work on Windows before
-steps 2, 4–8. **Step 3 is one subagent** (user: not that much work).
+Steps 1 and 3 are done (3 merged 2026-12-11). Next: step 2, 4–8 per the
+table (step 8 last; otherwise ask the user which is next).
 
 Deferred by the user (future, not now): **1f moving nursery** — a first,
 untested cut is parked on branch `wip/1f-nursery` (5baef9c, 504047d); and
@@ -143,7 +152,7 @@ future option.
 |---|------|--------|
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
-| 3 | Windows support: the whole language (nestc, std, twig, suites, examples). **Right after step 1; blocks 2, 4–8.** Open: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int sockets, no WSAStartup, no process spawning); `--no-std` own-entry link uses GNU flags; re-check `nestc --emit ast`. | partial: nestc builds and its tests pass |
+| 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
 | 4 | Comptime/reflection + `#when` placement. | designed (see Decisions) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
@@ -173,6 +182,13 @@ future option.
     reflection data.
   - Runtime reflection (`core/reflect`, `member_dyn`) stays; rewrite std users
     (serialize, fmt, …) to comptime.
+  - `comptime if` / `comptime match` are only the statement/expression forms
+    above (user, 2026-12-11): **no** declaration-level `comptime if`, no
+    `X :: comptime if …` constants, no choosing a namespace by `comptime if`;
+    `#when` stays as is. Possible later: build settings as constants and
+    declaration-level `comptime if` limited to them, replacing `#when`.
+  - Update `editors/tree-sitter-nest`, `editors/vscode` and `editors/zed`
+    (grammar, highlighting) in the same step for every new syntax.
 - `#when`: placement after `::` like other directives
   (`tests :: #when(test) namespace {...}`); a false condition removes the
   declaration entirely (it does not become null). Document it.

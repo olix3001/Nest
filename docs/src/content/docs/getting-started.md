@@ -46,6 +46,9 @@ nestc hello.nest -o hello
 ./hello
 ```
 
+On Windows the program is `hello.exe`: an output named with no extension gets
+`.exe`, as does the default one (the entry file's name).
+
 `nestc` takes a single entry file plus flags (`--target`, `--emit`, `-C
 <key>=<value>`, …) — see `nestc --help` for the full list. This is the layer
 `twig` builds on; reach for it directly when you don't need a package, a

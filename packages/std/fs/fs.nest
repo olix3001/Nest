@@ -26,6 +26,7 @@ sys :: import "../os/sys.nest"
 libc :: import "../os/libc.nest"
 collections :: import "../collections/collections.nest"
 { Vec } :: import "../collections/collections.nest"
+{ OS } :: import <core/target>
 
 // Paths are strings, and what is done to one without asking the file system is
 // `path`'s: `<std/fs/path>`.
@@ -174,7 +175,7 @@ put :: func (path: str, bytes: []u8, mode: Mode) -> Result.<void, io.Error> {
   let raw: []u8 := path.as_bytes()
   let mut i: usize := 1
   while i <= raw.len() {
-    if i == raw.len() || raw[i] == SLASH {
+    if i == raw.len() || raw[i] == SLASH || (raw[i] == BACKSLASH && windows()) {
       let prefix: str := cast.<str>(raw[0..<i])
       let r: sys.Res := sys.mkdir(prefix, libc.MODE_DIR)
       if r.failed() && r.err != libc.EEXIST && exists(prefix) == false {
@@ -187,6 +188,15 @@ put :: func (path: str, bytes: []u8, mode: Mode) -> Result.<void, io.Error> {
 }
 
 SLASH: u8 :: 47
+BACKSLASH: u8 :: 92
+
+// Whether this is Windows, where `\` separates a path's components too.
+windows :: #inline func () -> bool {
+  return OS.match {
+    .Windows => true,
+    _        => false,
+  }
+}
 
 /// The names of what is in the directory `path` — files and directories both,
 /// `.` and `..` left out — in byte order, so that two runs over the same

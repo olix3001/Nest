@@ -425,7 +425,9 @@ quoted :: func (a: str) -> str {
 run :: func (program: str, args: []str) -> Result.<process.Status, str> {
   return process.run(program, args).match {
     .ok(s) => .ok(s),
-    .err(e) => .err(f"could not run `{program}`: {e.describe()}"),
+    // How Windows says it could not find the program: there is no child to
+    // exit with 127 (`process.spawn`).
+    .err(e) => .err(if e.not_found() { toolchain.not_found(program) } else { f"could not run `{program}`: {e.describe()}" }),
   }
 }
 
