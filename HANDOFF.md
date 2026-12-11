@@ -52,7 +52,7 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Next: **1g follow-ups + stress cap** (one agent), merge `gc-1g`, then **step 3
+Step 1 is done as far as planned (1g merged 2026-12-11). Next: **step 3
 (Windows) in full before anything else** (user): the whole language — nestc,
 std, twig, the core/std/twig suites, examples — must work on Windows before
 steps 2, 4–8. **Step 3 is one subagent** (user: not that much work).
@@ -102,7 +102,7 @@ Old WIP that can be dropped: branches `gc-1e`, `wip/1e-collector`,
   `cstr_at`); escape analysis moves a slice to the heap when `&s[i]` escapes,
   so such addresses are read out of the slice.
 
-## 1g: `Pin` and the FFI lint (branch `gc-1g`, follow-ups in progress)
+## 1g: `Pin` and the FFI lint (done, merged)
 
 Done (6bc76c0..7fbc0a2): `core/mem/pin.nest` (`pin(p) -> Pin.<T>` with
 `release`/`c_ptr`/`get`, counted, pins are roots), `gc_pin(p: *T)` permanent,
@@ -113,10 +113,10 @@ pin table + per-block `PINNED` word, `c.from_ptr_unpinned`, `c.to_cstr` returns
 std migrated (sys/process/net/http/write/float), spec §11 + §6.4.1, docs
 c-ffi.md (`c.null()` and Pinning), memory.md, allocator.md.
 
-User decisions (2026-12-11): `new_pinned` / `make_pinned.<T>(n)` return a
-`Pin` handle (release makes it collectible); `c.to_cstr` keeps returning a
-`Pin`; `Allocator.pin`/`unpin` default to no-ops (or the compiler falls back
-when missing) so existing allocators keep working.
+Follow-ups (cf55337..78d5c34): `new_pinned` returns `PinMut.<T>`,
+`make_pinned.<T>(n)` returns `PinSlice.<T>` (`release`/`c_ptr`/`get`|`slice`);
+`c.to_cstr` keeps returning a `Pin`; `Allocator.pin`/`unpin` have no-op trait
+defaults (their forwarding slots just return when an impl leaves them out).
 Known gaps (not planned now): `*T` in a `#c_vararg` tail and C fn-pointer
 types outside `extern("c")` signatures are not linted.
 
@@ -124,8 +124,9 @@ types outside `extern("c")` signatures are not linted.
 
 `NEST_GC_STRESS=1` on allocation-heavy tests takes minutes: `collects.nest`
 does 4M allocations at ~125 µs per collection of a tiny heap. The 1g
-follow-up agent caps stress per test (collects/leak run with a larger
-interval under the stress hook in `codegen/llvm/tests.rs`). Profiling and
+stress hook in `codegen/llvm/tests.rs` caps it (`run_heavy_on_host_in`,
+every 1000th allocation for collects/leak/pin). Even so `leak.nest` takes
+~80 s under `NEST_GC_STRESS=1 NEST_GC_VERIFY=1` (~800 collections). Profiling and
 speeding up collections (cost should follow live data, not heap size) is
 still wanted, but later — with 1h unless the user says otherwise.
 
@@ -140,7 +141,7 @@ future option.
 
 | # | Step | Status |
 |---|------|--------|
-| 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done (1g follow-ups in progress). 1f (moving nursery), 1h (performance) and compaction deferred. |
+| 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). **Right after step 1; blocks 2, 4–8.** Open: `-o prog` gives no `.exe`; std is POSIX-only (open flags, int sockets, no WSAStartup, no process spawning); `--no-std` own-entry link uses GNU flags; re-check `nestc --emit ast`. | partial: nestc builds and its tests pass |
 | 4 | Comptime/reflection + `#when` placement. | designed (see Decisions) |
