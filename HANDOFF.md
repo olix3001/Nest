@@ -64,7 +64,7 @@ Keep it current and short: what is done, what is next, what was decided.
 ## Resume here (2026-12-11)
 
 Steps 1 and 3 are done (3 merged 2026-12-11). Now: **step 4 (comptime) on
-branch `step-4`** — user wants it fully finished, merged and **pushed to
+branch `step-4`** (pushed to origin as `step-4`; 4a–4c done) — user wants it fully finished, merged and **pushed to
 origin main**; then, usage permitting, the Windows gaps. Step 2a (f128
 builtins in Nest) is parked uncommitted-quality on `wip/2a-f128` (b9ba99f:
 `lir/soft_float.rs`, `core/rt/binary128.nest`, formatter in
@@ -173,9 +173,29 @@ future option.
   and `#when` on a body binding are parse errors; false removes the
   declaration (`sema/when.rs`); exclusive same-named pairs work; std
   migrated. Editors still accept the prefix form.
-- 4c comptime heap + evaluator growth (size_of, calls,
-  `.nlib`) + std users to comptime; 4d per-instantiation expansion (generic
-  `T`); 4e const generics over structs/enums (spec §5).
+- **4c done** (2a4392b): reflection data is compile-time.
+  `ir/reflect.rs::Describer` builds `TypeInfo` as a `ConstValue` for both
+  `ConstEval` (`type_info`/`type_id`) and lowering (old builders deleted).
+  Comptime heap = `ConstValue::TypeInfo(Ty)` / `Frozen{value, ty}`, rodata,
+  dereferenceable while compiling. The `comptime for` variable is always a
+  `#comptime` constant (`AT :: m.offset`, `m.attrs` work). Resolve-time
+  evaluator reads `.nlib` constants and `type_info` members/variants via
+  `session.decls`, and core's `OS`/`ARCH`/`PROFILE` (payload-less variant
+  constants now fold in `infer::const_operand`). Calls, `size_of`, member
+  layout are refused in `comptime` forms with a reason. Two evaluators on
+  purpose: `CtValue` (resolve, decides what code exists) and `ConstEval`
+  (typed/layout). Gaps: `[m.size]u8` (lengths folded in inference); no
+  member-type reflection (no `typeof`); std still uses a run-time
+  `OS.match`; no feature flags; `test` not a constant. Stale `.nlib`s need a
+  rebuild (no recorded `OS`). Full suite / nest-lsp / core+std suites not
+  run after 4c.
+- **Next: 4d** per-instantiation expansion: expand type-dependent comptime
+  forms (generic `T`, `size_of`, `#const` calls, `m.offset`) in mono, using
+  `ConstEval` (substitutes `T` via `ty_frames`) + `Describer`, re-parsing
+  copies from saved tokens like `unroll`; keep the resolve-time path for
+  type-independent forms. Then 4e const generics over structs/enums
+  (spec §5), then std users (serialize, fmt, `OS.match`) to comptime. Then
+  merge `step-4` into main and push origin main.
 
 ## Plan and status
 
