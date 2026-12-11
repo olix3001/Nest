@@ -1479,6 +1479,33 @@ fn run_on_host_in(
     run_on_host_in_mode(src, settings, env, false, None, &[], false)
 }
 
+/// How often a program that allocates hundreds of thousands of objects
+/// collects under the stress hook: `NEST_GC_STRESS=1 cargo test` collecting at
+/// every one of its allocations would take minutes.
+const HEAVY_STRESS: u64 = 1000;
+
+/// [`run_on_host_in`] for a program that allocates hundreds of thousands of
+/// objects: with `NEST_GC_STRESS` set to collect more often than every
+/// [`HEAVY_STRESS`]th allocation, it collects at every `HEAVY_STRESS`th
+/// instead. Without the hook the program runs as it is.
+fn run_heavy_on_host_in(src: &str, env: &[(&str, &str)]) -> std::process::Output {
+    let every = HEAVY_STRESS.to_string();
+    let mut env = env.to_vec();
+    // Read as the runtime reads it: unset or empty is off, `0` is never, and
+    // anything that is not a number is every allocation.
+    let stressed = std::env::var("NEST_GC_STRESS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| {
+            s.parse::<u64>()
+                .map_or(true, |n| n != 0 && n < HEAVY_STRESS)
+        });
+    if stressed {
+        env.push(("NEST_GC_STRESS", &every));
+    }
+    run_on_host_in(src, &[], &env)
+}
+
 /// [`run_on_host`], linked against a small C shim compiled from `c_src` —
 /// what proves an `extern("c")` call crosses at the real machine convention
 /// rather than merely a self-consistent one (§ the ABI handoff).
@@ -1642,7 +1669,7 @@ fn memory_nothing_reaches_is_collected() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
     };
-    let out = run_on_host(include_str!("../../testdata/gc/collects.nest"));
+    let out = run_heavy_on_host_in(include_str!("../../testdata/gc/collects.nest"), &[]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1796,7 +1823,7 @@ fn a_leaked_object_lives_until_it_is_dropped() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
     };
-    let out = run_on_host(include_str!("../../testdata/gc/leak.nest"));
+    let out = run_heavy_on_host_in(include_str!("../../testdata/gc/leak.nest"), &[]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1813,13 +1840,13 @@ fn a_pinned_object_lives_while_only_c_holds_it() {
         return;
     };
     let src = include_str!("../../testdata/gc/pin.nest");
-    let out = run_on_host(src);
+    let out = run_heavy_on_host_in(src, &[]);
     assert_eq!(
         out.status.code(),
         Some(0),
         "a pinned object was lost: {out:?}"
     );
-    let out = run_on_host_in(src, &[], &[("NEST_GC_VERIFY", "1")]);
+    let out = run_heavy_on_host_in(src, &[("NEST_GC_VERIFY", "1")]);
     assert_eq!(out.status.code(), Some(0), "under NEST_GC_VERIFY: {out:?}");
 }
 
