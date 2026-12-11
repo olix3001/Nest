@@ -89,10 +89,8 @@ impl Res {
 // What every `open` adds on this target: on Windows, bytes untranslated and a
 // descriptor a started process does not inherit, which is what POSIX's are
 // without asking (`exec` keeps only what is dup'd onto 0, 1 and 2).
-#when(not(os = .Windows))
-open_flags :: #inline func () -> c.int { return 0 }
-#when(os = .Windows)
-open_flags :: #inline func () -> c.int { return libc.O_BINARY + libc.O_NOINHERIT }
+open_flags :: #when(not(os = .Windows)) #inline func () -> c.int { return 0 }
+open_flags :: #when(os = .Windows) #inline func () -> c.int { return libc.O_BINARY + libc.O_NOINHERIT }
 
 @public close :: func (fd: c.int) -> Res {
   if libc.close(fd) < 0 { return failed() }
@@ -243,8 +241,7 @@ open_flags :: #inline func () -> c.int { return libc.O_BINARY + libc.O_NOINHERIT
 /// the `fork` and the `exec`: the table `argv` is addresses, which the
 /// collector does not follow.
 @public
-#when(not(os = .Windows))
-spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
+spawn :: #when(not(os = .Windows)) func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
   let forked: Res := fork()
   if forked.failed() { return forked }
   if forked.n == 0 {
@@ -266,8 +263,7 @@ spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
 /// there is this call's error, `ENOENT`, rather than a status. `also_close` is
 /// unused — nothing is inherited unless it is asked for.
 @public
-#when(os = .Windows)
-spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
+spawn :: #when(os = .Windows) func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
   let pid: c.int := libc.nest_spawn(argv, out)
   if pid < 0 { return failed() }
   return ok(cast.<isize>(pid))
@@ -275,8 +271,7 @@ spawn :: func (argv: c.ptr.<c.cstr>, out: c.int, also_close: c.int) -> Res {
 
 /// Duplicate this process. `0` in the child, the child's id in the parent.
 @public
-#when(not(os = .Windows))
-fork :: func () -> Res {
+fork :: #when(not(os = .Windows)) func () -> Res {
   let pid: c.int := libc.fork()
   if pid < 0 { return failed() }
   return ok(cast.<isize>(pid))
@@ -290,8 +285,7 @@ fork :: func () -> Res {
 /// **It allocates nothing**: `argv` is a table of addresses, which the
 /// collector does not follow, so an allocation here could collect it.
 @public
-#when(not(os = .Windows))
-exec :: func (argv: c.ptr.<c.cstr>) -> Res {
+exec :: #when(not(os = .Windows)) func (argv: c.ptr.<c.cstr>) -> Res {
   let file: c.cstr := c.ptr.<c.char> { addr: transmute.<*usize>(argv.addr_of()).* }
   libc.execvp(file, argv)
   return failed()
@@ -304,16 +298,14 @@ exec :: func (argv: c.ptr.<c.cstr>) -> Res {
 /// bits are the terminating signal and the next eight are the exit code. On
 /// Windows the word is the exit code, all 32 bits of it.
 @public
-#when(os = .Windows)
-wait :: func (pid: c.int) -> Res {
+wait :: #when(os = .Windows) func (pid: c.int) -> Res {
   let slot: *mut c.uint := new.<c.uint>()
   if libc.nest_wait(pid, c.from_ptr_unpinned(slot)) < 0 { return failed() }
   return ok(cast.<isize>(cast.<i32>(slot.*)))
 }
 
 @public
-#when(not(os = .Windows))
-wait :: func (pid: c.int) -> Res {
+wait :: #when(not(os = .Windows)) func (pid: c.int) -> Res {
   let slot: *mut c.int := new.<c.int>()
   loop {
     let got: c.int := libc.waitpid(pid, c.from_ptr_unpinned(slot), 0)
@@ -428,14 +420,12 @@ _exit_now :: #inline func (status: c.int) -> never { libc._exit(status) }
 /// library owns and may reuse on the next call, so a `str` borrowing it would
 /// change underneath whoever kept it.
 @public
-#when(not(os = .Windows))
-message :: func (code: c.int) -> str { return c_message(code) }
+message :: #when(not(os = .Windows)) func (code: c.int) -> str { return c_message(code) }
 
 /// On Windows a socket call's code is Winsock's, numbered from 10000, and the
 /// system has the words for it rather than the C runtime.
 @public
-#when(os = .Windows)
-message :: func (code: c.int) -> str {
+message :: #when(os = .Windows) func (code: c.int) -> str {
   if code < 10000 { return c_message(code) }
   let buf: []mut u8 := make.<[]u8>(512)
   let mut n: usize := cast.<usize>(libc.FormatMessageA(

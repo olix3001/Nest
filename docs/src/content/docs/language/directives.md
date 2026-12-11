@@ -34,8 +34,8 @@ render   :: #inline func (self: *CatImage) -> str { ... }
 data: #raw [4096]u8,                 // directive on a field
 ```
 
-**Attributes come before directives** — `@public #when(os = .Windows) Handle
-:: ...`, not the reverse; the parser reads the `@` run first and doesn't
+**Attributes come before directives** — `@public #packed Handle :: ...`, not
+the reverse; the parser reads the `@` run first and doesn't
 backtrack to pick up an attribute after a `#` one.
 
 ## `@public`, `@public(...)`, `@private`
@@ -98,8 +98,11 @@ server shows the text on hover, `nestc --emit metadata` writes it out (see
 ## Conditional compilation — `#when`
 
 `#when(condition)` on any declaration compiles it only when `condition`
-holds. An excluded declaration is **removed before names are resolved** —
-it declares nothing, so naming it is an ordinary unresolved name.
+holds. Write it **after the `::`**, in front of the value:
+`name :: #when(condition) value`. An excluded declaration is **removed
+before names are resolved**: it declares nothing (it does not become
+`null`), so naming it is an ordinary unresolved name, and its body may
+mention things this build doesn't have.
 
 A condition isn't a Nest expression (it's read before name resolution): a
 small closed language over what the **build** is.
@@ -120,12 +123,24 @@ tests :: #when(test) namespace {
     adds :: func () { assert(add(2, 3) == 5) }
 }
 
-#when(all(arch = .X86_64, not(os = .Windows)))
-sysv_only :: func () { ... }
+sysv_only :: #when(all(arch = .X86_64, not(os = .Windows))) func () { ... }
 
-#when(any(os = .Macos, os = .Linux))
-posix :: namespace { ... }
+posix :: #when(any(os = .Macos, os = .Linux)) namespace { ... }
+
+LIMIT: i32 :: #when(os = .Windows) 64
 ```
+
+Because an excluded declaration is gone, you can declare one name twice
+under conditions that can't both hold, and only the one for this build
+exists:
+
+```nest
+open :: #when(os = .Windows) func (path: str) -> i32 { ... }
+open :: #when(not(os = .Windows)) func (path: str) -> i32 { ... }
+```
+
+A `#when` written *before* the declaration (on the line above its name) is
+an error that points you at the `::`.
 
 A key the compiler doesn't know, or a variant outside its enum, is an
 **error** — not a condition that's quietly false.

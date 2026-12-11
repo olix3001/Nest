@@ -2020,13 +2020,11 @@ fn a_when_that_does_not_hold_takes_the_declaration_out_of_the_tree() {
     // before resolution, so it does not merely go unemitted — it never resolves.
     // The default target is linux, so it is the windows half that goes.
     let src = "\
-#when(os = .Windows)
-windows :: namespace {
+windows :: #when(os = .Windows) namespace {
     @public handle :: func () -> i32 { return no_such_function() }
 }
 
-#when(os = .Linux)
-linux :: namespace {
+linux :: #when(os = .Linux) namespace {
     @public handle :: func () -> i32 { return 1 }
 }
 
@@ -2036,7 +2034,7 @@ f :: func () -> i32 { return linux.handle() }
     assert!(out.is_empty(), "{out:#?}");
     // And naming the excluded half is an ordinary unresolved name.
     let named = when_messages(
-        "#when(os = .Windows)\nwindows :: namespace { @public n :: func () -> i32 { return 1 } }\n\
+        "windows :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return 1 } }\n\
          f :: func () -> i32 { return windows.n() }\n",
         |_| {},
     );
@@ -2056,8 +2054,7 @@ fn an_excluded_body_is_not_type_checked_either() {
     // the resolution collection would have given it. Both halves are here: a
     // name nothing declares, and an inference failure that needs no name at all.
     let src = "\
-#when(os = .Windows)
-gone :: namespace {
+gone :: #when(os = .Windows) namespace {
     @public gap :: func () -> i32 { return no_such_function() }
     @public ambiguous :: func () { let x := .none }
 }
@@ -2069,15 +2066,55 @@ f :: func () -> i32 { return 1 }
 }
 
 #[test]
-fn when_reads_the_directive_on_the_construct_as_well_as_before_the_binding() {
-    // §9.1: a directive written before the declaration and one written on the
-    // construct it binds mean the same thing, and `#when` is no exception.
+fn when_goes_after_the_colons_and_a_leading_one_is_refused() {
     let out = when_messages(
-        "tests :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }\n\
-         f :: func () -> i32 { return 1 }\n",
+        "tests :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }
+         f :: func () -> i32 { return 1 }
+",
         |_| {},
     );
     assert!(out.is_empty(), "{out:#?}");
+    let old = when_messages(
+        "#when(os = .Windows)
+tests :: namespace { @public n :: func () {} }
+",
+        |_| {},
+    );
+    assert!(
+        old.iter().any(|m| m.contains("`#when` goes after the `::`")),
+        "{old:#?}"
+    );
+}
+
+#[test]
+fn same_named_declarations_under_exclusive_whens_coexist() {
+    // A function, a typed constant and a type alias, each written twice: one
+    // half survives, the other is not there to clash.
+    let src = "pick :: #when(os = .Linux) func () -> i32 { return 1 }
+pick :: #when(not(os = .Linux)) func () -> i32 { return 2 }
+LIMIT: i32 :: #when(os = .Linux) 10
+LIMIT: i32 :: #when(not(os = .Linux)) 20
+Handle :: #when(os = .Linux) i32
+Handle :: #when(not(os = .Linux)) usize
+
+f :: func () -> i32 {
+    let h: Handle := 3
+    return pick() + LIMIT + h
+}
+";
+    let out = when_messages(src, |_| {});
+    assert!(out.is_empty(), "{out:#?}");
+    // And the one that went is not found by name.
+    let gone = when_messages(
+        "only :: #when(os = .Windows) func () -> i32 { return 1 }
+         f :: func () -> i32 { return only() }
+",
+        |_| {},
+    );
+    assert!(
+        gone.iter().any(|m| m.contains("cannot resolve name `only`")),
+        "{gone:#?}"
+    );
 }
 
 #[test]
@@ -2104,17 +2141,13 @@ fn a_when_condition_combines_with_all_any_and_not() {
     // One source, one build, every combinator: what survives is what `f` can
     // name, and what does not survive holds a call to nothing.
     let src = "\
-#when(all(arch = .X86_64, not(os = .Windows)))
-kept_all :: namespace { @public n :: func () -> i32 { return 1 } }
+kept_all :: #when(all(arch = .X86_64, not(os = .Windows))) namespace { @public n :: func () -> i32 { return 1 } }
 
-#when(any(os = .Macos, os = .Linux))
-kept_any :: namespace { @public n :: func () -> i32 { return 2 } }
+kept_any :: #when(any(os = .Macos, os = .Linux)) namespace { @public n :: func () -> i32 { return 2 } }
 
-#when(not(os = .Linux))
-dropped :: namespace { @public n :: func () -> i32 { return gone() } }
+dropped :: #when(not(os = .Linux)) namespace { @public n :: func () -> i32 { return gone() } }
 
-#when(profile = .Debug, arch = .X86_64)
-kept_both :: namespace { @public n :: func () -> i32 { return 3 } }
+kept_both :: #when(profile = .Debug, arch = .X86_64) namespace { @public n :: func () -> i32 { return 3 } }
 
 f :: func () -> i32 { return kept_all.n() + kept_any.n() + kept_both.n() }
 ";
@@ -2128,7 +2161,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
     // and be missing something, which is worse than an error. So each of these
     // is reported, and the declaration is kept.
     let key = when_messages(
-        "#when(platform = .Linux)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(platform = .Linux) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2137,7 +2170,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{key:#?}"
     );
     let value = when_messages(
-        "#when(os = .Plan9)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(os = .Plan9) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2147,7 +2180,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{value:#?}"
     );
     let flag = when_messages(
-        "#when(debug)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(debug) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2156,7 +2189,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{flag:#?}"
     );
     let empty = when_messages(
-        "#when\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2166,7 +2199,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{empty:#?}"
     );
     let arity = when_messages(
-        "#when(not(os = .Linux, os = .Macos))\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(not(os = .Linux, os = .Macos)) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2184,16 +2217,13 @@ fn when_excludes_a_nested_namespace_and_any_other_declaration() {
     let src = "\
 outer :: namespace {
     @public
-    #when(os = .Windows)
-    inner :: namespace { @public n :: func () -> i32 { return gone() } }
+    inner :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }
 
     @public
-    #when(os = .Windows)
-    Handle :: distinct usize
+    Handle :: #when(os = .Windows) distinct usize
 
     @public
-    #when(os = .Windows)
-    only_windows :: func () -> i32 { return also_gone() }
+    only_windows :: #when(os = .Windows) func () -> i32 { return also_gone() }
 
     @public here :: func () -> i32 { return 1 }
 }

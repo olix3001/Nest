@@ -103,8 +103,11 @@ impl Parser {
                 out.push(e);
             }
             _ => {
+                self.reject_leading_when(&directives);
                 let is_static = self.has_directive(&directives, "static");
                 let cb = self.parse_const_bind(is_static);
+                let mut directives = directives;
+                self.take_post_whens(&mut directives);
                 out.push(self.finish_decl(attrs, directives, cb, start));
             }
         }
@@ -198,23 +201,82 @@ impl Parser {
             if !self.at(&TokenKind::Hash) {
                 break;
             }
-            let start = self.cur_span();
-            self.bump();
-            let name = if self.eat(&TokenKind::ConstKw) {
-                Symbol::new("const")
-            } else {
-                self.expect_ident()
-            };
-            let (args, end) = if !self.at(&TokenKind::LParen) {
-                (Vec::new(), start)
-            } else if name.as_str() == "when" {
-                self.parse_when_args()
-            } else {
-                self.parse_call_args()
-            };
-            directives.push(self.alloc(start.to(end), NodeKind::Directive { name, args }));
+            directives.push(self.parse_directive());
         }
         directives
+    }
+
+    /// One `#name [ '(' args ')' ]`, at the `#`.
+    fn parse_directive(&mut self) -> NodeId {
+        let start = self.cur_span();
+        self.bump();
+        let name = if self.eat(&TokenKind::ConstKw) {
+            Symbol::new("const")
+        } else {
+            self.expect_ident()
+        };
+        let (args, end) = if !self.at(&TokenKind::LParen) {
+            (Vec::new(), start)
+        } else if name.as_str() == "when" {
+            self.parse_when_args()
+        } else {
+            self.parse_call_args()
+        };
+        self.alloc(start.to(end), NodeKind::Directive { name, args })
+    }
+
+    /// Whether the cursor is at a `#when`.
+    fn at_when(&self) -> bool {
+        matches!(self.peek(), Some(TokenKind::Hash))
+            && matches!(self.peek_nth(1), Some(TokenKind::Ident(n)) if n.as_str() == "when")
+    }
+
+    /// The `#when`s written right after a binding's `::`
+    /// (`tests :: #when(test) namespace { ... }`) — the one place a condition
+    /// goes. They are parsed here, whatever the value is, and handed to the
+    /// declaration through [`Parser::post_whens`].
+    fn parse_post_whens(&mut self) -> Vec<NodeId> {
+        let mut whens = Vec::new();
+        while self.at_when() {
+            whens.push(self.parse_directive());
+        }
+        whens
+    }
+
+    /// Take the `#when`s the binding just parsed carried after its `::`, and
+    /// put them among `directives`.
+    fn take_post_whens(&mut self, directives: &mut Vec<NodeId>) {
+        directives.append(&mut self.post_whens);
+    }
+
+    /// A `#when` after the `::` of a binding inside a body: conditions apply to
+    /// the declarations of a file or namespace, so it would be dropped.
+    fn reject_statement_when(&mut self) {
+        for d in std::mem::take(&mut self.post_whens) {
+            let span = self.node_span(d);
+            self.error(
+                span,
+                "`#when` applies to the declarations of a file or namespace, not to a                  binding inside a function body",
+            );
+        }
+    }
+
+    /// `#when` before a declaration is the form this language had; say where it
+    /// goes now.
+    fn reject_leading_when(&mut self, directives: &[NodeId]) {
+        for &d in directives {
+            let is_when = self.with_kind(
+                d,
+                |k| matches!(k, NodeKind::Directive { name, .. } if name.as_str() == "when"),
+            );
+            if is_when {
+                let span = self.node_span(d);
+                self.error(
+                    span,
+                    "`#when` goes after the `::`: write `name :: #when(condition) value`",
+                );
+            }
+        }
     }
 
     /// `'(' cond { ',' cond } ')'` — the argument list of `#when`, which has a
@@ -361,10 +423,15 @@ impl Parser {
                 // of §2.6, among them.
                 let is_static = self.has_directive(&directives, "static");
                 let cb = self.parse_const_bind(is_static);
+                self.reject_statement_when();
                 (self.finish_decl(attrs, directives, cb, start), false)
             }
             _ => match self.scan_binding_kind() {
-                BindingKind::Const => (self.parse_const_bind(false), false),
+                BindingKind::Const => {
+                    let cb = self.parse_const_bind(false);
+                    self.reject_statement_when();
+                    (cb, false)
+                }
                 BindingKind::Assign => self.parse_assign(),
                 BindingKind::Expr => (self.parse_expr(), true),
             },
@@ -514,6 +581,7 @@ impl Parser {
     /// `pattern '::' const_rhs`.
     fn parse_const_bind(&mut self, static_storage: bool) -> NodeId {
         let start = self.cur_span();
+        let mut whens = Vec::new();
         let pattern = self.parse_pattern();
         // `NAME: T :: value` — a **typed constant** (§2.5) — and
         // `#static NAME: T [:= value]` — a **region** (§2.6). The type comes
@@ -533,6 +601,7 @@ impl Parser {
                 TokenKind::ColonColon
             };
             let value = if self.eat(&want) {
+                whens = self.parse_post_whens();
                 let v = self.parse_expr();
                 end = self.node_span(v);
                 Some(v)
@@ -573,9 +642,11 @@ impl Parser {
                 self.node_span(ty).to(end),
                 NodeKind::AssocConst { ty, default: value },
             );
+            self.post_whens = whens;
             return self.alloc(start.to(end), NodeKind::ConstBind { pattern, rhs });
         }
         self.expect(&TokenKind::ColonColon);
+        whens = self.parse_post_whens();
         // A region has a width, and the zeroed form has no initializer to infer
         // one from, so the type is required rather than optional (§2.6).
         if static_storage {
@@ -597,6 +668,7 @@ impl Parser {
                 "a constant's type goes before the `::`: write `NAME: T :: value`",
             );
         }
+        self.post_whens = whens;
         self.alloc(
             start.to(self.node_span(rhs)),
             NodeKind::ConstBind { pattern, rhs },
@@ -756,8 +828,10 @@ impl Parser {
             }
             let start = self.cur_span();
             let attrs = self.parse_attributes();
-            let directives = self.parse_directives();
+            let mut directives = self.parse_directives();
+            self.reject_leading_when(&directives);
             let member = self.parse_const_bind(false);
+            self.take_post_whens(&mut directives);
             self.set_extern_abi(member, &abi);
             out.push(self.finish_decl(attrs, directives, member, start));
             self.skip_newlines();

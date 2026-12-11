@@ -44,7 +44,7 @@ a directive.
 
 Multiple annotations may stack; order among same-kind annotations is not
 significant. Where both appear, **attributes come before directives** —
-`@public #when(os = .Windows) Handle :: ...`, not the reverse; the parser reads
+`@public #packed Handle :: ...`, not the reverse; the parser reads
 the `@` run first and does not backtrack to pick up an attribute after a `#`
 one. Attributes and their arguments are recorded on the declaration for
 reflection.
@@ -218,9 +218,16 @@ is what the language model relies on):
 ### Conditional compilation
 
 - **`#when(condition)`** — on any declaration, compile it only when `condition`
-  holds. A declaration that is excluded is **removed before names are
-  resolved**: it declares nothing, so naming it is an ordinary unresolved name,
-  and its body may mention things this build does not have.
+  holds. It is written **after the `::`**, like the other directives that
+  qualify a value: `f :: #when(os = .Windows) func () { ... }`,
+  `LIMIT: i32 :: #when(os = .Linux) 10`, `Handle :: #when(os = .Linux) i32`.
+  A declaration that is excluded is **removed before names are resolved**: it
+  declares nothing (it does not become `null` or an empty binding), so naming
+  it is an ordinary unresolved name, and its body may mention things this build
+  does not have. Because an excluded declaration is gone, two declarations of
+  one name under mutually exclusive `#when`s do not clash. A `#when` written
+  before the declaration (on the line above its name) is an error that points
+  at the `::`.
 
 A condition is not a Nest expression, and cannot be one: it is read before name
 resolution, so there is nothing yet for a name in it to mean. It is a small

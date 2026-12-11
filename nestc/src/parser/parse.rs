@@ -52,6 +52,10 @@ pub struct Parser {
     /// head expression of `if` / `while` / `for … in`; a parenthesised
     /// sub-expression clears it (see [`Parser::allowing_struct_lit`]).
     no_struct_lit: bool,
+    /// The `#when`s written right after the `::` of the binding just parsed
+    /// ([`Parser::parse_const_bind`]); its caller takes them into the
+    /// declaration's directives.
+    pub(crate) post_whens: Vec<NodeId>,
 }
 
 /// An empty literal of the kind whose text starts at `span`, when it is a
@@ -102,6 +106,7 @@ impl Parser {
             src: source.to_string(),
             errors,
             no_struct_lit: false,
+            post_whens: Vec::new(),
         }
     }
 
@@ -119,6 +124,7 @@ impl Parser {
             src: String::new(),
             errors: Vec::new(),
             no_struct_lit: false,
+            post_whens: Vec::new(),
         }
     }
 

@@ -148,34 +148,29 @@ impl io.Write for TcpStream {
 }
 
 // One `recv` into `into` (not empty): how many bytes arrived, or `-1`.
-#when(not(os = .Windows))
-recv :: func (fd: libc.Socket, into: []mut u8) -> isize {
+recv :: #when(not(os = .Windows)) func (fd: libc.Socket, into: []mut u8) -> isize {
   return libc.recv(fd, c.from_ptr_unpinned.<u8>(&into[0]), into.len(), 0)
 }
 
 // Winsock counts in `int`, so a larger buffer is offered a part at a time.
-#when(os = .Windows)
-recv :: func (fd: libc.Socket, into: []mut u8) -> isize {
+recv :: #when(os = .Windows) func (fd: libc.Socket, into: []mut u8) -> isize {
   let n: usize := if into.len() > CHUNK { CHUNK } else { into.len() }
   return cast.<isize>(libc.recv(fd, c.from_ptr_unpinned.<u8>(&into[0]), cast.<c.int>(n), 0))
 }
 
 // One `send` of `bytes` (not empty): how many were taken, or `-1`.
-#when(not(os = .Windows))
-send :: func (fd: libc.Socket, bytes: []u8) -> isize {
+send :: #when(not(os = .Windows)) func (fd: libc.Socket, bytes: []u8) -> isize {
   return libc.send(fd, c.from_ptr_unpinned.<u8>(&bytes[0]), bytes.len(), libc.MSG_NOSIGNAL)
 }
 
-#when(os = .Windows)
-send :: func (fd: libc.Socket, bytes: []u8) -> isize {
+send :: #when(os = .Windows) func (fd: libc.Socket, bytes: []u8) -> isize {
   let n: usize := if bytes.len() > CHUNK { CHUNK } else { bytes.len() }
   return cast.<isize>(libc.send(fd, c.from_ptr_unpinned.<u8>(&bytes[0]), cast.<c.int>(n), 0))
 }
 
 // The most one Winsock call is offered: a whole number of pages below `int`'s
 // limit.
-#when(os = .Windows)
-CHUNK: usize :: 1073741824
+CHUNK: usize :: #when(os = .Windows) 1073741824
 
 // ===< Opening a socket >===
 
@@ -330,22 +325,18 @@ close_fd :: func (fd: libc.Socket) -> Result.<void, io.Error> {
   return .ok(())
 }
 
-#when(not(os = .Windows))
-close_socket :: func (fd: libc.Socket) -> c.int { return libc.close(fd) }
+close_socket :: #when(not(os = .Windows)) func (fd: libc.Socket) -> c.int { return libc.close(fd) }
 
-#when(os = .Windows)
-close_socket :: func (fd: libc.Socket) -> c.int { return libc.closesocket(fd) }
+close_socket :: #when(os = .Windows) func (fd: libc.Socket) -> c.int { return libc.closesocket(fd) }
 
 // A failed call, reading `errno` now.
-#when(not(os = .Windows))
-failure :: func () -> sys.Res {
+failure :: #when(not(os = .Windows)) func () -> sys.Res {
   let e: c.int := libc.nest_errno()
   return sys.Res { n: -1, err: if e == 0 { -1 } else { e } }
 }
 
 // A failed call, reading Winsock's error now.
-#when(os = .Windows)
-failure :: func () -> sys.Res {
+failure :: #when(os = .Windows) func () -> sys.Res {
   let e: c.int := libc.WSAGetLastError()
   return sys.Res { n: -1, err: if e == 0 { -1 } else { e } }
 }

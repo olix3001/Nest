@@ -203,27 +203,26 @@ extern("c") {
 Conditional compilation
 ==============================
 
-#when(any(os = .Macos, not(test)))
-posix :: namespace { }
+posix :: #when(any(os = .Macos, not(test))) namespace { }
 
 ---
 
 (source_file
   (declaration
-    (directive
-      (when_directive_name)
-      (when_arguments
-        (when_condition
-          (identifier)
-          (when_condition
-            (identifier)
-            (enum_literal
-              (identifier)))
-          (when_condition
-            (when_condition
-              (identifier))))))
     (const_binding
       (identifier)
+      (directive
+        (when_directive_name)
+        (when_arguments
+          (when_condition
+            (identifier)
+            (when_condition
+              (identifier)
+              (enum_literal
+                (identifier)))
+            (when_condition
+              (when_condition
+                (identifier))))))
       (namespace_expression
         (item_body)))))
 
