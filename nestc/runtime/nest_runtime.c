@@ -457,7 +457,7 @@ void nest_stack_overflow(void) {
 }
 
 /* Prepare the process: the stack limit, and on Windows binary standard
- * streams. `std/sys`'s start sequence calls it first, before any of the
+ * streams and Winsock. `std/sys`'s start sequence calls it first, before any of the
  * program's own code, then installs the collector's floor; the collector
  * reads its options at its first allocation. */
 void nest_init(void) {
@@ -469,6 +469,10 @@ void nest_init(void) {
     _setmode(0, _O_BINARY);
     _setmode(1, _O_BINARY);
     _setmode(2, _O_BINARY);
+    /* Winsock answers nothing until it is started, and `std/net` calls it
+     * as POSIX's sockets, which need no such call. */
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 }
 
@@ -648,21 +652,36 @@ int nest_dir_close(void *dir) {
 }
 #endif
 
-/* ===< POSIX calls Windows does not have >===
+/* ===< Windows: what std's POSIX surface needs answered here >===
  *
- * A **temporary** bridge: `std/os/libc.nest` declares the
- * POSIX surface, and every one of its declarations is referenced from the
- * object a program compiles to, used or not. So that a program links on Windows
- * before `std` has a Windows backing of its own (a `sys` file per target), the
- * POSIX calls the C library there lacks are answered here: the ones with an
- * equivalent by that equivalent, and processes by failing with `ENOSYS`.
- * The ones the C library has under its old names (`open`, `read`, ...) need
- * nothing: `oldnames.lib` maps them. */
+ * `std/os/libc.nest` declares the POSIX surface, and on Windows most of it is
+ * the C runtime's under its old names (`oldnames.lib` maps `open` to `_open`).
+ * What is not is here: the calls it has with other integer widths, the ones it
+ * lacks, and starting a process, which Windows does whole rather than by
+ * `fork` and `exec`. `libc.nest` names each of these on Windows only. */
 #ifdef _WIN32
-int pipe(int fds[2]) {
-    return _pipe(fds, 65536, _O_BINARY);
+#include <limits.h>
+
+/* `_read` and `_write` count in `int`: a request is cut to what one fits,
+ * which a caller sees as a short read or write, and the answer is widened
+ * with its sign. */
+intptr_t nest_read(int fd, void *buf, size_t n) {
+    return _read(fd, buf, n > INT_MAX ? INT_MAX : (unsigned)n);
 }
 
+intptr_t nest_write(int fd, const void *buf, size_t n) {
+    return _write(fd, buf, n > INT_MAX ? INT_MAX : (unsigned)n);
+}
+
+/* Both ends raw bytes, and neither inherited: a process started with one end
+ * as its stdout is given that end by `nest_spawn`, and holds no other. */
+int pipe(int fds[2]) {
+    return _pipe(fds, 65536, _O_BINARY | _O_NOINHERIT);
+}
+
+/* `_putenv_s` keeps the C runtime's table and the process's own environment
+ * (what a started process inherits) in step. It cannot hold an empty value:
+ * setting one removes the variable. */
 int setenv(const char *name, const char *value, int overwrite) {
     if (!overwrite && getenv(name)) {
         return 0;
@@ -674,42 +693,252 @@ int unsetenv(const char *name) {
     return _putenv_s(name, "") == 0 ? 0 : -1;
 }
 
-/* POSIX's `struct pollfd` holds an `int`, Winsock's a `SOCKET`, which is
- * pointer-wide: the same fields at different offsets, so they are copied. */
-struct nest_pollfd {
-    int fd;
-    short events;
-    short revents;
+/* ===< Starting a process >===
+ *
+ * `CreateProcessW` takes one command line, not an `argv`: the arguments are
+ * quoted into it the way the C runtime's startup splits them again
+ * (`CommandLineToArgvW`'s rules), converted to UTF-16, and the program is the
+ * first of them, searched for as Windows does (the program's own directory,
+ * the working directory, the system's, then `PATH`; `.exe` added when it has
+ * no extension).
+ *
+ * The child gets exactly three handles: this process's stdin and stderr, and
+ * as stdout either this process's or the descriptor asked for. Each is
+ * duplicated inheritable and named in the handle list, so nothing else this
+ * process has open — the other end of a pipe above all — leaks into it. */
+
+/* A growing byte buffer, for the command line. */
+struct nest_buf {
+    char *at;
+    size_t len, cap;
 };
 
-int poll(struct nest_pollfd *fds, unsigned long n, int timeout) {
-    WSAPOLLFD *w = calloc(n ? n : 1, sizeof *w);
-    if (!w) {
-        errno = ENOMEM;
+static int nest_buf_put(struct nest_buf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 256;
+        while (cap < b->len + n + 1) {
+            cap *= 2;
+        }
+        char *to = realloc(b->at, cap);
+        if (!to) {
+            return -1;
+        }
+        b->at = to;
+        b->cap = cap;
+    }
+    memcpy(b->at + b->len, s, n);
+    b->len += n;
+    b->at[b->len] = 0;
+    return 0;
+}
+
+static int nest_buf_repeat(struct nest_buf *b, char c, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (nest_buf_put(b, &c, 1) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* One argument, quoted only when it needs to be: backslashes are literal
+ * unless they come before a quote, so a run of them before a quote (or before
+ * the closing one) is doubled. */
+static int nest_quote(struct nest_buf *b, const char *arg) {
+    if (*arg && !strpbrk(arg, " \t\n\v\"")) {
+        return nest_buf_put(b, arg, strlen(arg));
+    }
+    if (nest_buf_put(b, "\"", 1) < 0) {
         return -1;
     }
-    for (unsigned long i = 0; i < n; i++) {
-        w[i].fd = (SOCKET)fds[i].fd;
-        w[i].events = fds[i].events;
+    for (const char *p = arg;; p++) {
+        size_t slashes = 0;
+        while (*p == '\\') {
+            slashes++;
+            p++;
+        }
+        if (*p == 0) {
+            if (nest_buf_repeat(b, '\\', slashes * 2) < 0) {
+                return -1;
+            }
+            break;
+        }
+        if (*p == '"') {
+            if (nest_buf_repeat(b, '\\', slashes * 2 + 1) < 0 || nest_buf_put(b, "\"", 1) < 0) {
+                return -1;
+            }
+        } else if (nest_buf_repeat(b, '\\', slashes) < 0 || nest_buf_put(b, p, 1) < 0) {
+            return -1;
+        }
     }
-    int r = WSAPoll(w, n, timeout);
-    for (unsigned long i = 0; i < n; i++) {
-        fds[i].revents = w[i].revents;
-    }
-    free(w);
-    return r;
+    return nest_buf_put(b, "\"", 1);
 }
 
-int fork(void) {
-    errno = ENOSYS;
-    return -1;
+/* `errno` for what `CreateProcessW` failed with. */
+static int nest_errno_of(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_NAME:
+    case ERROR_BAD_PATHNAME:
+        return ENOENT;
+    case ERROR_ACCESS_DENIED:
+        return EACCES;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+        return ENOMEM;
+    case ERROR_BAD_EXE_FORMAT:
+        return ENOEXEC;
+    case ERROR_FILENAME_EXCED_RANGE:
+        return ENAMETOOLONG;
+    default:
+        return EINVAL;
+    }
 }
 
-int waitpid(int pid, int *status, int options) {
-    (void)pid;
-    (void)status;
-    (void)options;
-    errno = ENOSYS;
+/* The processes started and not yet waited for: an id is what `std` holds,
+ * and the handle is what can be waited on. */
+struct nest_child {
+    DWORD pid;
+    HANDLE process;
+};
+
+static struct nest_child *nest_children;
+static size_t nest_children_len, nest_children_cap;
+
+/* An inheritable copy of `h`, or NULL when there is nothing to copy. */
+static HANDLE nest_inheritable(HANDLE h) {
+    HANDLE copy = NULL;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &copy, 0, TRUE,
+                         DUPLICATE_SAME_ACCESS)) {
+        return NULL;
+    }
+    return copy;
+}
+
+/* Start `argv[0]` with `argv`, its stdout `fd` (or this process's when `fd` is
+ * negative). The process id, or -1 with `errno` set. */
+int nest_spawn(const char *const *argv, int fd) {
+    struct nest_buf line = {0};
+    for (size_t i = 0; argv[i]; i++) {
+        if ((i && nest_buf_put(&line, " ", 1) < 0) || nest_quote(&line, argv[i]) < 0) {
+            free(line.at);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    if (!line.at) {
+        errno = EINVAL;
+        return -1;
+    }
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, line.at, -1, NULL, 0);
+    wchar_t *wide = wide_len > 0 ? malloc(sizeof(wchar_t) * (size_t)wide_len) : NULL;
+    if (!wide) {
+        free(line.at);
+        errno = wide_len > 0 ? ENOMEM : EINVAL;
+        return -1;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, line.at, -1, wide, wide_len);
+    free(line.at);
+
+    HANDLE out = fd >= 0 ? (HANDLE)_get_osfhandle(fd) : GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE std[3] = {
+        nest_inheritable(GetStdHandle(STD_INPUT_HANDLE)),
+        nest_inheritable(out),
+        nest_inheritable(GetStdHandle(STD_ERROR_HANDLE)),
+    };
+    HANDLE list[3];
+    DWORD listed = 0;
+    for (int i = 0; i < 3; i++) {
+        if (std[i]) {
+            list[listed++] = std[i];
+        }
+    }
+
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = std[0];
+    si.StartupInfo.hStdOutput = std[1];
+    si.StartupInfo.hStdError = std[2];
+    DWORD flags = 0;
+    SIZE_T size = 0;
+    void *attrs = NULL;
+    if (listed) {
+        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+        attrs = malloc(size);
+        if (attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+            if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                          listed * sizeof(HANDLE), NULL, NULL)) {
+                si.lpAttributeList = attrs;
+                flags |= EXTENDED_STARTUPINFO_PRESENT;
+            }
+        }
+    }
+
+    PROCESS_INFORMATION pi;
+    BOOL started = CreateProcessW(NULL, wide, NULL, NULL, listed != 0, flags, NULL, NULL,
+                                  &si.StartupInfo, &pi);
+    DWORD error = started ? 0 : GetLastError();
+    if (si.lpAttributeList) {
+        DeleteProcThreadAttributeList(attrs);
+    }
+    free(attrs);
+    free(wide);
+    for (int i = 0; i < 3; i++) {
+        if (std[i]) {
+            CloseHandle(std[i]);
+        }
+    }
+    if (!started) {
+        errno = nest_errno_of(error);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+
+    if (nest_children_len == nest_children_cap) {
+        size_t cap = nest_children_cap ? nest_children_cap * 2 : 8;
+        struct nest_child *to = realloc(nest_children, cap * sizeof *to);
+        if (!to) {
+            /* Running, and nothing to wait for it with: let it run. */
+            CloseHandle(pi.hProcess);
+            errno = ENOMEM;
+            return -1;
+        }
+        nest_children = to;
+        nest_children_cap = cap;
+    }
+    nest_children[nest_children_len].pid = pi.dwProcessId;
+    nest_children[nest_children_len].process = pi.hProcess;
+    nest_children_len++;
+    return (int)pi.dwProcessId;
+}
+
+/* Wait for the process `nest_spawn` answered `pid` for, and write its exit
+ * code to `code`. 0, or -1 with `errno` set: `ECHILD` for an id that is not
+ * one of this process's children. */
+int nest_wait(int pid, unsigned *code) {
+    for (size_t i = 0; i < nest_children_len; i++) {
+        if (nest_children[i].pid != (DWORD)pid) {
+            continue;
+        }
+        HANDLE h = nest_children[i].process;
+        nest_children[i] = nest_children[--nest_children_len];
+        DWORD status = 0;
+        if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(h, &status)) {
+            CloseHandle(h);
+            errno = EINVAL;
+            return -1;
+        }
+        CloseHandle(h);
+        *code = status;
+        return 0;
+    }
+    errno = ECHILD;
     return -1;
 }
 #endif

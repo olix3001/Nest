@@ -8,12 +8,12 @@
 // Not `posix_spawn`, whose `posix_spawn_file_actions_t` and `posix_spawnattr_t`
 // are opaque structs whose *size* differs by platform — there is nothing to
 // declare without `#when` or a shim. `fork` and `execvp` are two calls with
-// integer arguments, which is a thing this language can say today.
+// integer arguments, which is a thing this language can say today. On Windows
+// it is `CreateProcessW`, by way of the runtime (`sys.spawn`).
 
 c :: import <core/c>
 io :: import "../io/io.nest"
 sys :: import "sys.nest"
-libc :: import "libc.nest"
 { make, Pin, pin } :: import <core/mem>
 
 // ===< Ending >===
@@ -30,9 +30,11 @@ libc :: import "libc.nest"
 
 /// How a process ended.
 @public Status :: enum {
-  // It returned this status from `main`, or passed it to `exit`.
+  // It returned this status from `main`, or passed it to `exit`. On Windows,
+  // whatever ended it: a crash is an exit code there too (`0xC0000005`).
   exited(i32),
-  // It was killed by this signal. `9` is the one everybody knows.
+  // It was killed by this signal. `9` is the one everybody knows. Never on
+  // Windows, which has no signals.
   signalled(i32),
 }
 
@@ -59,21 +61,27 @@ impl Child {
   @public pid_of :: #inline func (self: Self) -> c.int { return self.pid }
 
   /// Wait for it to end.
-  ///
-  /// The status word is decoded here rather than in `sys` because `WIFEXITED`
-  /// and its friends are **macros**, so there is nothing to call: what they are
-  /// macros over is the same arithmetic on every target this library names — the
-  /// low seven bits are the signal that killed it, and the next eight are the
-  /// status it exited with.
   @public wait :: func (self: Self) -> Result.<Status, io.Error> {
     let r: sys.Res := sys.wait(self.pid)
     if r.failed() { return .err(io.error_of("wait", "", r)) }
-    let raw: i32 := cast.<i32>(r.n)
-    let signal: i32 := raw % 128
-    if signal == 0 { return .ok(.exited((raw / 256) % 256)) }
-    return .ok(.signalled(signal))
+    return .ok(decode(cast.<i32>(r.n)))
   }
 }
+
+// The status word, decoded here rather than in `sys` because `WIFEXITED` and
+// its friends are **macros**, so there is nothing to call: what they are macros
+// over is the same arithmetic on every POSIX target — the low seven bits are
+// the signal that killed it, and the next eight are the status it exited with.
+#when(not(os = .Windows))
+decode :: func (raw: i32) -> Status {
+  let signal: i32 := raw % 128
+  if signal == 0 { return .exited((raw / 256) % 256) }
+  return .signalled(signal)
+}
+
+// On Windows the word is the exit code itself.
+#when(os = .Windows)
+decode :: func (raw: i32) -> Status { return .exited(raw) }
 
 /// Start `program` with `args`, searching `PATH` for it.
 ///
@@ -85,16 +93,14 @@ impl Child {
 /// **A failed `exec` ends the child**, with status 127 — the status a shell uses
 /// for "command not found". It has to end: the child is a copy of this process,
 /// and returning from here would run the rest of this program a second time.
+/// On Windows, where a process is started whole, a program that is not found
+/// is an error from this call instead, and `not_found()` on it says so.
 @public spawn :: func (program: str, args: []str) -> Result.<Child, io.Error> {
   let argv: Argv := build_argv(program, args)
   defer argv.release()
-  let forked: sys.Res := sys.fork()
-  if forked.failed() { return .err(io.error_of("spawn", program, forked)) }
-  if forked.n == 0 {
-    sys.exec(argv.ptr())
-    sys.exit(127)
-  }
-  return .ok(Child { pid: cast.<c.int>(forked.n) })
+  let started: sys.Res := sys.spawn(argv.ptr(), -1, -1)
+  if started.failed() { return .err(io.error_of("spawn", program, started)) }
+  return .ok(Child { pid: cast.<c.int>(started.n) })
 }
 
 /// What `output` answers: how the program ended, and everything it wrote to
@@ -118,25 +124,18 @@ impl Child {
   let read_end: c.int := cast.<c.int>(p.n % 4294967296)
   let write_end: c.int := cast.<c.int>(p.n / 4294967296)
 
-  let forked: sys.Res := sys.fork()
-  if forked.failed() {
+  let started: sys.Res := sys.spawn(argv.ptr(), write_end, read_end)
+  if started.failed() {
     close_quietly(read_end)
     close_quietly(write_end)
-    return .err(io.error_of("spawn", program, forked))
-  }
-  if forked.n == 0 {
-    if sys.dup2(write_end, libc.STDOUT).failed() { sys.exit(127) }
-    close_quietly(read_end)
-    close_quietly(write_end)
-    sys.exec(argv.ptr())
-    sys.exit(127)
+    return .err(io.error_of("spawn", program, started))
   }
 
   // The parent's copy of the write end is closed **before** reading: the read
   // sees end of file only once every write end is gone, and this one would
   // never go.
   close_quietly(write_end)
-  let child: Child := Child { pid: cast.<c.int>(forked.n) }
+  let child: Child := Child { pid: cast.<c.int>(started.n) }
   let mut from: io.File := io.File.from_fd(read_end)
   let bytes: Result.<[]u8, io.Error> := io.read_to_end(&mut from)
   from.close().match { .ok(_) => (), .err(_) => () }

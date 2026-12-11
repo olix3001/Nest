@@ -19,9 +19,14 @@
 // register and a variadic one on the stack, so a three-parameter declaration
 // of it creates files with whatever the stack held.
 //
-// **This is the POSIX surface**, and it is what `std` is written on today:
-// Linux, macOS and the BSDs. A Windows backing is a second file under `sys`
-// rather than a change here, which is the whole reason `sys` is a layer at all.
+// **This is the POSIX surface**, and it is what `std` is written on: Linux,
+// macOS and the BSDs, and Windows through its C runtime, which has most of it
+// under the same names. Where Windows differs — a call it does not have, one
+// whose integer widths are not POSIX's, sockets that are handles rather than
+// descriptors — the declaration is split with `#when`: the POSIX one for every
+// other target, and the Windows one beside it under the same name wherever the
+// two can mean the same thing (`read`, `socket`, `poll`), so that `sys` and
+// `net` above call one name on both. What Windows alone has is at the end.
 //
 // **What differs per target** was written before `#when` existed, so some of
 // it is not here: `errno` is a macro rather than a symbol, and
@@ -70,9 +75,15 @@ extern("c") {
   /// on this list is fixed-arity in C and is declared as itself.
   @public open  :: #c_vararg func (path: c.cstr, flags: c.int) -> c.int
   @public close :: func (fd: c.int) -> c.int
-  @public read  :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
-  @public write :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
-  @public lseek :: func (fd: c.int, off: c.longlong, whence: c.int) -> c.longlong
+  @public
+  #when(not(os = .Windows))
+  read  :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
+  @public
+  #when(not(os = .Windows))
+  write :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
+  @public
+  #when(not(os = .Windows))
+  lseek :: func (fd: c.int, off: c.longlong, whence: c.int) -> c.longlong
   @public isatty :: func (fd: c.int) -> c.int
   @public pipe  :: func (fds: c.ptr.<c.int>) -> c.int
   @public dup2  :: func (from: c.int, to: c.int) -> c.int
@@ -88,13 +99,43 @@ extern("c") {
 // `lseek`'s offset is `off_t`, which is 64 bits on both targets here — macOS
 // has no 32-bit `off_t` and Linux is built `_FILE_OFFSET_BITS=64` — so
 // `c.longlong` is the honest spelling rather than a guess.
-
-// ===< Processes >===
+//
+// Windows' C runtime counts in `int` where POSIX counts in `size_t` and
+// `ssize_t`, and its `lseek` is 32-bit: a failed `_read` read as a 64-bit
+// answer is a large positive count. So there `read` and `write` are the
+// runtime's (`runtime/nest_runtime.c`), which take and answer POSIX's widths,
+// and `lseek` is `_lseeki64`, which already does.
 
 extern("c") {
-  @public fork    :: func () -> c.int
-  @public execvp  :: func (file: c.cstr, argv: c.ptr.<c.cstr>) -> c.int
-  @public waitpid :: func (pid: c.int, status: c.ptr.<c.int>, options: c.int) -> c.int
+  @public
+  @link_name("nest_read")
+  #when(os = .Windows)
+  read  :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
+  @public
+  @link_name("nest_write")
+  #when(os = .Windows)
+  write :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t) -> c.ssize_t
+  @public
+  @link_name("_lseeki64")
+  #when(os = .Windows)
+  lseek :: func (fd: c.int, off: c.longlong, whence: c.int) -> c.longlong
+}
+
+// ===< Processes >===
+//
+// Windows has no `fork`, `execvp` or `waitpid`: a process is started whole,
+// by `nest_spawn` below.
+
+extern("c") {
+  @public
+  #when(not(os = .Windows))
+  fork    :: func () -> c.int
+  @public
+  #when(not(os = .Windows))
+  execvp  :: func (file: c.cstr, argv: c.ptr.<c.cstr>) -> c.int
+  @public
+  #when(not(os = .Windows))
+  waitpid :: func (pid: c.int, status: c.ptr.<c.int>, options: c.int) -> c.int
   @public _exit   :: func (status: c.int) -> never
   @public abort   :: func () -> never
   @public exit    :: func (status: c.int) -> never
@@ -165,20 +206,31 @@ bsd_flags :: #inline func () -> bool {
   }
 }
 
+// Whether this target is Windows, whose C runtime chose a third set.
+windows_flags :: #inline func () -> bool {
+  return OS.match {
+    .Windows => true,
+    _        => false,
+  }
+}
+
 /// Create the file if it does not exist.
 @public O_CREAT :: #inline func () -> c.int {
+  if windows_flags() { return 256 }
   if bsd_flags() { return 512 }
   return 64
 }
 
 /// Truncate it to nothing if it does.
 @public O_TRUNC :: #inline func () -> c.int {
+  if windows_flags() { return 512 }
   if bsd_flags() { return 1024 }
   return 512
 }
 
 /// Every write goes to the end, whatever the offset is.
 @public O_APPEND :: #inline func () -> c.int {
+  if windows_flags() { return 8 }
   if bsd_flags() { return 8 }
   return 1024
 }
@@ -186,9 +238,21 @@ bsd_flags :: #inline func () -> bool {
 /// Fail if the file already exists. With `O_CREAT`, this is how a file is
 /// created *or* the attempt reported, with nothing in between.
 @public O_EXCL :: #inline func () -> c.int {
+  if windows_flags() { return 1024 }
   if bsd_flags() { return 2048 }
   return 128
 }
+
+/// Windows only: bytes as they are, with no `\r\n` translation — what every
+/// other target does without asking.
+@public
+#when(os = .Windows)
+O_BINARY: c.int :: 32768
+
+/// Windows only: the descriptor is not inherited by a process this one starts.
+@public
+#when(os = .Windows)
+O_NOINHERIT: c.int :: 128
 
 /// `lseek` origins. POSIX fixes all three.
 @public SEEK_SET: c.int :: 0
@@ -234,18 +298,60 @@ bsd_flags :: #inline func () -> bool {
 // `std/net`), which is what keeps its own difference — a length byte before the
 // family on the BSDs — out of the declarations here.
 
+/// A socket: a descriptor on POSIX, and on Windows a `SOCKET`, a handle as
+/// wide as a pointer.
+@public
+#when(not(os = .Windows))
+Socket :: c.int
+@public
+#when(os = .Windows)
+Socket :: usize
+
+/// What `socket` and `accept` answer when they fail.
+@public
+#when(not(os = .Windows))
+INVALID_SOCKET: Socket :: -1
+@public
+#when(os = .Windows)
+INVALID_SOCKET: Socket :: usize.MAX
+
+// The calls whose types are the same everywhere but for the socket.
 extern("c") {
-  @public socket      :: func (domain: c.int, kind: c.int, protocol: c.int) -> c.int
-  @public setsockopt  :: func (fd: c.int, level: c.int, name: c.int, value: c.ptr.<c.int>, len: c.uint) -> c.int
-  @public bind        :: func (fd: c.int, addr: c.ptr.<u8>, len: c.uint) -> c.int
-  @public listen      :: func (fd: c.int, backlog: c.int) -> c.int
-  @public accept      :: func (fd: c.int, addr: c.ptr.<u8>, len: c.ptr.<c.uint>) -> c.int
-  @public connect     :: func (fd: c.int, addr: c.ptr.<u8>, len: c.uint) -> c.int
-  @public getsockname :: func (fd: c.int, addr: c.ptr.<u8>, len: c.ptr.<c.uint>) -> c.int
-  @public send        :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t, flags: c.int) -> c.ssize_t
-  @public recv        :: func (fd: c.int, buf: c.ptr.<c.uchar>, n: c.size_t, flags: c.int) -> c.ssize_t
-  @public shutdown    :: func (fd: c.int, how: c.int) -> c.int
-  @public inet_ntop   :: func (family: c.int, src: c.ptr.<u8>, dst: c.ptr.<c.uchar>, size: c.uint) -> c.cstr
+  @public socket      :: func (domain: c.int, kind: c.int, protocol: c.int) -> Socket
+  @public setsockopt  :: func (fd: Socket, level: c.int, name: c.int, value: c.ptr.<c.int>, len: c.uint) -> c.int
+  @public bind        :: func (fd: Socket, addr: c.ptr.<u8>, len: c.uint) -> c.int
+  @public listen      :: func (fd: Socket, backlog: c.int) -> c.int
+  @public accept      :: func (fd: Socket, addr: c.ptr.<u8>, len: c.ptr.<c.uint>) -> Socket
+  @public connect     :: func (fd: Socket, addr: c.ptr.<u8>, len: c.uint) -> c.int
+  @public getsockname :: func (fd: Socket, addr: c.ptr.<u8>, len: c.ptr.<c.uint>) -> c.int
+  @public shutdown    :: func (fd: Socket, how: c.int) -> c.int
+}
+
+// The ones whose types differ: Winsock counts bytes in `int`, and its
+// `inet_ntop` takes a `size_t`.
+extern("c") {
+  @public
+  #when(not(os = .Windows))
+  send        :: func (fd: Socket, buf: c.ptr.<c.uchar>, n: c.size_t, flags: c.int) -> c.ssize_t
+  @public
+  #when(not(os = .Windows))
+  recv        :: func (fd: Socket, buf: c.ptr.<c.uchar>, n: c.size_t, flags: c.int) -> c.ssize_t
+  @public
+  #when(not(os = .Windows))
+  inet_ntop   :: func (family: c.int, src: c.ptr.<u8>, dst: c.ptr.<c.uchar>, size: c.uint) -> c.cstr
+
+  @public
+  #when(os = .Windows)
+  send        :: func (fd: Socket, buf: c.ptr.<c.uchar>, n: c.int, flags: c.int) -> c.int
+  @public
+  #when(os = .Windows)
+  recv        :: func (fd: Socket, buf: c.ptr.<c.uchar>, n: c.int, flags: c.int) -> c.int
+  @public
+  #when(os = .Windows)
+  inet_ntop   :: func (family: c.int, src: c.ptr.<u8>, dst: c.ptr.<c.uchar>, size: c.size_t) -> c.cstr
+}
+
+extern("c") {
 
   /// Resolve `node` and `service` to a list of addresses, written to `res`; a
   /// non-zero answer is `getaddrinfo`'s own code, not an `errno`.
@@ -256,24 +362,47 @@ extern("c") {
   /// Wait until one of `fds` can be read or written, or `timeout` ms pass
   /// (`-1` waits for ever). `nfds_t` is an `unsigned int` on the BSDs and an
   /// `unsigned long` on Linux; a count passed as the wider one reads right on
-  /// both, since it arrives in a register either way.
-  @public poll :: func (fds: c.ptr.<PollFd>, n: c.ulong, timeout: c.int) -> c.int
+  /// both, since it arrives in a register either way. On Windows it is
+  /// Winsock's `WSAPoll`, which watches sockets only.
+  @public
+  #when(not(os = .Windows))
+  poll :: func (fds: c.ptr.<PollFd>, n: c.ulong, timeout: c.int) -> c.int
+  @public
+  @link_name("WSAPoll")
+  #when(os = .Windows)
+  poll :: func (fds: c.ptr.<PollFd>, n: c.ulong, timeout: c.int) -> c.int
 }
 
 /// One descriptor `poll` watches: what to watch it for, and what happened.
-/// The same layout on every POSIX system.
+/// The same layout on every POSIX system, and Winsock's `WSAPOLLFD`, with its
+/// wider socket, on Windows.
 @public(all) PollFd :: #repr("C") struct {
-  fd: c.int,
+  fd: Socket,
   events: i16,
   revents: i16,
 }
 
 /// `poll`'s events: data to read (or a connection to accept), and the two it
 /// reports without being asked — the other end hung up, or the descriptor
-/// failed.
-@public POLLIN: i16 :: 1
-@public POLLERR: i16 :: 8
-@public POLLHUP: i16 :: 16
+/// failed. Winsock numbers them its own way.
+@public
+#when(not(os = .Windows))
+POLLIN: i16 :: 1
+@public
+#when(not(os = .Windows))
+POLLERR: i16 :: 8
+@public
+#when(not(os = .Windows))
+POLLHUP: i16 :: 16
+@public
+#when(os = .Windows)
+POLLIN: i16 :: 768
+@public
+#when(os = .Windows)
+POLLERR: i16 :: 1
+@public
+#when(os = .Windows)
+POLLHUP: i16 :: 2
 
 /// One address `getaddrinfo` found, Linux's layout.
 @public(all)
@@ -316,7 +445,10 @@ AF_INET6: c.int :: 10
 #when(os = .Macos)
 AF_INET6: c.int :: 30
 @public
-#when(not(any(os = .Linux, os = .Macos)))
+#when(os = .Windows)
+AF_INET6: c.int :: 23
+@public
+#when(not(any(os = .Linux, os = .Macos, os = .Windows)))
 AF_INET6: c.int :: 28
 
 /// `getaddrinfo` for an address to bind to rather than to connect to.
@@ -357,10 +489,58 @@ MSG_NOSIGNAL: c.int :: 16384
 MSG_NOSIGNAL: c.int :: 0
 
 /// What a name that does not resolve is reported as: the address could not be
-/// reached, which is what a caller can act on.
+/// reached, which is what a caller can act on. On Windows, Winsock's own code
+/// for it, since a socket's errors there are Winsock's.
 @public
 #when(os = .Linux)
 EHOSTUNREACH: c.int :: 113
 @public
-#when(not(os = .Linux))
+#when(os = .Windows)
+EHOSTUNREACH: c.int :: 10065
+@public
+#when(not(any(os = .Linux, os = .Windows)))
 EHOSTUNREACH: c.int :: 65
+
+// ===< Windows' own >===
+//
+// What Windows has that POSIX does not, and that `std` needs: starting a
+// process whole, sockets that are closed and report failures their own way,
+// and messages for the codes that are not the C runtime's.
+
+extern("c") {
+  /// Start `argv[0]` with `argv` (null-terminated, UTF-8), with `fd` as its
+  /// stdout or, when `fd` is negative, this process's. Answers the process id,
+  /// or `-1` with `errno` set. From `runtime/nest_runtime.c`, which builds the
+  /// command line Windows takes in place of an `argv`.
+  @public
+  #when(os = .Windows)
+  nest_spawn :: func (argv: c.ptr.<c.cstr>, fd: c.int) -> c.int
+
+  /// Wait for a process `nest_spawn` started, writing its exit code to `code`.
+  /// `0`, or `-1` with `errno` set.
+  @public
+  #when(os = .Windows)
+  nest_wait :: func (pid: c.int, code: c.ptr.<c.uint>) -> c.int
+
+  /// A socket's `close`.
+  @public
+  #when(os = .Windows)
+  closesocket :: func (fd: Socket) -> c.int
+
+  /// A socket call's `errno`: Winsock does not set the C runtime's.
+  @public
+  #when(os = .Windows)
+  WSAGetLastError :: func () -> c.int
+
+  /// The system's message for an error code, written into `buf`; answers its
+  /// length, or `0` when there is none.
+  @public
+  #when(os = .Windows)
+  FormatMessageA :: func (flags: c.uint, source: c.ptr.<c.anyopaque>, id: c.uint, lang: c.uint, buf: c.ptr.<c.uchar>, size: c.uint, args: c.ptr.<c.anyopaque>) -> c.uint
+}
+
+/// `FormatMessageA`'s flags for a system error's message, without expanding
+/// the inserts it was not given.
+@public
+#when(os = .Windows)
+FORMAT_MESSAGE_SYSTEM: c.uint :: 4608
