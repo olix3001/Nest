@@ -1093,7 +1093,7 @@ pub fn define_stack(unit: &mut Unit, std_runtime: bool, target: Target) {
 // ===< The collector's roots >===
 
 /// The head of the shadow stack: the innermost frame of a function waiting at
-/// a safepoint, or null (`docs/src/content/docs/internals/gc.md`). Every
+/// a safepoint, or null. Every
 /// function with a [`super::GcFrame`] pushes onto it on entry and pops on
 /// return; the program defines it, and the runtime reads it.
 pub const GC_TOP: &str = "nest_gc_top";

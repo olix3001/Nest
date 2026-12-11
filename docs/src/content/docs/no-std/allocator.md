@@ -33,8 +33,7 @@ emits once per type it allocates: `Desc { size, flags, n }` (`core.mem.Desc`)
 followed by `n` entries saying which words of the object are references. A
 `make.<[]T>(n)` passes `T`'s descriptor with bit 0 of `flags` set, and `size`
 is then one element's. A collector traces objects with it; an allocator that
-does not trace (a bump pointer, an arena) ignores it. The format is described
-in [The precise collector](../../internals/gc/#object-header-and-type-descriptors).
+does not trace (a bump pointer, an arena) ignores it.
 
 A program built with `--no-std` defaults to `-C gc=none`: there is no
 collector unless it brings one, so the compiled code keeps no books for one.

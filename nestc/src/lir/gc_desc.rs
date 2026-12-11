@@ -4,7 +4,6 @@
 //! words are references. The compiler knows — it laid the type out — so every
 //! allocation hands the global allocator a **descriptor**: a constant global
 //! describing the allocated type, passed as `Allocator.alloc`'s `desc`.
-//! `docs/src/content/docs/internals/gc.md` is the design this implements.
 //!
 //! This pass runs over the whole program once lowering is done, and does one
 //! thing: it gives every `new` and `make` its descriptor as a first argument.
@@ -189,7 +188,7 @@ pub fn encode(types: &[TypeDef], ty: &Ty, make: bool, pointer_bytes: u64) -> Vec
 }
 
 /// Shadow-stack frame map: the descriptor of a frame's slot area at one
-/// safepoint (`docs/src/content/docs/internals/gc.md`).
+/// safepoint.
 ///
 /// It is a [`encode`]d descriptor in all but name — `size flags Layout` —
 /// with `size` the slot area's bytes, `flags` 0, and one set of entries per

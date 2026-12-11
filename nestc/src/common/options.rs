@@ -232,8 +232,7 @@ impl OptLevel {
     }
 }
 
-/// Whether the compiled code keeps the precise collector's books
-/// (`docs/src/content/docs/internals/gc.md`).
+/// Whether the compiled code keeps the precise collector's books (§6.4.1).
 ///
 /// `precise` emits a shadow-stack frame for every function that holds a
 /// reference across a safepoint, and a static root table per package; `none`

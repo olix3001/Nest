@@ -422,7 +422,7 @@ pub struct FunctionAttrs {
     pub c_variadic: bool,
     /// The function's shadow-stack frame, under `-C gc=precise`: the root
     /// locals the collector must be able to find while this function waits at
-    /// a safepoint (`docs/src/content/docs/internals/gc.md`). `None` when no
+    /// a safepoint. `None` when no
     /// root is live across any safepoint, and always under `-C gc=none`.
     ///
     /// Set by [`safepoint::annotate`]; a backend lowers it.
@@ -431,8 +431,7 @@ pub struct FunctionAttrs {
     /// claims `#lang("collector")`. Compiled as under `-C gc=none` whatever
     /// the build's mode — no shadow-stack frame, no write barrier — because
     /// the collector walks the shadow stack and must not be on it, and its
-    /// stores are into memory it manages by hand
-    /// (`docs/src/content/docs/internals/gc.md`).
+    /// stores are into memory it manages by hand.
     pub collector: bool,
 }
 
@@ -558,7 +557,7 @@ pub struct Stmt {
     pub safepoint: Option<Safepoint>,
     /// Set when this statement stores a reference into memory that may be in
     /// the heap, so a backend follows the store with the collector's write
-    /// barrier (`docs/.../internals/gc.md`). Only under `-C gc=precise`; set
+    /// barrier. Only under `-C gc=precise`; set
     /// by [`barrier::annotate`].
     pub barrier: bool,
 }

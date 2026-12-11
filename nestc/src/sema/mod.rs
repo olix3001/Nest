@@ -1619,7 +1619,7 @@ fn resolve_global_allocator(session: &mut Session, entry_pkg: Option<&str>) {
     }
 }
 
-/// The collector allocates nothing (`docs/.../internals/gc.md`): every function
+/// The collector allocates nothing: every function
 /// in the directory of the `#lang("collector")` claim is compiled with no
 /// shadow-stack frame and no write barrier, so an object it made would be
 /// invisible to the collection it may be running. Each such function compiled

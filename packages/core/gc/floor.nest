@@ -4,7 +4,7 @@
 // Everything in this directory is compiled as under `-C gc=none`, whatever the
 // program's mode: `collector.nest` claims `#lang("collector")`, and the
 // compiler gives its functions no shadow-stack frame and no write barrier
-// (`docs/src/content/docs/internals/gc.md`). It allocates nothing either — no
+// (spec §6.4.1). It allocates nothing either — no
 // `new`, no `make`, no closure that captures, no address of a local that
 // could outlive its frame — and an address is a `usize` throughout, never a
 // `*T`: the collector's own values are numbers to it.

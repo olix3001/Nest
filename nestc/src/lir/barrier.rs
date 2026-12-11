@@ -1,4 +1,4 @@
-//! Which stores need the collector's write barrier (`docs/.../internals/gc.md`).
+//! Which stores need the collector's write barrier.
 //!
 //! A generational collector traces only the young objects at a minor
 //! collection, so an old object written to hold a young reference must be

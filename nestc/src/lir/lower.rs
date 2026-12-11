@@ -333,7 +333,7 @@ pub fn lower_against_libraries(
         super::entry::define_stack(&mut unit, options.std_runtime, options.target);
     }
     // Every allocation's type descriptor, which the global allocator is
-    // handed with the size (§6, `docs/.../internals/gc.md`).
+    // handed with the size (§6).
     super::gc_desc::annotate(&mut unit, options.target.pointer_bits as u64 / 8);
     // The collector's static roots: this build's table, and in a program the
     // list of every table and the head of the shadow stack, which the runtime

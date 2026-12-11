@@ -46,9 +46,8 @@
 //! [`crate::lir::GcFrame`]. `roots.rs` lowers it: a frame pushed on a linked
 //! list the collector walks, the live roots copied into it before each
 //! safepoint and back out after, and one constant frame map per safepoint
-//! saying which words are references
-//! (`docs/src/content/docs/internals/gc.md`). Until the precise collector
-//! exists the runtime only reads it in its verification mode.
+//! saying which words are references. The collector (`packages/core/gc/`)
+//! walks it at every collection.
 
 #[path = "roots.rs"]
 mod roots;

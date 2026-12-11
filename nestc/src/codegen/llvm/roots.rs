@@ -1,5 +1,5 @@
 //! The shadow stack: LIR's safepoint live sets, lowered to frames a precise
-//! collector walks (`docs/src/content/docs/internals/gc.md`, "Decision 1").
+//! collector walks (`packages/core/gc/mark.nest`).
 //!
 //! A function with a [`GcFrame`] gets one more `alloca` in its entry block:
 //!
