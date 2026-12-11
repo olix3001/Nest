@@ -98,7 +98,10 @@ installed by `core.gc.gc_install(...)` from `std/rt/alloc.nest::install_collecto
 Boehm is gone everywhere. **Addresses handed to C are not roots until 1g**:
 std keeps C strings in slices until the call (`std/os/sys.nest`).
 
-Next: 1f (moving nursery) per gc.md's plan table, then 1g (`Pin` + FFI lint),
+Next: 1f (moving nursery) per gc.md's plan table, then 1g (`Pin` + FFI lint;
+also in 1g: make `c.null` easy to find in `language/c-ffi.md` (user wanted a
+built-in null pointer, then chose the existing `c.null.<T>()`): show `c.null()`
+with `T` inferred from context (check that it infers) next to `is_null`),
 1h (performance). **Then step 3 (Windows) in full before anything else**
 (user, 2026-12-10): the whole language — nestc, std, twig, the core/std/twig
 suites, examples — must work on Windows before steps 2, 4–7.
