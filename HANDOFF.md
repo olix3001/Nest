@@ -206,7 +206,7 @@ future option.
   `Member`), frozen into rodata, so const-generated tables can be `::`
   constants. Proposed to keep the `#const func` name (callable at run time
   too, like Rust `const fn`) and maybe add a compile-time-only `comptime
-  func` later; user hasn't confirmed the naming yet — ask before 4f.
+  func` later. User: keep `#const func` for now (may change later).
 - **4g (user, 2026-12-11):** after step 4, a **full docs section on comptime
   and const** (`::` constants, `#const func`, `comptime for/if/match`,
   `v.[m]`, reflection/`type_info`, const generics, `#when`), user-facing only.
