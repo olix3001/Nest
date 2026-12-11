@@ -595,7 +595,7 @@ fn a_program_links_and_runs() {
              main :: func () -> i32 {\n\
             \x20 let s: str := \"write through libc\\n\"\n\
             \x20 let b: []u8 := s.as_bytes()\n\
-            \x20 let n: c.ssize_t := write(1, c.from_ptr.<u8>(&b[0]), b.len())\n\
+            \x20 let n: c.ssize_t := write(1, c.from_ptr_unpinned.<u8>(&b[0]), b.len())\n\
             \x20 let lit: c.cstr := c\"hello from C\"\n\
             \x20 if c.null.<u8>().is_null() == false { return 1 }\n\
             \x20 if c.from_cstr(lit) != \"hello from C\" { return 2 }\n\
@@ -1802,6 +1802,21 @@ fn a_leaked_object_lives_until_it_is_dropped() {
         Some(0),
         "a leaked node was collected: {out:?}"
     );
+}
+
+/// A pinned object outlives everything but its pins — a handle's, `gc_pin`'s,
+/// `new_pinned`'s, `make_pinned`'s, `c.to_cstr`'s — with its address held only
+/// by C, and verifies as a root.
+#[test]
+fn a_pinned_object_lives_while_only_c_holds_it() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    let src = include_str!("../../testdata/gc/pin.nest");
+    let out = run_on_host(src);
+    assert_eq!(out.status.code(), Some(0), "a pinned object was lost: {out:?}");
+    let out = run_on_host_in(src, &[], &[("NEST_GC_VERIFY", "1")]);
+    assert_eq!(out.status.code(), Some(0), "under NEST_GC_VERIFY: {out:?}");
 }
 
 /// Constants, types, traits, impls and functions declared inside a function

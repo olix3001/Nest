@@ -17,11 +17,11 @@
 // interior pointer can be moved or freed during the call unless this follows it.
 @public gc_keep_alive :: #intrinsic("gc_keep_alive") func <T> (x: T) -> void
 
-// Make `x`'s object immovable, so an address handed to C for longer than one
-// call stays its address. It does not keep the object alive: that still takes a
-// reference the program holds, since the collector does not look inside memory
-// C allocated.
-@public gc_pin :: #intrinsic("gc_pin") func <T> (x: T) -> void
+// Pin the object `p` points into for good: it stays alive and never moves, so
+// an address handed to C for longer than one call stays its address, until
+// `drop` frees it. A pin that ends is `core/mem`'s `pin`, whose handle
+// releases it.
+@public gc_pin :: #intrinsic("gc_pin") func <T> (p: *T) -> void
 
 // Keep `p`'s object alive whether or not anything reaches it, until `drop(p)`
 // releases it. This is the reference a program holds for C when it has nowhere

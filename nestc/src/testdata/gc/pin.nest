@@ -1,0 +1,102 @@
+// pin.nest — a pinned object stays alive and in place while only C holds it.
+//
+// Each object's address is kept only in memory `malloc` allocated, which the
+// collector does not scan, across loops that allocate enough to be collected
+// several times over.
+//
+// Exits 0 when every pinned object survived with its value, or the number of
+// the first check that failed:
+//   1  a `pin` whose handle was never released
+//   2  an object pinned twice and released once
+//   3  an object pinned through an interior pointer (`&xs[5]`)
+//   4  `gc_pin`'s, pinned for good
+//   5  `new_pinned`'s
+//   6  `make_pinned`'s
+//   7  a `c.to_cstr` string
+
+c :: import <core/c>
+{ new, make, pin, new_pinned, make_pinned, drop } :: import <core/mem>
+{ gc_pin, gc_collect } :: import <core/gc>
+
+Node :: struct { x: i64, pad: [8]i64 }
+
+extern("c") {
+  malloc :: func (n: c.size_t) -> c.ptr.<usize>
+}
+
+churn :: func () {
+  let mut i := 0
+  while i < 200000 {
+    let q := new.<Node>()
+    q.*.x = -1
+    let s: []mut i64 := make.<[]i64>(64)
+    s[3] = -1
+    i = i + 1
+  }
+  gc_collect()
+}
+
+// A node with `x`, its address written to `held` at `i`.
+node :: func (held: c.ptr.<usize>, i: usize, x: i64) -> *mut Node {
+  let p := new.<Node>()
+  p.*.x = x
+  held.offset(i).to_mut().* = c.from_ptr_unpinned(p).addr_of()
+  return p
+}
+
+// The node whose address is at `i`.
+at :: func (held: c.ptr.<usize>, i: usize) -> *Node {
+  return c.ptr.<Node> { addr: held.offset(i).read() }.to_ptr()
+}
+
+// The `i64` whose address is at `i`.
+int_at :: func (held: c.ptr.<usize>, i: usize) -> i64 {
+  return c.ptr.<i64> { addr: held.offset(i).read() }.read()
+}
+
+main :: func () -> i32 {
+  let held := malloc(16 * 8)
+
+  // Every handle below is dead once made or released: only the pins keep
+  // their objects.
+  const _ := pin(node(held, 0, 10))
+  const first := pin(node(held, 1, 20))
+  const _ := pin(first.get())
+  first.release()
+
+  let xs: []mut i64 := make.<[]i64>(32)
+  xs[5] = 30
+  held.offset(2).to_mut().* = c.from_ptr_unpinned(&xs[5]).addr_of()
+  const _ := pin(&xs[5])
+
+  gc_pin(node(held, 3, 40))
+
+  const fresh := new_pinned.<Node>()
+  fresh.*.x = 50
+  held.offset(4).to_mut().* = c.from_ptr_unpinned(fresh).addr_of()
+
+  let buf: []mut i64 := make_pinned.<i64>(16)
+  buf[7] = 60
+  held.offset(5).to_mut().* = c.from_ptr_unpinned(&buf[7]).addr_of()
+
+  held.offset(6).to_mut().* = c.to_cstr("seventy").c_ptr().addr_of()
+
+  xs = make.<[]i64>(1)
+  buf = make.<[]i64>(1)
+
+  churn()
+
+  if at(held, 0).x != 10 { return 1 }
+  if at(held, 1).x != 20 { return 2 }
+  if int_at(held, 2) != 30 { return 3 }
+  if at(held, 3).x != 40 { return 4 }
+  if at(held, 4).x != 50 { return 5 }
+  if int_at(held, 5) != 60 { return 6 }
+  const text: c.cstr := c.ptr.<c.char> { addr: held.offset(6).read() }
+  if c.from_cstr(text) != "seventy" { return 7 }
+
+  // Freeing a pinned object ends its pins.
+  drop(fresh)
+  churn()
+  return 0
+}

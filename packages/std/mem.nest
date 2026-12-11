@@ -12,6 +12,10 @@
 // per call.
 
 { make, copy_nonoverlapping, set_bytes } :: import <core/mem>
+
+/// Pinning an object for C, from `core/mem`: `pin(p)` and its `Pin` handle,
+/// and `new_pinned` / `make_pinned` for memory C keeps the address of.
+@public { Pin, pin, new_pinned, make_pinned } :: import <core/mem>
 // `Eq` is imported **by name**, not through a namespace: a trait's impls apply
 // only where the trait itself is in scope.
 { Eq } :: import <core/cmp>

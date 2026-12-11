@@ -48,4 +48,14 @@
 
     // `gc_leak(p)`: keep `p` alive until `free(p)`, whatever reaches it.
     leak :: func (self: *Self, p: *mut u8) -> void
+
+    // `gc_pin(p)` / a `Pin`: one more pin on the object `p` points into,
+    // which may be anywhere inside it. A pinned object stays alive and never
+    // moves until each of its pins is taken off with `unpin`, or `free`
+    // releases it. An allocator that never moves anything and does not trace
+    // ignores both.
+    pin :: func (self: *Self, p: *u8) -> void
+
+    // One pin fewer on the object `p` points into.
+    unpin :: func (self: *Self, p: *u8) -> void
 }

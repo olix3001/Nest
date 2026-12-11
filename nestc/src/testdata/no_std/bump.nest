@@ -36,6 +36,8 @@ impl Allocator for Bump {
     free :: func (self: *Self, p: *mut u8) -> void {}
     collect :: func (self: *Self) -> void {}
     leak :: func (self: *Self, p: *mut u8) -> void {}
+    pin :: func (self: *Self, p: *u8) -> void {}
+    unpin :: func (self: *Self, p: *u8) -> void {}
 }
 
 #lang("global_allocator")

@@ -168,7 +168,7 @@ The intrinsics (extensible; not a closed list):
 | `embed_file("path")` | splice a file's bytes as a compile-time `[]u8` |
 | `gc_collect()` | request a collection now (§6.4.1) |
 | `gc_keep_alive(x)` | keep `x` reachable up to this point (§6.4.1) |
-| `gc_pin(x)` | make `x`'s object immovable (§6.4.1) |
+| `gc_pin(p)` | pin `p`'s object for good (§6.4.1) |
 | `gc_leak(p)` | keep `p`'s object alive until `drop(p)` (§6.4.1) |
 | `wrapping_add`, `checked_add`, `saturating_add`, … | integer operations with a stated overflow behaviour; inherent methods on `int.<N>` / `uint.<N>` (§3.1) |
 
@@ -206,12 +206,13 @@ the collector may do next.
 
 The collector is **precise** and may **move** objects. It finds them from its
 roots: every local still read after the point where it runs, every `#static`
-whose type can hold a reference (§2), and the objects `gc_leak` keeps; from
+whose type can hold a reference (§2), the objects `gc_leak` keeps, and the
+pinned ones; from
 there it follows exactly the words each object's type says are references.
 Moving an object updates every reference to it, so a program never observes
 an address change — except through an empty slice, whose pointer has no
 identity (§3.3), and through an address converted to an integer or handed to
-C, which is what `gc_pin` is for. Storing a reference into an object may cost
+C, which is what pinning is for. Storing a reference into an object may cost
 a few instructions (a *write barrier*) so the collector can tell which old
 objects point at new ones; it is invisible to the program.
 
@@ -219,7 +220,7 @@ objects point at new ones; it is invisible to the program.
 |---|---|
 | `gc_collect()` | Request a collection now. A hint, not a guarantee. |
 | `gc_keep_alive(x)` | A no-op that **counts as a use**, so `x` stays reachable up to this point. |
-| `gc_pin(x)` | Make the object immovable. |
+| `gc_pin(p)` | Pin the object `p` points into for good: alive and immovable until `drop`. |
 | `gc_leak(p)` | Keep the object alive until `drop(p)`, reachable or not. |
 
 `gc_keep_alive` exists for one specific failure. A value's live range ends at
@@ -235,13 +236,18 @@ The collector may move or free `buf` during the call even though C is using its
 address. `gc_keep_alive(buf)` **after** the call extends the live range across
 it.
 
-`gc_pin` is for handing a pointer to C for longer than one call — a callback
-registration, a buffer the other side keeps. A pinned object is never moved, so
-the address C holds stays the object's address. It is **not** kept alive: it is
-collected like anything else once nothing in the program reaches it, because
-memory C allocated is not somewhere the collector looks. A program that hands C
-a pointer to keep also keeps a reference of its own — in a `#static`, say — for
-as long as C may use it.
+**Pinning** is for handing C an address it uses while the program runs on — a
+callback registration, a buffer the other side keeps. A pinned object is a root
+and is never moved, so the address C holds stays its object's address and the
+object stays alive, whether or not the program still reaches it. A pin is on the
+whole object a pointer points into, interior pointers included, and pins are
+counted.
+
+The usual pin ends: `mem.pin(p)` (`core/mem`, §11.2) returns a `Pin.<T>`
+handle, and `.release()` on it takes the pin off. `gc_pin(p)` is a pin with no
+handle, which lasts until `drop(p)` frees the object; `mem.new_pinned` and
+`mem.make_pinned` allocate an object pinned that way. Freeing an object ends all
+of its pins.
 
 `gc_leak(p)` is that reference when the program has nowhere to put one: the
 object stays alive whether anything reaches it or not, until `drop(p)` releases

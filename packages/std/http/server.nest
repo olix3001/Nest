@@ -48,7 +48,7 @@ impl App {
             for i in 0..<pending.len() {
                 fds[i + 1] = PollFd { fd: pending.as_slice()[i].conn.fd, events: libc.POLLIN, revents: 0 }
             }
-            if libc.poll(c.from_ptr.<PollFd>(&fds[0]), cast.<c.ulong>(fds.len()), -1) < 0 {
+            if libc.poll(c.from_ptr_unpinned.<PollFd>(&fds[0]), cast.<c.ulong>(fds.len()), -1) < 0 {
                 continue
             }
             // Answer or drop what is ready, from the back so a removal leaves

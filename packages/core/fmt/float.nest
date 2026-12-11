@@ -596,11 +596,11 @@ write_f128 :: func (out: *mut Buf, v: f128, precision: i32) -> void {
     const bits: u128 := transmute.<u128>(v)
     out.reserve(SCRATCH)
     let mut room: usize := out.data.len() - out.len
-    let mut n: usize := cast.<usize>(nest_f128_format(bits, precision, c.from_ptr(&mut out.data[out.len]), room))
+    let mut n: usize := cast.<usize>(nest_f128_format(bits, precision, c.from_ptr_unpinned(&mut out.data[out.len]), room))
     if n > room {
         out.reserve(n)
         room = out.data.len() - out.len
-        n = cast.<usize>(nest_f128_format(bits, precision, c.from_ptr(&mut out.data[out.len]), room))
+        n = cast.<usize>(nest_f128_format(bits, precision, c.from_ptr_unpinned(&mut out.data[out.len]), room))
     }
     out.len = out.len + n
 }

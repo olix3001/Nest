@@ -4552,7 +4552,7 @@ fn a_cstr_is_a_pointer_to_the_targets_char() {
         "c :: import <core/c>\n\
          strlen :: extern(\"c\") func (s: c.ptr.<c.char>) -> c.size_t\n\
          f :: func () -> c.size_t { return strlen(c\"hi\") }\n\
-         g :: func (s: str) -> c.size_t { return strlen(c.to_cstr(s)) }\n",
+         g :: func (s: str) -> c.size_t { return strlen(c.to_cstr(s).c_ptr()) }\n",
     );
 }
 
@@ -8355,7 +8355,8 @@ fn a_mangled_name_is_injective() {
 #[test]
 fn an_extern_function_keeps_its_bare_name() {
     let session = analyze_clean(
-        "puts :: extern(\"c\") func (s: *u8) -> i32\n\
+        "c :: import <core/c>\n\
+         puts :: extern(\"c\") func (s: c.ptr.<u8>) -> i32\n\
          @public main :: func () { const a := 1 }\n",
     );
     assert_eq!(symbol_of(&session, "puts"), "puts");
@@ -8417,12 +8418,12 @@ fn no_mangle_takes_no_arguments() {
 #[test]
 fn a_c_vararg_call_takes_a_tail() {
     let msgs = messages(
-        "extern(\"c\") {\n\
-         \x20 printf :: #c_vararg func (fmt: *u8) -> i32\n\
+        "c :: import <core/c>\n\
+         extern(\"c\") {\n\
+         \x20 printf :: #c_vararg func (fmt: c.ptr.<u8>) -> i32\n\
          }\n\
          @public main :: func () {\n\
-         \x20 let c: u8 := 1\n\
-         \x20 let p: *u8 := &c\n\
+         \x20 let p: c.ptr.<u8> := c.null()\n\
          \x20 let b: u8 := 1\n\
          \x20 let f: f32 := 1.0\n\
          \x20 let n1: i32 := printf(p, 1, b, f, p)\n\
@@ -11237,6 +11238,8 @@ const BUMP: &str = "{ Allocator, Desc } :: import <core/mem>\n\
          free :: func (self: *Self, p: *mut u8) -> void {}\n\
          collect :: func (self: *Self) -> void {}\n\
          leak :: func (self: *Self, p: *mut u8) -> void {}\n\
+         pin :: func (self: *Self, p: *u8) -> void {}\n\
+         unpin :: func (self: *Self, p: *u8) -> void {}\n\
      }\n";
 
 /// Without `std` there is no global allocator, and a program that allocates

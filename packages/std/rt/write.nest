@@ -27,7 +27,7 @@ STDERR: c.int :: 2
 @public put :: func (s: str) -> void {
     let b: []u8 := cast.<[]u8>(s)
     if b.len() == 0 { return }
-    libc.write(STDERR, c.from_ptr(b.ptr()), b.len())
+    libc.write(STDERR, c.from_ptr_unpinned(b.ptr()), b.len())
     return
 }
 
@@ -54,6 +54,6 @@ STDERR: c.int :: 2
 // takes; there is no sequence here to index and so nothing to check.
 put_byte :: #unsafe func (b: u8) -> void {
     let x: u8 := b
-    libc.write(STDERR, c.from_ptr(&x), 1)
+    libc.write(STDERR, c.from_ptr_unpinned(&x), 1)
     return
 }

@@ -1,6 +1,6 @@
 ---
 title: Memory
-description: The GC, new, make, drop, and the gc_* intrinsics for C interop.
+description: The GC, new, make, drop, pinning, and the gc_* intrinsics for C interop.
 ---
 
 Nest is garbage collected — pointers are always live while reachable, and a
@@ -77,6 +77,7 @@ where references are:
   or a struct of them). A `#static mut` may hold a `new` object; it keeps it
   alive and is updated if it moves.
 - **Objects**, through the words their type says are references.
+- **Pinned and leaked objects**, whatever reaches them (below).
 
 Two consequences. An **empty slice** has no pointer identity: it can't be
 read through, so the collector doesn't trace it, and after a collection its
@@ -93,15 +94,15 @@ the collector can't see from outside are otherwise unsayable: a pointer
 that has escaped to C, and a pointer C will hold for longer than one call.
 All four return `void`.
 
-Two of them are the global allocator's to answer: `gc_collect()` calls its
-`collect`, and `gc_leak(p)` its `leak`. An allocator that is not a collector
-implements both as nothing.
+Three of them are the global allocator's to answer: `gc_collect()` calls its
+`collect`, `gc_leak(p)` its `leak` and `gc_pin(p)` its `pin`. An allocator
+that is not a collector implements them as nothing.
 
 | Intrinsic | Meaning |
 |---|---|
 | `gc_collect()` | Request a collection now. A hint, not a guarantee. |
 | `gc_keep_alive(x)` | A no-op that counts as a use, so `x` stays reachable up to this point. |
-| `gc_pin(x)` | Make the object immovable. |
+| `gc_pin(p)` | Pin the object for good: alive and immovable until `drop(p)`. |
 | `gc_leak(p)` | Keep the object alive until `drop(p)`, reachable or not. |
 
 `gc_keep_alive` exists for one specific failure: a value's live range ends
@@ -109,7 +110,7 @@ at its last **read**, so this is wrong —
 
 ```nest
 let buf := make.<[]u8>(1024)
-let p   := &buf[0]
+let p   := c.from_ptr_unpinned(&buf[0])
 c_write(p)   // `buf` is already dead here — nothing reads it again
 ```
 
@@ -117,18 +118,39 @@ The collector may move or free `buf` during the call even though C is
 using its address. `gc_keep_alive(buf)` *after* the call extends the live
 range across it.
 
-`gc_pin` is for handing a pointer to C for longer than one call — a
-callback registration, a buffer the other side keeps. A pinned object is
-never moved, so the address C holds stays the object's address. It is
-**not** kept alive by this alone: it's collected once nothing in the
-program reaches it, since memory C allocated isn't somewhere the collector
-looks. A program handing C a pointer to keep also keeps a reference of its
-own, in a `#static` say, for as long as C may use it.
+`gc_leak(p)` keeps an object alive when the program has nowhere to hold a
+reference to it — a callback's context that only C points at: the object
+stays alive whether anything reaches it or not, until `drop(p)` releases it.
+Without the `drop`, it lives as long as the process — a leak, by request.
 
-`gc_leak(p)` is that reference when the program has nowhere to put one: the
-object stays alive whether anything reaches it or not, until `drop(p)`
-releases it. Without the `drop`, it lives as long as the process — a leak,
-by request.
+## Pinning
+
+An address handed to C is an integer to the collector: it neither keeps the
+object alive nor stops it moving. **Pinning** does both. A pinned object is
+a root and never moves, so the address C holds stays its object's address,
+whatever the program still reaches.
+
+```nest
+mem :: import <std/mem>
+
+const pinned := mem.pin(&frame[0])   // the whole of `frame`
+defer pinned.release()
+register_buffer(pinned.c_ptr())      // a c.ptr.<u8>
+```
+
+- `mem.pin(p)` pins the object `p` points into — all of it, for a pointer
+  into its middle — and returns a `Pin.<T>` handle: `.c_ptr()` is the
+  address as a `c.ptr.<T>`, `.get()` the `*T`, `.release()` ends the pin.
+- Pins are counted, so an object pinned twice stays pinned until both are
+  released. A pin that is never released keeps its object as long as the
+  process runs.
+- `mem.new_pinned.<T>()` and `mem.make_pinned.<T>(n)` allocate a `*mut T` or
+  `[]mut T` that starts out pinned and stays pinned until `drop` frees it.
+  `gc_pin(p)` pins an existing object the same way, with no handle.
+- `drop` on a pinned object ends all its pins.
+
+For a C call that neither keeps the address nor calls back into Nest,
+`c.from_ptr_unpinned` is enough — see [C FFI](../c-ffi/).
 
 ## Where `&` points: escape and promotion
 

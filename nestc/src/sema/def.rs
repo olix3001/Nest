@@ -630,6 +630,8 @@ pub struct GlobalAllocator {
     pub free: DefId,
     pub collect: DefId,
     pub leak: DefId,
+    pub pin: DefId,
+    pub unpin: DefId,
 }
 
 /// Whose a `#lang` claim is, lowest first: a claim overrides every claim of a

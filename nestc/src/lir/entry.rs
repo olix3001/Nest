@@ -854,7 +854,7 @@ pub fn forward_hooks(unit: &mut Unit, forwards: &[(FuncId, FuncId)]) {
 
 // ===< The global allocator >===
 
-/// What every allocation calls, and the three things a collector's intrinsics
+/// What every allocation calls, and the five things a collector's intrinsics
 /// ask of the same allocator: C symbols, because the backend emits the calls
 /// (`crate::codegen`), and fixed ones, because a library compiled before the
 /// program allocates through them too.
@@ -862,25 +862,27 @@ pub const ALLOC: &str = "_NEalloc";
 pub const FREE: &str = "_NEfree";
 pub const COLLECT: &str = "_NEcollect";
 pub const LEAK: &str = "_NEleak";
+pub const PIN: &str = "_NEpin";
+pub const UNPIN: &str = "_NEunpin";
 /// The write barrier (`lir::barrier`): `(slot: *u8, bytes: usize)`, called
 /// after a store of references into memory that may be in the heap.
 /// Defined only under `-C gc=precise`: a forward to the function claiming
 /// `#lang("gc_barrier")`, or a no-op when nothing claims it.
 pub const BARRIER: &str = "_NEbarrier";
 
-/// Define the allocator's four slots in a program: each a call to the global
+/// Define the allocator's six slots in a program: each a call to the global
 /// allocator's method of the same job, with the static's address first.
 ///
 /// With no global allocator (`None`), the program has nothing to allocate from:
 /// its own code does not allocate — analysis refuses it otherwise — so an
 /// allocation that arrives here is a library's, and stops the program. The
-/// other three have nothing to do.
+/// others have nothing to do.
 ///
 /// `barrier` is `Some` when the program defines [`BARRIER`], holding the
 /// `#lang("gc_barrier")` claim it forwards to, if any.
 pub fn forward_allocator(
     unit: &mut Unit,
-    allocator: Option<(GlobalId, [FuncId; 4])>,
+    allocator: Option<(GlobalId, [FuncId; 6])>,
     target: Target,
     barrier: Option<Option<FuncId>>,
 ) {
@@ -892,7 +894,7 @@ pub fn forward_allocator(
         bits: 8,
         signed: false,
     }));
-    let slots: [(&str, Vec<Ty>, Ty); 4] = [
+    let slots: [(&str, Vec<Ty>, Ty); 6] = [
         (
             ALLOC,
             vec![ptr.clone(), word.clone(), word.clone()],
@@ -901,6 +903,8 @@ pub fn forward_allocator(
         (FREE, vec![ptr.clone()], Ty::Void),
         (COLLECT, Vec::new(), Ty::Void),
         (LEAK, vec![ptr.clone()], Ty::Void),
+        (PIN, vec![ptr.clone()], Ty::Void),
+        (UNPIN, vec![ptr.clone()], Ty::Void),
     ];
     for (i, (symbol, params, ret)) in slots.into_iter().enumerate() {
         let mut locals: Vec<Local> = Vec::new();
