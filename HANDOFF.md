@@ -201,6 +201,23 @@ future option.
   type are resolved per copy** (user requirement: `v.[m]` must work with
   operators and be usable as a type, e.g. passed on to another
   `type_info`), i.e. deferred checks re-run per instantiation in mono.
+- **4d.1 done** (4dd5bab): `comptime if`/`match` whose condition needs
+  types (const generics, `size_of`/`align_of`/`type_id`/`type_info.<T>()`
+  fields, `m.offset`, `#const` calls) is kept by resolution
+  (`classify`/`defer`, marker `ir::ComptimeBranch`, persisted, `.nlib`
+  FORMAT 26), typed generically, checked as a constant expression in
+  `check::constness`, skipped by exhaustiveness, decided in
+  `mono::decide_comptime` (`Decider`: `ConstEval` after `Cloner`, before
+  `rewrite`). Works across `.nlib`. Fixed: library const-generic params
+  (`ParamDecl.const_ty`). `TypeId.eq` is `#const`. Gaps: every deferred
+  branch is typed and the function must return on all paths; a name arm
+  binds a run-time `let`; trait associated consts via bounds refused;
+  generic args can't be const expressions (`f.<N - 1>` doesn't parse).
+  Notes for 4d.2: unroll in `Decider`, lower body once with the loop var as
+  a fresh `ConstParam`, re-clone per value with `Subst.consts`; resolve hook
+  is `unroll`/`sequence`; `[i]u8` needs `Const::Param` for the synthetic
+  param. 4d.3: `member_types()` in mono; `v.[m]` deferred node following the
+  `ComptimeBranch` pattern (bump FORMAT).
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
