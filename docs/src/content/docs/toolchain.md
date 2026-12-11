@@ -16,7 +16,7 @@ usage: nestc [options] <file.nest>
 
 | Flag | Meaning |
 |---|---|
-| `-o <path>` | where to write the output; with several codegen units, the base each unit's name is appended to |
+| `-o <path>` | where to write the output; with several codegen units, the base each unit's name is appended to. A linked program for Windows named with no extension gets `.exe` |
 | `--target <triple>` | the machine to generate code for (default: the host) |
 | `--emit <list>` | comma-separated: `link` (default, a linked executable), `ast`/`ir`/`mono`/`lir` (compiler dumps, to stdout), `obj`/`asm`/`backend-ir` (backend output, to files), `nlib` (the package as a library — metadata, IR, objects), `metadata` (the package's public items with their `///` docs, as JSON for a documentation generator — see below). `kind=path` sends one to a file. |
 | `-L <dir>` | a directory to search for packages; repeatable, in order |

@@ -2720,9 +2720,10 @@ fn a_no_std_program_allocates_from_its_own_allocator() {
 /// A program that claims `#lang("start")` itself is started there: no entry
 /// is generated, and its claim is the process's entry point — what a program
 /// for bare metal writes. Run on macOS, where the kernel still loads
-/// `libSystem` and a returned status is the exit status.
+/// `libSystem`, and on Windows, where the image's entry is called by the
+/// loader: on both a returned status is the exit status.
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn a_program_s_own_start_is_where_it_starts() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;

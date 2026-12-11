@@ -47,3 +47,40 @@ int memcmp(const void *a, const void *b, size_t n) {
     }
     return 0;
 }
+
+#if defined(_WIN32)
+/* Two more that a Windows object asks the C library for, whatever it does:
+ * `_fltused`, which every object touching a float references so that the
+ * library's floating-point support is linked, and `__chkstk`, which a
+ * function with a frame bigger than a page calls first to touch each page of
+ * it in order, so that the stack's guard page is hit and moved rather than
+ * skipped. */
+int _fltused = 0;
+
+#if defined(__x86_64__)
+/* Probes `rax` bytes below the caller's stack pointer, a page at a time, and
+ * leaves every register as it was — the frame itself is the caller's to
+ * allocate. */
+__asm__(
+    ".text\n"
+    ".globl __chkstk\n"
+    "__chkstk:\n"
+    "    pushq %rcx\n"
+    "    pushq %rax\n"
+    "    cmpq $0x1000, %rax\n"
+    "    leaq 24(%rsp), %rcx\n"
+    "    jb 1f\n"
+    "2:\n"
+    "    subq $0x1000, %rcx\n"
+    "    testq %rcx, (%rcx)\n"
+    "    subq $0x1000, %rax\n"
+    "    cmpq $0x1000, %rax\n"
+    "    ja 2b\n"
+    "1:\n"
+    "    subq %rax, %rcx\n"
+    "    testq %rcx, (%rcx)\n"
+    "    popq %rax\n"
+    "    popq %rcx\n"
+    "    retq\n");
+#endif
+#endif

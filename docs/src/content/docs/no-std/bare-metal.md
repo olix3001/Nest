@@ -133,7 +133,9 @@ in besides the program's own objects and `core`'s:
   software, for targets whose hardware has no binary128;
 - **`memcpy`, `memset`, `memmove`, `memcmp`** (`libnest_mem.a`): the backend
   lowers large copies and fills to these calls, as C compilers do;
-- `libgcc`, for 128-bit integer division the builtins use.
+- `libgcc`, for 128-bit integer division the builtins use (clang's builtins
+  library on Windows, where `libnest_mem.a` also supplies the `_fltused` and
+  `__chkstk` the C runtime otherwise would).
 
 None of them needs an operating system. `std`'s runtime (`libnest_runtime.a`)
 is not linked, and the collector only if the program claims it.
