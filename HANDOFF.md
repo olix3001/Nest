@@ -52,10 +52,10 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Next: **1g follow-ups**, then **GC stress speed**, merge `gc-1g`, then **step 3
+Next: **1g follow-ups + stress cap** (one agent), merge `gc-1g`, then **step 3
 (Windows) in full before anything else** (user): the whole language — nestc,
 std, twig, the core/std/twig suites, examples — must work on Windows before
-steps 2, 4–8.
+steps 2, 4–8. **Step 3 is one subagent** (user: not that much work).
 
 Deferred by the user (future, not now): **1f moving nursery** — a first,
 untested cut is parked on branch `wip/1f-nursery` (5baef9c, 504047d); and
@@ -120,13 +120,14 @@ when missing) so existing allocators keep working.
 Known gaps (not planned now): `*T` in a `#c_vararg` tail and C fn-pointer
 types outside `extern("c")` signatures are not linted.
 
-## GC stress speed (after 1g, before step 3)
+## GC stress speed
 
 `NEST_GC_STRESS=1` on allocation-heavy tests takes minutes: `collects.nest`
-does 4M allocations at ~125 µs per collection of a tiny heap. User chose:
-cap stress per test (collects/leak override to e.g. `NEST_GC_STRESS=1000`
-under the stress hook in `codegen/llvm/tests.rs`) **and** profile/speed up
-collections so their cost follows live data, not heap size.
+does 4M allocations at ~125 µs per collection of a tiny heap. The 1g
+follow-up agent caps stress per test (collects/leak run with a larger
+interval under the stress hook in `codegen/llvm/tests.rs`). Profiling and
+speeding up collections (cost should follow live data, not heap size) is
+still wanted, but later — with 1h unless the user says otherwise.
 
 ## 1h: performance (deferred, future)
 
