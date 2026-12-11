@@ -168,7 +168,12 @@ future option.
   can't use the loop constant. Pre-existing bugs seen: item-level
   `X :: [3]i32 {…}` needs parens; `i64 + tuple_struct.0` (i32) reaches LLVM
   verifier; untyped `M :: Mode.slow` fails.
-- 4b `#when` placement; 4c comptime heap + evaluator growth (size_of, calls,
+- **4b done** (2ac2f15): `#when` goes after `::` (`f :: #when(c) func`,
+  `X: T :: #when(c) v`, `A :: #when(c) T`, extern members). Prefix `#when`
+  and `#when` on a body binding are parse errors; false removes the
+  declaration (`sema/when.rs`); exclusive same-named pairs work; std
+  migrated. Editors still accept the prefix form.
+- 4c comptime heap + evaluator growth (size_of, calls,
   `.nlib`) + std users to comptime; 4d per-instantiation expansion (generic
   `T`); 4e const generics over structs/enums (spec §5).
 
