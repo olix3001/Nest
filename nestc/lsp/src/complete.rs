@@ -67,6 +67,8 @@ const KEYWORDS: &[&str] = &[
     "loop",
     "break",
     "continue",
+    // Contextual: a keyword only before `for`, `if` and `match` (§6.14).
+    "comptime",
     "dyn",
     "true",
     "false",
