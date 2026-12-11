@@ -63,8 +63,13 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Steps 1 and 3 are done (3 merged 2026-12-11). Next: step 2, 4–8 per the
-table (step 8 last; otherwise ask the user which is next).
+Steps 1 and 3 are done (3 merged 2026-12-11). Now: **step 4 (comptime) on
+branch `step-4`** — user wants it fully finished, merged and **pushed to
+origin main**; then, usage permitting, the Windows gaps. Step 2a (f128
+builtins in Nest) is parked uncommitted-quality on `wip/2a-f128` (b9ba99f:
+`lir/soft_float.rs`, `core/rt/binary128.nest`, formatter in
+`core/fmt/float.nest`; was mid differential testing against the C version,
+C file and build plumbing not yet removed).
 
 Deferred by the user (future, not now): **1f moving nursery** — a first,
 untested cut is parked on branch `wip/1f-nursery` (5baef9c, 504047d); and
@@ -146,6 +151,27 @@ possibly inlining the barrier (`lir/safepoint.rs`, `codegen/llvm/roots.rs`).
 Measure against the current main, not Boehm. Statepoints per target remain a
 future option.
 
+## Step 4 progress
+
+- **4a done** (2eac910, 6cd8e30, 3f2c1b6): `comptime for/if/match` and
+  `v.[m]` replace `#comptime for`. Expanded during **name resolution**
+  (`sema/resolve/comptime.rs`, evaluator `CtValue`): a `comptime for` body is
+  re-parsed from its saved tokens per value; dead parts are emptied
+  (`discard`, inference scans the arena for funcs); surviving parts collected
+  via `collect::collect_fragment` (`{comptime#N}` namespaces). Iterates const
+  ranges, const arrays, `type_info.<Named>().members/.variants`. Editors +
+  LSP done; bump `rev` in `editors/zed/extension.toml` after push.
+  Gaps: generic `T`/const-generic dependence refused ("not supported yet");
+  member loop var is a runtime `let` (needs comptime heap); no `size_of`,
+  calls, `#const` fns, `.nlib` constants/types in the evaluator; `#when` and
+  local `import` inside re-parsed copies; local `::` func in an unrolled body
+  can't use the loop constant. Pre-existing bugs seen: item-level
+  `X :: [3]i32 {…}` needs parens; `i64 + tuple_struct.0` (i32) reaches LLVM
+  verifier; untyped `M :: Mode.slow` fails.
+- 4b `#when` placement; 4c comptime heap + evaluator growth (size_of, calls,
+  `.nlib`) + std users to comptime; 4d per-instantiation expansion (generic
+  `T`); 4e const generics over structs/enums (spec §5).
+
 ## Plan and status
 
 | # | Step | Status |
@@ -153,7 +179,7 @@ future option.
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
-| 4 | Comptime/reflection + `#when` placement. | designed (see Decisions) |
+| 4 | Comptime/reflection + `#when` placement. | 4a done; 4b–4e pending (see Step 4 progress) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, workspaces, package sources under `src/`, full `nest.toml` docs page. Needs step 3. | designed (see Decisions) |
