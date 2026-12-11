@@ -668,6 +668,23 @@ pub fn resolve_param_decls(
     };
     let mut out = Vec::new();
     for d in defs.iter() {
+        // A `const` parameter's type is read off its declaration, which a
+        // package calling a library's generic function does not have.
+        if d.kind == DefKind::ConstParam && d.file == Some(file) {
+            let ty = cx.const_param_ty(d.id);
+            if !ty.mentions_error() {
+                out.push((
+                    d.id,
+                    super::decl::ParamDecl {
+                        bounds: Vec::new(),
+                        pinned: None,
+                        revealed: None,
+                        const_ty: Some(ty),
+                    },
+                ));
+            }
+            continue;
+        }
         if d.kind != DefKind::TypeParam || d.file != Some(file) {
             continue;
         }
@@ -716,6 +733,7 @@ pub fn resolve_param_decls(
                 bounds,
                 pinned,
                 revealed,
+                const_ty: None,
             },
         ));
     }
@@ -6853,8 +6871,10 @@ impl Inferer<'_> {
         let (Some(file), Some(node)) = (d.file, d.node) else {
             return Ty::Error;
         };
-        let NodeKind::GenericConstParam { ty, .. } = self.asts[&file].node(node).kind.clone()
-        else {
+        let Some(ast) = self.asts.get(&file) else {
+            return self.decls().const_param_ty(param).unwrap_or(Ty::Error);
+        };
+        let NodeKind::GenericConstParam { ty, .. } = ast.node(node).kind.clone() else {
             return Ty::Error;
         };
         self.ty_from_node_in(file, ty)

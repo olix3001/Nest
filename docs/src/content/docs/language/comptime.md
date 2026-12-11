@@ -96,7 +96,8 @@ The members of a tuple struct are reached the same way: `v.[m]` is `v.0`,
 
 The condition is evaluated while compiling and must be a `bool`. Only the chosen
 branch is compiled; the other one is never checked, so it may use names or types
-that do not exist:
+that do not exist (unless the condition asks about types, see
+[Choosing by type](#choosing-by-type)):
 
 ```nest
 DEBUG :: false
@@ -174,12 +175,43 @@ enclosing `comptime for` loops, arithmetic, comparisons, `&&` / `||` / `!`,
 indexing into an array constant, `.len()` of a string or array, variants without
 a payload, and the `.name` and `.index` of a member or variant.
 
-A `comptime` form decides which code exists before that code is type-checked,
-so it cannot use anything that needs types: a function call (`size_of`, a
-`#const` function) or a member's layout (`m.offset`, `m.size`, `m.attrs`). Those
-are errors at the `comptime` form, and constants everywhere else — read them in
-a `::` constant or in ordinary code. A run-time variable is an error too.
+A run-time variable is an error in any `comptime` form.
 
-A generic parameter has no value until its function is called with a concrete
-type, so `comptime for m in type_info.<T>().members` with a generic `T` is not
-supported yet.
+## Choosing by type
+
+A `comptime if` or `comptime match` can also ask about types and call `#const`
+functions: `size_of`, `align_of`, `type_id`, `type_info.<T>()` and its fields, a
+member's `m.offset` and `m.size`, and `const` generic parameters. Inside a
+generic function the choice is made separately for every type it is used with:
+
+```nest
+{ size_of } :: import <core/mem>
+
+describe :: func <T> () -> str {
+  return comptime if size_of.<T>() <= 8 { "fits in a register" } else { "passed in memory" }
+}
+
+plural :: func <const N: usize> () -> str {
+  return comptime match N {
+    0 => "no items",
+    1 => "one item",
+    _ => "several items",
+  }
+}
+```
+
+`describe.<u32>()` contains only the first branch and `describe.<[4]u64>()` only
+the second. This works for generic functions from other packages too.
+
+Because the choice waits until types are known, every branch is type-checked
+once, for any `T`: each branch has to make sense for every type, the way both
+branches of an ordinary `if` do. The function also has to return on every path,
+as with an ordinary `if`. A `comptime match` like this does not need a `_` arm,
+but using it with a value that no arm matches is an error.
+
+A `comptime for` decides how many copies of its body exist before anything is
+type-checked, so its range or array cannot call a function, read a member's
+layout, or depend on a generic parameter; `comptime for m in
+type_info.<T>().members` with a generic `T` is not supported yet. Those values
+are constants everywhere else, so read them in a `::` constant or in ordinary
+code.

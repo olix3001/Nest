@@ -225,6 +225,15 @@ impl Lowerer<'_> {
         Expr { id, kind }
     }
 
+    /// `e`, marked as a `comptime if` / `comptime match` monomorphization
+    /// decides, when name resolution kept `node` for it to decide.
+    fn comptime_branch(&self, node: NodeId, e: Expr) -> Expr {
+        if self.ast.has_meta::<crate::ir::ComptimeBranch>(node) {
+            self.meta.set(e.id, crate::ir::ComptimeBranch);
+        }
+        e
+    }
+
     /// The type of an already-built expression.
     fn ty_of(&self, e: &Expr) -> Ty {
         self.meta.ty_or_error(e.id)
@@ -1145,7 +1154,7 @@ impl Lowerer<'_> {
                 let cond = self.lower_expr(cond);
                 let then = self.lower_block(then);
                 let els = els.map(|e| self.lower_block(e));
-                self.expr(
+                let e = self.expr(
                     node,
                     ty,
                     ExprKind::If {
@@ -1153,7 +1162,8 @@ impl Lowerer<'_> {
                         then,
                         els,
                     },
-                )
+                );
+                self.comptime_branch(node, e)
             }
             NodeKind::IfMatch {
                 pattern,
@@ -1196,7 +1206,8 @@ impl Lowerer<'_> {
                     .iter()
                     .filter_map(|&a| self.lower_match_arm(a))
                     .collect();
-                self.expr(node, ty, ExprKind::Match { scrutinee, arms })
+                let e = self.expr(node, ty, ExprKind::Match { scrutinee, arms });
+                self.comptime_branch(node, e)
             }
             NodeKind::Loop { body } => {
                 let body = self.lower_block(body);

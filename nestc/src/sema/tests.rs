@@ -659,10 +659,10 @@ f :: func (s: S, i: usize) -> i32 {
 }
 
 #[test]
-fn a_member_variable_is_a_constant_but_its_layout_comes_later() {
+fn a_member_variable_is_a_constant_and_its_layout_is_decided_once_typed() {
     // `m` is a `#comptime` constant: its offset is a constant in a `::`
-    // binding. A `comptime if` is decided before types are laid out, so there
-    // it is refused with the reason, as a call is.
+    // binding. A `comptime if` that reads a member's layout or calls
+    // `size_of` is decided once the program is typed, in monomorphization.
     let src = "{ type_info } :: import <core/reflect>
 { size_of } :: import <core/mem>
 S :: struct { a: u8, b: i64 }
@@ -678,10 +678,98 @@ f :: func () -> usize {
 }
 ";
     let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+/// How many `comptime if` / `comptime match` nodes left for monomorphization
+/// survive it. None should: each is replaced by the branch it chose.
+fn comptime_branches_left(s: &Session) -> usize {
+    struct Count<'a>(&'a crate::ir::Meta, usize);
+    impl crate::ir::Visitor for Count<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            if self.0.has::<crate::ir::ComptimeBranch>(e.id) {
+                self.1 += 1;
+            }
+            crate::ir::walk_expr(self, e);
+        }
+    }
+    let mut c = Count(&s.ir_meta, 0);
+    for f in s.linked.funcs() {
+        crate::ir::Visitor::visit_function(&mut c, f);
+    }
+    c.1
+}
+
+#[test]
+fn a_comptime_form_over_a_generic_is_decided_per_instantiation() {
+    // The condition depends on `T` or `N`, so every branch is typed with them
+    // opaque, and each instantiation keeps the branch it chooses.
+    let src = "{ size_of } :: import <core/mem>
+{ type_info } :: import <core/reflect>
+twice :: #const func (n: usize) -> usize { return n * 2 }
+width :: func <T> () -> i32 {
+  comptime if size_of.<T>() == 1 { return 1 } else if twice(size_of.<T>()) == 8 { return 4 }
+  return comptime if type_info.<T>().size > 8 { 16 } else { 8 }
+}
+pick :: func <const N: usize> () -> i32 {
+  return comptime match N {
+    0 => 100,
+    1 | 2 => 200,
+    n => cast.<i32>(n),
+  }
+}
+main :: func () -> i32 {
+  return width.<u8>() + width.<i32>() + width.<i64>() + pick.<0>() + pick.<2>() + pick.<9>()
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+#[test]
+fn a_comptime_condition_must_not_read_a_run_time_value() {
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (n: usize) -> i32 {
+  comptime if size_of.<T>() > n { return 1 }
+  return 0
+}
+";
+    let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert_eq!(d.matches("known only once types are laid out").count(), 2, "{d}");
-    assert!(d.contains("a call has no value in a `comptime` condition"), "{d}");
-    assert!(!d.contains("could not be evaluated"), "{d}");
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn a_comptime_condition_calls_only_const_functions() {
+    // Said once, at the generic body, not per instantiation.
+    let src = "{ size_of } :: import <core/mem>
+plain :: func (n: usize) -> usize { return n }
+f :: func <T> () -> i32 {
+  comptime if plain(size_of.<T>()) == 4 { return 1 }
+  return 0
+}
+main :: func () -> i32 { return f.<i32>() + f.<u8>() }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("condition of a `comptime if` must be known while compiling"), "{d}");
+    assert!(d.contains("is not `#const`"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_on_a_const_generic_with_no_matching_arm_is_an_error() {
+    let src = "pick :: func <const N: usize> () -> i32 {
+  comptime match N { 0 => { return 1 }, 1 => { return 2 } }
+  return 0
+}
+main :: func () -> i32 { return pick.<0>() + pick.<3>() }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("no arm of this `comptime match` matches `3`"), "{d}");
 }
 
 #[test]

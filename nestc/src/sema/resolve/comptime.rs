@@ -38,11 +38,25 @@
 //! among them — arithmetic, comparisons and logic, array literals, and
 //! `type_info.<T>().members` / `.variants` of a **named** struct or enum,
 //! library ones included. What needs types is out of its reach: a call
-//! (`size_of`, a `#const` function) and the layout half of a description
-//! (`m.offset`) are answered by the const evaluator, which runs on typed code,
-//! and this decides which code exists before any is typed. Those are refused
-//! with that reason. A generic parameter's members are not known until the
-//! function is instantiated, and are refused rather than guessed.
+//! (`size_of`, a `#const` function), a generic parameter, and the layout half
+//! of a description (`m.offset`) are answered by the const evaluator, which
+//! runs on typed code.
+//!
+//! # Forms decided later
+//!
+//! A `comptime if` or `comptime match` whose condition needs types — and reads
+//! no run-time value — is not expanded here. It is kept, marked
+//! [`ComptimeBranch`](crate::ir::ComptimeBranch), with every part resolved
+//! (see [`Resolver::defer`]): inference types each branch with the generic
+//! parameters opaque, and monomorphization evaluates the condition in each
+//! instantiation and keeps only the branch it chooses. Generic bodies are typed
+//! once and a library carries IR rather than source, so a decision that
+//! depends on `T` can only be made on the IR, once `T` is known.
+//!
+//! A `comptime for` decides how many copies of its body exist, and so how
+//! many of everything inside are typed; its sequence still has to be known
+//! here, and one that needs types is refused with the reason. So are the
+//! members of a generic parameter.
 
 use num_bigint::BigInt;
 
@@ -120,7 +134,18 @@ impl Resolver<'_> {
                     NodeKind::For { iter, .. } => self.unroll(id, iter, ct, scope),
                     NodeKind::If { cond, then, els } => {
                         self.resolve_node(cond);
-                        let chosen = match self.eval(cond) {
+                        let value = match self.eval(cond) {
+                            Err(e) => match self.classify(cond, e) {
+                                Ok(()) => {
+                                    let parts: Vec<NodeId> = Some(then).into_iter().chain(els).collect();
+                                    self.defer(id, &parts, scope);
+                                    return true;
+                                }
+                                Err(e) => Err(e),
+                            },
+                            Ok(v) => Ok(v),
+                        };
+                        let chosen = match value {
                             Ok(CtValue::Bool(true)) => {
                                 els.into_iter().for_each(|e| self.discard(e));
                                 Some(then)
@@ -139,8 +164,8 @@ impl Resolver<'_> {
                                 );
                                 None
                             }
-                            Err(e) => {
-                                self.report(cond, e);
+                            Err((at, e)) => {
+                                self.report(at, e);
                                 None
                             }
                         };
@@ -194,6 +219,72 @@ impl Resolver<'_> {
         }
         self.ast.node_mut(id).kind = NodeKind::Block { stmts, tail };
         self.resolve_node(id);
+    }
+
+    // ===< Forms decided per instantiation >===
+
+    /// Whether a condition or scrutinee that failed to evaluate here is one to
+    /// decide later: `Ok` when it needs only types — a call (`size_of.<T>()`, a
+    /// `#const` function), a generic parameter, a member's layout — and reads
+    /// no run-time value; otherwise the error to report, and where.
+    fn classify(&self, node: NodeId, e: String) -> Result<(), (NodeId, String)> {
+        let needs_types = e == CALL || e == GENERIC || e.contains(LAYOUT);
+        if !needs_types {
+            return Err((node, e));
+        }
+        match self.runtime_leaf(node) {
+            Some(leaf) => Err((leaf, NOT_COMPTIME.into())),
+            None => Ok(()),
+        }
+    }
+
+    /// A part of `node` that names a run-time value: a local variable, a
+    /// parameter or a `#static` region.
+    fn runtime_leaf(&self, node: NodeId) -> Option<NodeId> {
+        if matches!(
+            self.ast.node(node).kind,
+            NodeKind::Path { .. } | NodeKind::FieldAccess { .. }
+        ) && let Some(Resolution::Def(d)) = self.ast.meta::<Resolution>(node)
+        {
+            let def = self.defs.get(self.defs.resolve_alias(d));
+            if matches!(def.kind, DefKind::Local | DefKind::Param)
+                || (def.kind == DefKind::Const && def.mutable)
+            {
+                return Some(node);
+            }
+            return None;
+        }
+        self.ast
+            .children(node)
+            .into_iter()
+            .find_map(|c| self.runtime_leaf(c))
+    }
+
+    /// Keep the form `id` whose condition or scrutinee needs types: every part
+    /// is resolved — and later typed — as it stands, and monomorphization keeps
+    /// the one part each instantiation chooses (see `ir::mono`).
+    fn defer(&mut self, id: NodeId, parts: &[NodeId], scope: Option<DefId>) {
+        self.ast.set_meta(id, crate::ir::ComptimeBranch);
+        if let Some(scope) = scope {
+            for &part in parts {
+                let mut serial = self.ct_serial;
+                collect_fragment(
+                    self.defs,
+                    self.lang,
+                    self.diags,
+                    self.ast,
+                    self.file,
+                    self.tier,
+                    scope,
+                    part,
+                    &mut serial,
+                );
+                self.ct_serial = serial;
+            }
+        }
+        for &part in parts {
+            self.resolve_node(part);
+        }
     }
 
     // ===< comptime for >===
@@ -320,12 +411,44 @@ impl Resolver<'_> {
         scope: Option<DefId>,
     ) {
         self.resolve_node(scrutinee);
-        let value = self.eval(scrutinee);
+        let value = match self.eval(scrutinee) {
+            Err(e) => self.classify(scrutinee, e).map_err(Err),
+            Ok(v) => Err(Ok(v)),
+        };
+        // `Ok(())` is a scrutinee that needs types: the arms are kept, and the
+        // one that applies is chosen per instantiation.
+        let value = match value {
+            Ok(()) => {
+                let parts: Vec<(NodeId, Option<NodeId>)> = arms
+                    .iter()
+                    .filter_map(|&a| match &self.ast.node(a).kind {
+                        NodeKind::MatchArm { pattern, guard, .. } => Some((*pattern, *guard)),
+                        _ => None,
+                    })
+                    .collect();
+                for (pattern, guard) in parts {
+                    if let Some(g) = guard {
+                        self.report(
+                            g,
+                            "a `comptime match` arm has no guard: nest a `comptime if` in its body",
+                        );
+                    }
+                    if !self.plain_arm(pattern, true) {
+                        self.report(
+                            pattern,
+                            "a `comptime match` arm is a literal, a variant, `_`, a name or an `|` of those",
+                        );
+                    }
+                }
+                return self.defer(id, arms, scope);
+            }
+            Err(v) => v,
+        };
         self.discard(scrutinee);
         let value = match value {
             Ok(v) => v,
-            Err(e) => {
-                self.report(scrutinee, e);
+            Err((at, e)) => {
+                self.report(at, e);
                 {
                     arms.iter().for_each(|&a| self.discard(a));
                     return self.replace_with(id, Vec::new(), None, None);
@@ -401,6 +524,24 @@ impl Resolver<'_> {
         );
         arms.iter().for_each(|&a| self.discard(a));
         self.replace_with(id, Vec::new(), None, None);
+    }
+
+    /// Whether `pattern` is one a `comptime match` arm may be: a literal, a
+    /// payload-less variant, `_`, or — at the top only — a name, or an `|` of
+    /// the others.
+    fn plain_arm(&self, pattern: NodeId, top: bool) -> bool {
+        match &self.ast.node(pattern).kind {
+            NodeKind::WildcardPat | NodeKind::LitPat(_) => true,
+            NodeKind::BindingPat { .. } => top,
+            NodeKind::VariantPat {
+                args: crate::parser::ast::VariantPatArgs::None,
+                ..
+            } => true,
+            NodeKind::OrPat { alternatives } => {
+                alternatives.iter().all(|&a| self.plain_arm(a, false))
+            }
+            _ => false,
+        }
     }
 
     fn pattern_matches(&self, pattern: NodeId, value: &CtValue) -> Result<bool, String> {
@@ -561,14 +702,14 @@ impl Resolver<'_> {
                         "index",
                     ) => CtValue::Int(BigInt::from(index)),
                     // The rest of a description is a constant too, but one
-                    // that needs the types laid out, which is later than the
-                    // program's shape is decided.
+                    // that needs the types laid out: a `comptime if` reading it
+                    // is decided then, and a `comptime for` cannot wait.
                     (CtValue::Member { .. } | CtValue::VariantInfo { .. }, field) => {
                         return Err(format!(
                             "`.{field}` of a member is known only once types are laid out, \
-                             after `comptime` forms are expanded: a `comptime` form reads a \
+                             after a `comptime for` is unrolled: its sequence reads a \
                              member's `name` and `index`, and `m.{field}` is a constant \
-                             everywhere else"
+                             everywhere else, `comptime if` and `comptime match` included"
                         ));
                     }
                     _ => return Err(NOT_COMPTIME.into()),
@@ -825,15 +966,21 @@ const NOT_COMPTIME: &str = "this is not a value known while compiling: a `compti
      literals, constants, arithmetic, comparisons, arrays and `type_info.<T>().members`";
 
 /// Why a call has no value here, `size_of` and `#const` functions included:
-/// they are answered by the const evaluator, which runs on typed code, and a
-/// `comptime` form decides which code exists before anything is typed.
-const CALL: &str = "a call has no value in a `comptime` condition or sequence yet: \
+/// they are answered by the const evaluator, which runs on typed code. A
+/// `comptime if` or `comptime match` over one waits for it (see
+/// [`Resolver::classify`]); a `comptime for` decides how much code exists
+/// before anything is typed, and cannot.
+const CALL: &str = "a call has no value in a `comptime for` sequence yet: \
      `size_of`, `type_info.<T>().size` and `#const` functions are evaluated once the program \
-     is typed, which is after `comptime` forms are expanded; their results are constants \
-     everywhere else";
+     is typed, which is after a `comptime for` is unrolled; their results are constants \
+     everywhere else, `comptime if` and `comptime match` included";
+
+/// What every "the layout half of a description" error says, so the error is
+/// recognised as one that needs types.
+const LAYOUT: &str = "known only once types are laid out";
 
 const GENERIC: &str = "a generic parameter has no value until its function is instantiated; \
-     a `comptime` form over one is not supported yet";
+     a `comptime for` over one is not supported yet";
 
 fn empty() -> NodeKind {
     NodeKind::Block {

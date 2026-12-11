@@ -1321,6 +1321,79 @@ fn reflection_data_is_known_while_compiling() {
     }
 }
 
+/// A `comptime if` / `comptime match` whose condition depends on a generic
+/// parameter is decided per instantiation: each copy runs only the branch its
+/// arguments choose.
+#[test]
+fn comptime_branches_are_decided_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // width: 1 + 4 + 9; pick: 100 + 20 + 7; big: 30; dbl: 16; the member
+    // offsets of `S`: 1 + 2; a concrete `size_of`: 3. Total 193.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         { type_info } :: import <core/reflect>
+         S :: struct { a: u8, b: i64 }
+         twice :: #const func (n: usize) -> usize { return n * 2 }
+         width :: func <T> () -> i32 {
+          comptime if size_of.<T>() == 1 {
+            return 1
+          } else if size_of.<T>() == 4 {
+            return 4
+          } else {
+            return 9
+          }
+         }
+         pick :: func <const N: usize> () -> i32 {
+          return comptime match N {
+            0 => 100,
+            1 | 2 => 20,
+            n => cast.<i32>(n),
+          }
+         }
+         big :: func <T> () -> bool {
+          return comptime if type_info.<T>().size > 8 { true } else { false }
+         }
+         dbl :: func <T> () -> i32 {
+          let mut r: i32 := 0
+          comptime if twice(size_of.<T>()) == 16 { r = 16 }
+          return r
+         }
+         main :: func () -> i32 {
+          let mut t: i32 := 0
+          t = t + width.<u8>() + width.<i32>() + width.<i64>()
+          t = t + pick.<0>() + pick.<2>() + pick.<7>()
+          if big.<S>() { t = t + 30 }
+          if big.<u8>() { t = t + 50 }
+          t = t + dbl.<i64>() + dbl.<u8>()
+          comptime for m in type_info.<S>().members {
+            comptime if m.offset == 0 { t = t + 1 } else { t = t + 2 }
+          }
+          comptime if size_of.<S>() == 16 { t = t + 3 }
+          return t
+         }
+",
+        193,
+    );
+    // `align_of` and `type_id`, compared with `==`: 8 + 1 + 100 + 0.
+    links_and_runs(
+        "{ align_of } :: import <core/mem>
+         { type_id } :: import <core/reflect>
+         al :: func <T> () -> i32 {
+          return comptime if align_of.<T>() == 8 { 8 } else { 1 }
+         }
+         is_int :: func <T> () -> i32 {
+          return comptime if type_id.<T>() == type_id.<i32>() { 100 } else { 0 }
+         }
+         main :: func () -> i32 {
+          return al.<i64>() + al.<u8>() + is_int.<i32>() + is_int.<u8>()
+         }
+",
+        109,
+    );
+}
+
 /// **However many codegen units, one object.**
 ///
 /// A unit is a unit of work (§11) — four of them is how four cores compile a

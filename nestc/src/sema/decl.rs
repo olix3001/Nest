@@ -101,6 +101,9 @@ pub struct ParamDecl {
     /// over, and the type the body returned in terms of them. What
     /// [`crate::ir::reveal`] puts in its place.
     pub revealed: Option<(Vec<DefId>, Ty)>,
+    /// A `<const N: T>` parameter's type `T`, which a call that pins or infers
+    /// `N` checks its argument against.
+    pub const_ty: Option<Ty>,
 }
 
 /// What a call site needs to know about a function it is calling.
@@ -525,6 +528,14 @@ impl<'a> Decls<'a> {
     pub fn param_pinned(&self, def: DefId) -> Option<Ty> {
         match self.table.get(&def)? {
             Decl::Param(p) => p.pinned.clone(),
+            _ => None,
+        }
+    }
+
+    /// The type of a `const` generic parameter — see [`ParamDecl::const_ty`].
+    pub fn const_param_ty(&self, def: DefId) -> Option<Ty> {
+        match self.table.get(&def)? {
+            Decl::Param(p) => p.const_ty.clone(),
             _ => None,
         }
     }

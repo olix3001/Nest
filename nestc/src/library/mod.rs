@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 25;
+pub const FORMAT: u32 = 26;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -792,6 +792,73 @@ main :: func () {
             &[core(), shapes()],
         );
         clean(&session, file);
+    }
+
+    /// A `comptime if` / `comptime match` over a generic parameter travels in
+    /// the library's IR undecided, and each instantiation this program asks
+    /// for keeps its own branch.
+    #[test]
+    fn a_comptime_form_in_a_library_generic_is_decided_here() {
+        let widths = library(
+            "widths",
+            r#"{ size_of } :: import <core/mem>
+
+@public width :: func <T> () -> i32 {
+    comptime if size_of.<T>() == 1 { return 11 } else { return 44 }
+}
+
+@public pick :: func <const N: usize> () -> i32 {
+    return comptime match N { 0 => 100, n => cast.<i32>(n) }
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"w :: import <widths>
+
+main :: func () -> i32 {
+    return w.width.<u8>() + w.width.<i64>() + w.pick.<0>() + w.pick.<5>()
+}
+"#,
+            &[core(), &widths],
+        );
+        clean(&session, file);
+        // What each instantiation returns, read off its body: the literal of
+        // the branch it kept, and nothing of the other.
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("width") || inst.name.contains("pick") {
+                let mut lits = Vec::new();
+                collect_ints(f.body.as_ref().unwrap(), &mut lits);
+                seen.push((inst.name.clone(), lits));
+            }
+        }
+        seen.sort();
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, lits: &[i64]| {
+            seen.iter()
+                .any(|(n, l)| n.contains(name) && l.as_slice() == lits)
+        };
+        assert!(has("width.<u8>", &[11]), "{names:#?}");
+        assert!(has("width.<i64>", &[44]), "{names:#?}");
+        assert!(has("pick.<0>", &[100]), "{names:#?}");
+        assert!(has("pick.<5>", &[5]), "{names:#?}");
+    }
+
+    fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {
+        struct Ints<'a>(&'a mut Vec<i64>);
+        impl crate::ir::Visitor for Ints<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Lit(crate::parser::ast::Lit::Int(n)) = &e.kind {
+                    self.0.push(i64::try_from(n.clone()).unwrap_or(-1));
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        crate::ir::Visitor::visit_block(&mut Ints(out), block);
     }
 
     /// A bound's **arguments** travel with the parameter.

@@ -347,6 +347,14 @@ impl Printer<'_> {
     /// Render an expression to a single-line string. Blocks/if/match/loop print
     /// their bodies inline via nested lines instead, so those emit through
     /// `self.line` and return a short header.
+    /// `comptime ` before an `if` / `match` monomorphization decides.
+    fn comptime_kw(&self, id: super::IrId) -> &'static str {
+        match self.meta.has::<super::ComptimeBranch>(id) {
+            true => "comptime ",
+            false => "",
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> String {
         let ty = self.ty(e.id);
         match &e.kind {
@@ -479,7 +487,8 @@ impl Printer<'_> {
                 cond, then, els, ..
             } => {
                 let c = self.expr(cond);
-                self.line(&format!("if {c} {{"));
+                let kw = self.comptime_kw(e.id);
+                self.line(&format!("{kw}if {c} {{"));
                 self.indent += 1;
                 self.block(then);
                 self.indent -= 1;
@@ -496,7 +505,8 @@ impl Printer<'_> {
                 scrutinee, arms, ..
             } => {
                 let s = self.expr(scrutinee);
-                self.line(&format!("match {s} {{"));
+                let kw = self.comptime_kw(e.id);
+                self.line(&format!("{kw}match {s} {{"));
                 self.indent += 1;
                 for a in arms {
                     self.arm(a);

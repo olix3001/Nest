@@ -1023,6 +1023,15 @@ impl<'a> ConstEval<'a> {
 
     // ===< Patterns >===
 
+    /// Whether `value` matches `pattern`, binding nothing that outlives the
+    /// question — how monomorphization picks a `comptime match` arm.
+    pub fn matches(&mut self, pattern: &Pattern, value: &ConstValue) -> bool {
+        self.frames.push(HashMap::new());
+        let matched = self.bind_pattern(pattern, value);
+        self.frames.pop();
+        matched
+    }
+
     /// Match `value` against `pattern`, binding what it names. Returns whether
     /// it matched; bindings made by a partial match are left in the current
     /// frame, which the caller discards.

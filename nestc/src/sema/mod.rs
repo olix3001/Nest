@@ -620,6 +620,7 @@ fn monomorphize(session: &mut Session) {
         impl_targets,
         &foreign,
         &asked,
+        target,
     );
 
     // The `#const` check defers every call in a generic body: which function it

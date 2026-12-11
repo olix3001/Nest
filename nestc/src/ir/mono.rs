@@ -69,9 +69,9 @@ use crate::sema::ty::{Const, ConstArg, FloatWidth, Ty};
 
 use super::const_eval::ConstValue;
 use super::{
-    Arm, Binding, Block, Dispatch, Expr, ExprKind, Function, ImplicitCast, IrId, Linked, Meta,
-    Pattern, PatternKind, VisitorMut, walk_block_mut, walk_expr_mut, walk_function_mut,
-    walk_pattern_mut, walk_stmt_mut,
+    Arm, Binding, Block, ComptimeBranch, Dispatch, Expr, ExprKind, Function, ImplicitCast, IrId,
+    Linked, Meta, Pattern, PatternKind, VisitorMut, walk_block_mut, walk_expr_mut,
+    walk_function_mut, walk_pattern_mut, walk_stmt_mut,
 };
 
 /// What one [`Function`] in the monomorphized program *is*: an instantiation of
@@ -156,6 +156,7 @@ pub fn run(
     targets: &[ImplTarget],
     compiled_elsewhere: &dyn Fn(DefId) -> bool,
     asked: &[(DefId, Vec<GenericArg>)],
+    target: crate::common::options::Target,
 ) -> (Vec<Diagnostic>, Vec<DefId>) {
     let externs: HashMap<DefId, Symbol> = linked
         .funcs()
@@ -168,6 +169,7 @@ pub fn run(
         meta,
         impls,
         targets,
+        target,
         out: Vec::new(),
         externs,
         queue: VecDeque::new(),
@@ -223,6 +225,9 @@ pub fn run(
         } else {
             mono.instantiate(linked, &original, job.def, &job.args)
         };
+        // Before the walk: a branch this instantiation does not take calls
+        // nothing, and may call what does not exist at these arguments.
+        mono.decide_comptime(linked, &mut func);
         mono.rewrite(linked, &mut func, job.depth);
         let file = linked.file_of(job.origin).unwrap_or(FileId(0));
         linked.insert(file, func);
@@ -330,6 +335,8 @@ struct Mono<'a> {
     meta: &'a Meta,
     impls: &'a ImplTable,
     targets: &'a [ImplTarget],
+    /// For the layouts a `comptime if` condition may ask about.
+    target: crate::common::options::Target,
     out: Vec<Diagnostic>,
     /// Every function declared with no body, and the symbol it links to: an
     /// `extern("c")` one's bare name — that is what C expects — and a `#lang`
@@ -663,6 +670,26 @@ impl Mono<'_> {
         let qual = self.trait_qualifier(linked, original.def, args);
         self.stamp(func.id, original.def, args.to_vec(), own, qual.as_ref());
         func
+    }
+
+    // ===< `comptime if` / `comptime match` decided per instantiation >===
+
+    /// Keep, of every [`ComptimeBranch`] in `func`, the one branch its condition
+    /// chooses now that every type in it is concrete.
+    ///
+    /// `func` is already an instantiation — [`Cloner`] substituted its types,
+    /// its calls' generic arguments, and each `const` parameter's literal — so
+    /// the condition is evaluated as written, by the same evaluator that folds
+    /// every other constant: `size_of.<T>()` reads the layout of what `T` became
+    /// and a `#const` call runs.
+    fn decide_comptime(&mut self, linked: &Linked, func: &mut Function) {
+        let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
+        let mut decider = Decider {
+            meta: self.meta,
+            eval: super::const_eval::ConstEval::new(self.defs, self.meta, linked, &layouts),
+            out: &mut self.out,
+        };
+        decider.visit_function(func);
     }
 
     // ===< Walking a concrete function >===
@@ -1878,6 +1905,151 @@ fn match_const(holes: &[DefId], pattern: &Const, k: &Const, out: &mut Subst) -> 
     }
 }
 
+// ===< Deciding a `comptime` branch >===
+
+/// Replaces each [`ComptimeBranch`] with the branch it chooses (see
+/// [`Mono::decide_comptime`]).
+struct Decider<'a, 'b> {
+    meta: &'a Meta,
+    eval: super::const_eval::ConstEval<'b>,
+    out: &'a mut Vec<Diagnostic>,
+}
+
+impl Decider<'_, '_> {
+    fn decide(&mut self, expr: &mut Expr) {
+        // What replaces the form is no longer one: it gets an id of its own.
+        let marked = expr.id;
+        expr.id = self.fresh(marked, self.meta.ty(marked));
+        let kind = std::mem::replace(&mut expr.kind, ExprKind::Error);
+        expr.kind = match kind {
+            ExprKind::If { cond, then, els } => match self.eval.eval(&cond) {
+                Ok(ConstValue::Bool(true)) => ExprKind::Block(then),
+                Ok(ConstValue::Bool(false)) => {
+                    ExprKind::Block(els.unwrap_or_else(|| self.empty(expr.id)))
+                }
+                Ok(other) => {
+                    self.error(
+                        cond.id,
+                        format!(
+                            "a `comptime if` condition is a `bool`, found `{}`",
+                            other.display()
+                        ),
+                    );
+                    ExprKind::Error
+                }
+                Err(e) => {
+                    if !e.reported {
+                        self.out.push(
+                            e.to_diagnostic(self.meta, "the condition of this `comptime if`"),
+                        );
+                    }
+                    ExprKind::Error
+                }
+            },
+            ExprKind::Match {
+                mut scrutinee,
+                arms,
+            } => match self.eval.eval(&scrutinee) {
+                Ok(value) => match arms
+                    .into_iter()
+                    .find(|a| self.eval.matches(&a.pattern, &value))
+                {
+                    Some(arm) => {
+                        // A name pattern binds the value. It is the scrutinee
+                        // itself, a constant expression — written as its
+                        // literal where it has one.
+                        let mut stmts = Vec::new();
+                        if matches!(arm.pattern.kind, PatternKind::Binding { .. }) {
+                            if let Some(lit) = value_lit(&value) {
+                                scrutinee.kind = ExprKind::Lit(lit);
+                            }
+                            stmts.push(super::Stmt {
+                                id: self.fresh(arm.id, None),
+                                kind: super::StmtKind::Let {
+                                    pattern: arm.pattern,
+                                    init: *scrutinee,
+                                },
+                            });
+                        }
+                        let ty = self.meta.ty(arm.body.id);
+                        ExprKind::Block(Block {
+                            id: self.fresh(arm.id, ty),
+                            stmts,
+                            tail: Some(Box::new(arm.body)),
+                        })
+                    }
+                    None => {
+                        self.error(
+                            scrutinee.id,
+                            format!(
+                                "no arm of this `comptime match` matches `{}`",
+                                value.display()
+                            ),
+                        );
+                        ExprKind::Error
+                    }
+                },
+                Err(e) => {
+                    if !e.reported {
+                        self.out
+                            .push(e.to_diagnostic(self.meta, "the value of this `comptime match`"));
+                    }
+                    ExprKind::Error
+                }
+            },
+            other => other,
+        };
+    }
+
+    /// The `else` an `if` without one has: nothing, of type `void`.
+    fn empty(&self, at: IrId) -> Block {
+        Block {
+            id: self.fresh(at, Some(Ty::Void)),
+            stmts: Vec::new(),
+            tail: None,
+        }
+    }
+
+    fn fresh(&self, like: IrId, ty: Option<Ty>) -> IrId {
+        let id = self.meta.fresh();
+        if let Some(span) = self.meta.span(like) {
+            self.meta.set_span(id, span);
+        }
+        if let Some(ty) = ty {
+            self.meta.set_ty(id, ty);
+        }
+        id
+    }
+
+    fn error(&mut self, at: IrId, message: String) {
+        let mut d = Diagnostic::error(message);
+        if let Some(span) = self.meta.span(at) {
+            d = d.with_primary(span, "decided here");
+        }
+        self.out.push(d);
+    }
+}
+
+impl VisitorMut for Decider<'_, '_> {
+    fn visit_expr(&mut self, expr: &mut Expr) {
+        if self.meta.has::<ComptimeBranch>(expr.id) {
+            self.decide(expr);
+        }
+        // What was chosen may hold forms of its own.
+        walk_expr_mut(self, expr);
+    }
+}
+
+/// The literal a scalar compile-time value is written as.
+fn value_lit(v: &ConstValue) -> Option<Lit> {
+    Some(match v {
+        ConstValue::Int(n) => Lit::Int(n.clone()),
+        ConstValue::Bool(b) => Lit::Bool(*b),
+        ConstValue::Char(c) => Lit::Char(*c),
+        _ => return None,
+    })
+}
+
 // ===< Cloning one body into one instantiation >===
 
 /// Renumbers a cloned body and substitutes its types (see
@@ -1918,6 +2090,9 @@ impl Cloner<'_> {
         }
         if self.meta.has::<crate::ir::SpreadArgs>(old) {
             self.meta.set(new, crate::ir::SpreadArgs);
+        }
+        if self.meta.has::<ComptimeBranch>(old) {
+            self.meta.set(new, ComptimeBranch);
         }
         // Which locals live in cells is a fact about the body, and every
         // instantiation of it has the same ones.

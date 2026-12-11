@@ -145,6 +145,20 @@ pub struct ImplicitCast;
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SpreadArgs;
 
+/// Marks an [`ExprKind::If`] or [`ExprKind::Match`] written `comptime if` /
+/// `comptime match` whose condition or scrutinee needs types to be decided —
+/// a generic parameter, `size_of.<T>()`, a `#const` call (§6.14).
+///
+/// Every branch is resolved, typed and lowered like a run-time one, and the
+/// checks before monomorphization see them as such; the condition is a
+/// constant expression (see [`check::constness`]). Monomorphization evaluates
+/// it in each instantiation, where every type is known, and keeps only the
+/// branch it chooses (see [`mono`]), so no marked node reaches code generation.
+///
+/// Name resolution stamps the same marker on the AST node it keeps.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ComptimeBranch;
+
 /// A whole lowered program: the type definitions it declares, the constants and
 /// static regions it declares, and every function that had a body.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

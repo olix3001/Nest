@@ -871,7 +871,8 @@ refer to an enclosing run-time loop, not to the unrolled one.
 `comptime if cond block [else …]` evaluates `cond` while compiling; it must be a
 `bool`. Only the chosen branch is part of the program: the others are never
 resolved or type-checked, so they may name things that do not exist in this
-configuration. An `else if` after a `comptime if` is compile-time as well.
+configuration — except when the condition needs types, which is decided later
+(see below). An `else if` after a `comptime if` is compile-time as well.
 
 `comptime match value { arms }` chooses the first arm whose pattern matches. An
 arm pattern is a literal, a payload-less variant (`.fast`), `_`, a name — bound
@@ -896,15 +897,39 @@ and `PROFILE` (from `<core/target>`) are constants of the enums `Os`, `Arch` and
 `Profile`, so `comptime match OS { .Windows => …, _ => … }` compiles only the arm
 for the target being built.
 
-A `comptime` form is decided before the program is typed, so what needs types is
-not available to it: a function call (including `size_of` and a `#const`
-function) and the layout half of a description (`m.offset`, `m.size`, `m.kind`,
-`m.attrs`, `type_info.<T>().size`) are errors at the form, as are run-time
-variables. All of them are constants elsewhere — in a `::` binding, for
-instance.
+A `comptime if` condition and a `comptime match` value may also read what
+needs types: a `const` generic parameter, `size_of.<T>()`, `align_of.<T>()`,
+`type_id.<T>()`, `type_info.<T>()` and its fields (`.size`, `.align`, …), the
+layout half of a member's description (`m.offset`, `m.size`), and calls to
+`#const` functions (§5.1), all of which may name generic type parameters. Such
+a form is decided once the program is typed — inside a generic function, once
+per instantiation, with the arguments it was instantiated with:
 
-A generic parameter has no value until its function is instantiated, so a
-`comptime` form that depends on one is an error for now.
+```nest
+{ size_of } :: import <core/mem>
+
+width :: func <T> () -> i32 {
+  return comptime if size_of.<T>() <= 4 { 32 } else { 64 }
+}
+
+name :: func <const N: usize> () -> str {
+  return comptime match N { 0 => "none", 1 => "one", _ => "many" }
+}
+```
+
+Each instantiation compiles only the branch it chooses. Because the choice is
+made after type checking, every branch of such a form is type-checked once,
+against the generic parameters themselves (so each branch must be valid for any
+`T`), and the function must return on every path as it would around a run-time
+`if`. A `comptime match` decided this way need not be exhaustive; an
+instantiation whose value no arm matches is a compile error. A run-time value
+anywhere in the condition is an error, and so is a call to a function that is
+not `#const`.
+
+A `comptime for` decides how many copies of its body exist before anything is
+typed, so its sequence cannot use these: a call, a member's layout or a generic
+parameter in a `comptime for` sequence is an error. All of them are constants
+elsewhere — in a `::` binding, for instance.
 
 ### Typed member access: `v.[m]`
 

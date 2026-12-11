@@ -49,7 +49,7 @@
 @public TypeId :: #lang("reflect_type_id") distinct u128
 
 impl Eq for TypeId {
-  eq :: func (self: Self, rhs: Self) -> bool {
+  eq :: #const func (self: Self, rhs: Self) -> bool {
     return cast.<u128>(self) == cast.<u128>(rhs)
   }
 }
