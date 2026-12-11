@@ -189,7 +189,19 @@ future option.
   `OS.match`; no feature flags; `test` not a constant. Stale `.nlib`s need a
   rebuild (no recorded `OS`). Full suite / nest-lsp / core+std suites not
   run after 4c.
-- **Next: 4d** per-instantiation expansion: expand type-dependent comptime
+- **4d design (user, 2026-12-11): staged generic typing, not re-analysis.**
+  Generics stay typed once (`infer`) and `.nlib` stays source-free. Type
+  dependent comptime bodies are typed generically and expanded/pruned on IR
+  in `ir/mono.rs` with `ConstEval` + `ty_frames`. Stages: **4d.1**
+  `comptime if`/`match` on const generics, `size_of.<T>()`,
+  `type_info.<T>().size`, `#const` calls; **4d.2** `comptime for` over ranges
+  bounded by const generics (loop var = fresh const generic, unrolled in
+  mono); **4d.3** members/variants loops over generic `T` with `v.[m]`: an
+  opaque member type (e.g. `Ty::MemberOf`) whose **operators, methods and
+  type are resolved per copy** (user requirement: `v.[m]` must work with
+  operators and be usable as a type, e.g. passed on to another
+  `type_info`), i.e. deferred checks re-run per instantiation in mono.
+- **Next: 4d** per-instantiation expansion (old plan text, superseded above): expand type-dependent comptime
   forms (generic `T`, `size_of`, `#const` calls, `m.offset`) in mono, using
   `ConstEval` (substitutes `T` via `ty_frames`) + `Describer`, re-parsing
   copies from saved tokens like `unroll`; keep the resolve-time path for
@@ -204,7 +216,7 @@ future option.
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
-| 4 | Comptime/reflection + `#when` placement. | 4a done; 4b–4e pending (see Step 4 progress) |
+| 4 | Comptime/reflection + `#when` placement. | 4a–4c done; 4d (staged) in progress, 4e pending (see Step 4 progress) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, workspaces, package sources under `src/`, full `nest.toml` docs page. Needs step 3. | designed (see Decisions) |
