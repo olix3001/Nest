@@ -26,9 +26,12 @@ with the step it describes (`docs: update handoff`).
 - Update the docs (`docs/src/content/docs/**`) and the spec (`spec/*.md`) in the
   same commit as the feature that changes them.
 - Ask the user when uncertain; batch questions together.
-- **Test on Windows only** (user, 2026-12-11): `just build` + `just test` in
-  Git Bash (plus `just test-gc-stress` for GC work, ~11 min). No Linux/Docker
-  runs, not even for runtime/C changes; CI covers Linux and macOS.
+- **Test on Windows only, and only what a change can affect** (user,
+  2026-12-11): the full suite takes too long. Run targeted subsets, e.g.
+  `cargo test --release -p nestc --lib <filter>` (`lir::`, `sema::`,
+  `codegen::llvm::tests::<name>`), with `NEST_GC_STRESS=1 NEST_GC_VERIFY=1` only
+  on the relevant tests for GC work. No full `just test` / `just test-gc-stress`
+  unless the user asks; no Linux/Docker runs (CI covers Linux and macOS).
 
 ## Environment (Windows dev machine)
 
