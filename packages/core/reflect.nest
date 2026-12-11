@@ -1,7 +1,7 @@
 // Reflection: what a type is, as ordinary data.
 //
 // Every declaration here is either a **type the compiler fills in** or a
-// **bodyless `#intrinsic`** (§6.4, §9). There is no `comptime` keyword and no
+// **bodyless `#intrinsic`** (§6.4, §9). There is no reflection keyword and no
 // sigil: `type_info.<T>()` is a call like `size_of.<T>()` is a call, and `@`
 // stays what it is, the attribute sigil.
 //
@@ -11,7 +11,7 @@
 // nothing about *reading the description* needs unrolling. What needs unrolling
 // is typed access to the value, because an accessor that yields a differently
 // typed value per member can only be typed if the loop around it is gone; that
-// is `#comptime`'s job and not this file's.
+// is `comptime for` and `v.[m]`'s job (§6.14), not this file's.
 //
 // **The structs below are filled in positionally.** The compiler builds these
 // values member by member in declaration order, the way it already builds a

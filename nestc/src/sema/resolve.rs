@@ -22,26 +22,52 @@ use crate::ir::const_eval::ConstValue;
 use crate::parser::ast::{Ast, NodeId, NodeKind, SliceRest};
 
 use super::def::AttrValue;
-use super::def::{DefId, DefKind, DefTable, Visibility};
+use super::def::{DefId, DefKind, DefTable, LangItems, LangTier, Visibility};
+
+mod comptime;
 use super::{BlockNs, DefMeta, PathRes, Resolution};
 
 /// Resolve every name in `file`, whose file namespace is `file_ns`.
 #[allow(clippy::too_many_arguments)]
+/// What resolution reads and writes besides the file's own tree.
+pub struct Inputs<'a> {
+    pub defs: &'a mut DefTable,
+    pub diags: &'a mut Vec<Diagnostic>,
+    /// Every other file's tree, for the constants a `comptime` form reads.
+    pub others: &'a HashMap<FileId, Ast>,
+    /// For collecting the parts of a `comptime` form that survive (see
+    /// [`collect::collect_fragment`](super::collect::collect_fragment)).
+    pub lang: &'a mut LangItems,
+    pub tier: LangTier,
+    pub pkg_of: &'a HashMap<FileId, String>,
+}
+
 pub fn resolve_file(
-    defs: &mut DefTable,
-    diags: &mut Vec<Diagnostic>,
-    ast: &Ast,
+    inputs: Inputs<'_>,
+    ast: &mut Ast,
     file: FileId,
     file_ns: DefId,
     prelude_globs: &[DefId],
     builtins: DefId,
-    pkg_of: &HashMap<FileId, String>,
     doc: Option<DefId>,
 ) {
+    let Inputs {
+        defs,
+        diags,
+        others,
+        lang,
+        tier,
+        pkg_of,
+    } = inputs;
     let mut r = Resolver {
         defs,
         diags,
         ast,
+        others,
+        lang,
+        tier,
+        ct_binds: HashMap::new(),
+        ct_serial: 0,
         file,
         pkg_of,
         prelude_globs,
@@ -59,7 +85,7 @@ pub fn resolve_file(
         attr_parents: None,
         doc,
     };
-    if let Some(root) = ast.root() {
+    if let Some(root) = r.ast.root() {
         r.resolve_node(root);
     }
     r.reject_self_outside_imports();
@@ -68,7 +94,17 @@ pub fn resolve_file(
 struct Resolver<'a> {
     defs: &'a mut DefTable,
     diags: &'a mut Vec<Diagnostic>,
-    ast: &'a Ast,
+    ast: &'a mut Ast,
+    others: &'a HashMap<FileId, Ast>,
+    lang: &'a mut LangItems,
+    tier: LangTier,
+    /// The value each `comptime for` copy binds its variable to, keyed by the
+    /// copy's binding pattern: what a `comptime` condition or a `v.[m]` reads
+    /// when it names the variable (see `comptime.rs`).
+    ct_binds: HashMap<NodeId, comptime::CtValue>,
+    /// How many block namespaces the surviving parts of `comptime` forms have
+    /// been given, so each one's is new (see `collect_fragment`).
+    ct_serial: usize,
     file: FileId,
     /// Which package each file belongs to, for `@public(package)` (§4.4). A
     /// file with no entry belongs to no package — the program's own files,
@@ -101,7 +137,7 @@ struct Resolver<'a> {
     /// introduced one level below where the directive is written.
     decl_static: bool,
     /// Whether the binding being resolved was written `#comptime` — the
-    /// variable an unrolled `#comptime for` binds, which names a compile-time
+    /// variable an unrolled `comptime for` binds, which names a compile-time
     /// value rather than a slot.
     decl_comptime: bool,
     /// The function literals and closures being walked, innermost last, each
@@ -162,6 +198,11 @@ impl Resolver<'_> {
 
     fn resolve_node(&mut self, id: NodeId) {
         let kind = self.ast.node(id).kind.clone();
+        // A `comptime` form is replaced by what it expands to before anything
+        // else looks at it, and `v.[m]` by the field access it names.
+        if self.expand_comptime(id, &kind) {
+            return;
+        }
         match kind {
             // ===< scoping constructs >===
             NodeKind::NamespaceExpr { items, .. } => {
@@ -1399,7 +1440,8 @@ impl Resolver<'_> {
         });
         self.push_scope();
         for &c in captures {
-            if let NodeKind::Capture { name } = self.ast.node(c).kind.clone() {
+            let kind = self.ast.node(c).kind.clone();
+            if let NodeKind::Capture { name } = kind {
                 self.introduce(name, DefKind::Local, c);
             }
         }
@@ -1598,7 +1640,7 @@ impl Resolver<'_> {
     /// (§4.5), and nothing anywhere else: a struct has no member `self`, and a
     /// field pattern spelled so is a mistake to say, not a binding to make.
     fn reject_self_outside_imports(&mut self) {
-        let ast = self.ast;
+        let ast = &*self.ast;
         let mut allowed: HashSet<NodeId> = HashSet::new();
         for id in ast.ids() {
             if let NodeKind::ConstBind { pattern, rhs } = &ast.node(id).kind
@@ -1611,10 +1653,15 @@ impl Resolver<'_> {
                 }
             }
         }
-        for id in ast.ids() {
-            if let NodeKind::FieldPat { name, .. } = &ast.node(id).kind
-                && name.as_str() == "self"
-                && !allowed.contains(&id)
+        let misplaced: Vec<NodeId> = ast
+            .ids()
+            .filter(|&id| {
+                matches!(&ast.node(id).kind,
+                    NodeKind::FieldPat { name, .. } if name.as_str() == "self")
+                    && !allowed.contains(&id)
+            })
+            .collect();
+        for id in misplaced {
             {
                 self.report(
                     id,
@@ -1642,7 +1689,8 @@ impl Resolver<'_> {
     }
 
     fn bind_param(&mut self, param: NodeId) {
-        if let NodeKind::Param { name, .. } = &self.ast.node(param).kind {
+        let kind = self.ast.node(param).kind.clone();
+        if let NodeKind::Param { name, .. } = &kind {
             let name = name.clone();
             self.introduce(name, DefKind::Param, param);
         }
@@ -1655,7 +1703,8 @@ impl Resolver<'_> {
     /// `mut` is mutable regardless (§7.1's `[ 'mut' ] identifier`), so the two
     /// combine rather than one overriding the other.
     fn bind_pattern(&mut self, pattern: NodeId, mutable: bool) {
-        match self.ast.node(pattern).kind.clone() {
+        let kind = self.ast.node(pattern).kind.clone();
+        match kind {
             NodeKind::BindingPat {
                 name,
                 mutable: wrote_mut,
@@ -1727,7 +1776,8 @@ impl Resolver<'_> {
     }
 
     fn bind_field_pat(&mut self, field: NodeId, mutable: bool) {
-        if let NodeKind::FieldPat { name, pattern, .. } = self.ast.node(field).kind.clone() {
+        let kind = self.ast.node(field).kind.clone();
+        if let NodeKind::FieldPat { name, pattern, .. } = kind {
             match pattern {
                 Some(p) => self.bind_pattern(p, mutable),
                 None => self.introduce_binding(name, DefKind::Local, field, mutable),
@@ -1761,7 +1811,7 @@ impl Resolver<'_> {
     }
 
     /// A block-local `::` that names a **compile-time value** — the variable an
-    /// unrolled `#comptime for` binds. It is a [`DefKind::Const`] for the same
+    /// unrolled `comptime for` binds. It is a [`DefKind::Const`] for the same
     /// reason `#static` is one: what the name denotes is not a slot in the
     /// frame, and every stage that asks "is this a constant?" asks the def.
     fn introduce_comptime(&mut self, pattern: NodeId, bind: NodeId) {

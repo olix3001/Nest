@@ -1357,25 +1357,38 @@ fn resolve_one(session: &mut Session, file: FileId) {
     let globs = session.prelude_globs.clone();
     let builtins = session.builtins;
     let doc = session.lang_items.get("doc");
+    let tier = def::LangTier::of(session.pkg_of.get(&file).map(String::as_str));
     let Session {
         asts,
         defs,
         diagnostics,
         pkg_of,
+        lang_items,
         ..
     } = &mut *session;
-    let ast = &asts[&file];
+    // The file's own tree is taken out of the map while it is resolved: a
+    // `comptime` form is expanded in place, which writes to this tree, and its
+    // values are read from constants that may live in any of the others.
+    let Some(mut ast) = asts.remove(&file) else {
+        return;
+    };
     resolve::resolve_file(
-        defs,
-        diagnostics,
-        ast,
+        resolve::Inputs {
+            defs,
+            diags: diagnostics,
+            others: asts,
+            lang: lang_items,
+            tier,
+            pkg_of,
+        },
+        &mut ast,
         file,
         ns,
         &globs,
         builtins,
-        pkg_of,
         doc,
     );
+    asts.insert(file, ast);
 }
 
 fn infer_one(session: &mut Session, impls: &impls::ImplTable, file: FileId) {

@@ -44,7 +44,7 @@ const_rhs   = expr
 
 A `directive` name is drawn from the compiler's fixed set (`packed`, `align`,
 `soa`, `inline`, `const`, `static`, `unsafe`, `lang`, `intrinsic`, `when`,
-`comptime`, `repr`, `callconv`, `no_mangle`, `caller_location`, …); `#lang(str)`
+`repr`, `callconv`, `no_mangle`, `caller_location`, …); `#lang(str)`
 tags a core-library item as a language item (see
 [09-directives-and-attributes.md](09-directives-and-attributes.md) §9.3 and
 [06-expressions-and-operators.md](06-expressions-and-operators.md) §6.13).
@@ -238,6 +238,7 @@ postfix_op   = '.' identifier
              | '.?'                             // Try: unwrap-or-return   (see 08)
              | '.!'                             // Try: unwrap-or-abort     (see 08)
              | '.match' match_block          // sugar for `match_expr`
+             | '.' '[' expr ']'                // typed member access, §6.14
 
 primary = literal
         | interpolated_string                   // f"...{ expr }..."; see 1.5, 6.11
@@ -252,6 +253,7 @@ primary = literal
         | if_expr
         | if_match_expr
         | match_expr
+        | comptime_expr                         // §6.14
         | block
         | import_expr                           // '<pkg>' or "file"; see 13.2
 
@@ -287,6 +289,7 @@ range_expr = expr '..<' expr | expr '..=' expr | expr '..'
 if_expr       = 'if' expr block [ 'else' ( if_expr | block ) ]
 match_expr    = 'match' expr match_block
 if_match_expr = 'if' 'match' pattern ':=' expr block [ 'else' block ]
+comptime_expr = 'comptime' ( 'for' pattern 'in' expr block | if_expr | match_expr )  // contextual keyword
 
 match_block = '{' arm { ',' arm } '}'
 arm         = pattern [ 'if' expr ] '=>' ( expr | block )

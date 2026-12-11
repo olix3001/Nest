@@ -9,12 +9,13 @@
 //! a second comparison rather than fold it.
 
 use crate::common::span::Span;
-use crate::common::symbol::Symbol;
 
 use super::ast::{
-    BinOp, CompositeBody, Lit, NodeId, NodeKind, RangeKind, TryKind, UnOp, VariantArgs,
+    BinOp, CompositeBody, Comptime, Lit, MemberSelect, NodeId, NodeKind, RangeKind, TryKind,
+    UnOp, VariantArgs,
 };
-use super::lexer::TokenKind;
+use super::ast::{Ast, FileId};
+use super::lexer::{Token, TokenKind};
 use super::parse::Parser;
 
 /// Generate one left-associative binary-precedence method: parse a `$next`
@@ -295,11 +296,31 @@ impl Parser {
                     },
                 )
             }
+            // `v.[m]`: the member a `comptime for` is iterating. It is an index
+            // node marked [`MemberSelect`] rather than a node kind of its own,
+            // because it never outlives name resolution — which rewrites it into
+            // the field access `m` stands for — and no stage after it should
+            // have to know the spelling existed.
+            Some(TokenKind::LBracket) => {
+                self.bump(); // '['
+                let member = self.allowing_struct_lit(Parser::parse_expr);
+                let end = self.cur_span();
+                self.expect(&TokenKind::RBracket);
+                let node = self.alloc(
+                    base_span.to(end),
+                    NodeKind::Index {
+                        base,
+                        index: member,
+                    },
+                );
+                self.set_meta(node, MemberSelect);
+                node
+            }
             _ => {
                 let span = self.cur_span();
                 self.error_node(
                     span,
-                    "expected a field name, tuple index, or `match` after `.`",
+                    "expected a field name, tuple index, `[member]` or `match` after `.`",
                 )
             }
         }
@@ -438,6 +459,18 @@ impl Parser {
             // re-exported, or passed around: the only place it means anything is
             // a default argument, and inference enforces that.
             Some(TokenKind::Hash) => self.parse_location_directive(),
+            // `comptime` is contextual: a keyword only in front of the three
+            // forms it applies to, so `comptime_assert` and a variable called
+            // `comptime` stay what they were.
+            Some(TokenKind::Ident(s))
+                if s.as_str() == "comptime"
+                    && matches!(
+                        self.peek_nth(1),
+                        Some(TokenKind::ForKw | TokenKind::IfKw | TokenKind::MatchKw)
+                    ) =>
+            {
+                self.parse_comptime()
+            }
             Some(TokenKind::Ident(_)) => {
                 let name = self.expect_ident();
                 self.alloc(
@@ -1177,137 +1210,50 @@ impl Parser {
         )
     }
 
-    /// `#comptime for pattern in a..<b block` — the loop, unrolled **here**.
+    /// `comptime for …`, `comptime if …`, `comptime match …` (§6.14).
     ///
-    /// It is a parser rewrite rather than a later one, and the reason is what
-    /// the directive is *for*: an unrolled body has to be typed once per
-    /// iteration, and every stage after this one has already resolved names and
-    /// stamped defs onto the body's declarations. Copying a resolved body is
-    /// copying its bindings; re-**parsing** it is what makes each copy an
-    /// independent piece of program, which is the whole point of unrolling.
+    /// The parser only **marks** the form ([`Comptime`]): what it expands to
+    /// depends on values — a constant's, a type's members — that only name
+    /// resolution can read. The resolver replaces the node, and nothing after
+    /// it sees a `comptime` form at all.
     ///
-    /// The parser has the tokens and an index into them, so a copy is a rewind:
-    /// the body is parsed once per value, each inside a block that binds the
-    /// loop variable to that value as a `::` constant.
-    ///
-    /// The sequence is a range of **integer literals**. A bound this stage
-    /// cannot read is an error at the loop — which is the point of the step: a
-    /// loop that does not unroll should say so where it is written, rather than
-    /// at whatever the body did with a variable that never settled.
-    pub(crate) fn parse_comptime_for(&mut self, start: Span) -> NodeId {
-        self.bump(); // `for`
-        let pat_start = self.pos;
-        let pattern = self.parse_pattern();
-        if !self.eat_contextual("in") {
-            let span = self.cur_span();
-            self.error(span, "expected `in` in a `for` loop");
-        }
-        let iter = self.suppressing_struct_lit(Parser::parse_expr);
-        let body_start = self.pos;
-        let Some(values) = self.const_range(iter) else {
-            self.error(
-                self.node_span(iter),
-                "a `#comptime for` iterates a range of integer literals, as in `0..<4`",
-            );
-            let body = self.parse_block();
-            return self.alloc(
-                start.to(self.node_span(body)),
-                NodeKind::For {
-                    pattern,
-                    iter,
-                    body,
-                },
-            );
+    /// A `comptime for` keeps its tokens so that it can be parsed again once per
+    /// value (see [`Parser::reparse_for`]); an `else if` after a `comptime if` is
+    /// as compile-time as the `if` it continues.
+    fn parse_comptime(&mut self) -> NodeId {
+        self.bump(); // `comptime`
+        let from = self.pos;
+        let node = match self.peek() {
+            Some(TokenKind::ForKw) => self.parse_for(),
+            Some(TokenKind::IfKw) => self.parse_if(),
+            _ => self.parse_match(),
         };
-        let mut stmts = Vec::new();
-        for (i, v) in values.iter().enumerate() {
-            // The last copy leaves the cursor after the body; the others rewind
-            // to parse it again.
-            self.pos = pat_start;
-            let pat = self.parse_pattern();
-            self.pos = body_start;
-            let body = self.parse_block();
-            let span = self.node_span(body);
-            let value = self.alloc(span, NodeKind::Lit(Lit::Int(v.clone())));
-            let bind = self.alloc(
-                span,
-                NodeKind::ConstBind {
-                    pattern: pat,
-                    rhs: value,
-                },
-            );
-            // `#comptime` on the binding, so the resolver introduces a
-            // compile-time constant rather than a local: the body may be typed
-            // with the loop variable, and `[i]u8` is a type only a constant can
-            // name.
-            let directive = self.alloc(
-                span,
-                NodeKind::Directive {
-                    name: Symbol::new("comptime"),
-                    args: Vec::new(),
-                },
-            );
-            let bind = self.alloc(
-                span,
-                NodeKind::Decl {
-                    attrs: Vec::new(),
-                    directives: vec![directive],
-                    item: bind,
-                },
-            );
-            stmts.push(self.alloc(
-                span,
-                NodeKind::Block {
-                    stmts: vec![bind, body],
-                    tail: None,
-                },
-            ));
-            let _ = i;
-        }
-        // No iterations: the body is still parsed once, so the cursor ends up
-        // past it and the tokens are not read as statements of the enclosing
-        // block.
-        if stmts.is_empty() {
-            self.pos = body_start;
-            let _ = self.parse_block();
-        }
-        self.alloc(
-            start.to(self.cur_span()),
-            NodeKind::Block { stmts, tail: None },
-        )
-    }
-
-    /// The values an `a..<b` / `a..=b` of integer literals stands for.
-    fn const_range(&self, iter: NodeId) -> Option<Vec<num_bigint::BigInt>> {
-        let NodeKind::Range { start, end, kind } = self.node_kind(iter) else {
-            return None;
-        };
-        let (Some(start), Some(end)) = (start, end) else {
-            return None;
-        };
-        let lo = self.int_literal(start)?;
-        let hi = self.int_literal(end)?;
-        let hi = match kind {
-            RangeKind::HalfOpen => hi,
-            RangeKind::Closed => hi + 1,
-            RangeKind::Open => return None,
-        };
-        let mut out = Vec::new();
-        let mut n = lo;
-        // A bound that runs backwards is an empty sequence, as a `for` over it
-        // would be — not an error.
-        while n < hi {
-            out.push(n.clone());
-            n += 1;
-        }
-        Some(out)
-    }
-
-    fn int_literal(&self, node: NodeId) -> Option<num_bigint::BigInt> {
-        match self.node_kind(node) {
-            NodeKind::Lit(Lit::Int(n)) => Some(n),
+        let tokens = match self.node_kind(node) {
+            NodeKind::For { .. } => Some(std::sync::Arc::new(self.tokens[from..self.pos].to_vec())),
             _ => None,
+        };
+        self.set_meta(node, Comptime { tokens });
+        let mut at = node;
+        while let NodeKind::If { els: Some(e), .. } = self.node_kind(at)
+            && matches!(self.node_kind(e), NodeKind::If { .. })
+        {
+            self.set_meta(e, Comptime { tokens: None });
+            at = e;
         }
+        node
+    }
+
+    /// Parse a `comptime for` again from the tokens it was first read from,
+    /// into `ast`, returning a fresh [`NodeKind::For`] — new nodes throughout,
+    /// so the copy shares nothing with any other.
+    ///
+    /// Diagnostics are dropped: the same tokens were parsed once already, and
+    /// whatever was wrong with them was reported then.
+    pub fn reparse_for(tokens: &[Token], file: FileId, ast: &mut Ast) -> NodeId {
+        let mut p = Parser::from_tokens(tokens.to_vec(), file, std::mem::take(ast));
+        let node = p.parse_for();
+        *ast = std::mem::take(&mut p.ast);
+        node
     }
 
     // ===< Small node helpers >===

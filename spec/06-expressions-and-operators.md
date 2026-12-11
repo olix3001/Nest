@@ -819,3 +819,87 @@ The payoff: operator overloading, the built-in numeric operators, and the core
 library are one uniform system. Adding an operator to a new type is writing an
 `impl`; the compiler needs no change, because the only thing it hard-codes is the
 *tag → trait* lookup, and the tag is attached in the core library with `#lang`.
+
+## 6.14 Compile-time control flow
+
+`comptime` in front of a `for`, an `if` or a `match` makes the form run while the
+program is compiled: the compiler decides which code exists, and only that code
+is checked and compiled. `comptime` is a contextual keyword — it means this only
+directly before `for`, `if` or `match`, so `comptime_assert` and a variable named
+`comptime` are unaffected.
+
+```nest
+{ type_info } :: import <core/reflect>
+
+Point :: struct { x: i32, y: i32, visible: bool }
+
+sum_ints :: func (p: Point) -> i64 {
+  let mut total: i64 := 0
+  comptime for m in type_info.<Point>().members {
+    comptime if m.name != "visible" {
+      total = total + cast.<i64>(p.[m])
+    }
+  }
+  return total
+}
+```
+
+### `comptime for`
+
+`comptime for pattern in sequence block` **unrolls**: the body is repeated once
+per value of the sequence, in order, and each copy is type-checked on its own.
+The loop variable is bound in each copy:
+
+- to a **constant** when the value is an integer, `bool`, `char` or string — so
+  it may appear wherever a constant may, such as an array length
+  (`let a: [i]u8 := .{ 0; i }`) or another `comptime` form;
+- to an immutable local holding the element otherwise (a `Member`, a `Variant`,
+  an element of an array of structs).
+
+The sequence is one of:
+
+- a range `a..<b` or `a..=b` whose bounds are compile-time integers (a backwards
+  range is empty);
+- an array or slice constant, or an array literal;
+- `type_info.<T>().members` or `type_info.<T>().variants` (§12), for a struct or
+  enum `T` named at the loop.
+
+The loop is a statement and has type `void`. `break` and `continue` in the body
+refer to an enclosing run-time loop, not to the unrolled one.
+
+### `comptime if` and `comptime match`
+
+`comptime if cond block [else …]` evaluates `cond` while compiling; it must be a
+`bool`. Only the chosen branch is part of the program: the others are never
+resolved or type-checked, so they may name things that do not exist in this
+configuration. An `else if` after a `comptime if` is compile-time as well.
+
+`comptime match value { arms }` chooses the first arm whose pattern matches. An
+arm pattern is a literal, a payload-less variant (`.fast`), `_`, a name — bound
+to the value as a constant — or an `|` of those; arms have no guards. A value no
+arm matches is a compile error. As with `comptime if`, the arms not chosen are
+never checked.
+
+Both forms are expressions: the value of the chosen branch is the value of the
+form, and its type is that branch's type.
+
+### What a `comptime` form can read
+
+Conditions, scrutinees and sequences are evaluated from: literals; constants
+(`::` bindings), including the variables of enclosing `comptime for` loops;
+arithmetic, bitwise, comparison and logical operators (`&&` and `||`
+short-circuit); array literals and indexing into them; `.len()` of a string or
+array; payload-less enum variants; and a `Member`'s or `Variant`'s `.name` and
+`.index`. Anything else — a function call, a run-time variable, a `size_of` — is
+an error at the form.
+
+A generic parameter has no value until its function is instantiated, so a
+`comptime` form that depends on one is an error for now.
+
+### Typed member access: `v.[m]`
+
+Inside a `comptime for m in type_info.<T>().members`, `v.[m]` is the member `m`
+of `v`, exactly as if its name had been written: `p.[m]` is `p.x` in one copy and
+`p.visible` in another, with each one's own type. A tuple struct's members are
+reached the same way (`p.[m]` is `p.0`). `m` must be such a loop variable;
+anything else is an error.

@@ -60,6 +60,26 @@ pub struct SliceRest {
 #[derive(Debug, Clone, Copy)]
 pub struct WideFloat;
 
+/// Marks a `for` / `if` / `match` node written `comptime` (§6.14). Attached by
+/// the parser, acted on — and the node replaced — by name resolution.
+///
+/// A `comptime for` also carries its own **tokens**, from `for` to the closing
+/// brace. Unrolling needs one independent copy of the body per value, and every
+/// stage after the parser stamps defs onto the nodes it walks, so the one
+/// reliable copy of a body is the tokens parsed again (see
+/// [`crate::parser::parse::Parser::reparse_for`]). An `if` or a `match` keeps
+/// one of its branches as it is, and carries none.
+#[derive(Debug, Clone)]
+pub struct Comptime {
+    pub tokens: Option<std::sync::Arc<Vec<crate::parser::lexer::Token>>>,
+}
+
+/// Marks an [`NodeKind::Index`] written `v.[m]`: typed member access, where `m`
+/// is a member a `comptime for` is iterating (§6.14). Resolution rewrites the
+/// node into the field access `m` stands for.
+#[derive(Debug, Clone, Copy)]
+pub struct MemberSelect;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Lit {
     /// An integer literal, held at **arbitrary precision**: a literal is a

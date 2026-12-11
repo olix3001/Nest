@@ -19,7 +19,7 @@ use crate::common::diagnostic::Diagnostic;
 use crate::common::source::FileId;
 use crate::common::source::FileSpan;
 use crate::common::symbol::Symbol;
-use crate::parser::ast::{Ast, ImportPath, NodeId, NodeKind, StructKind};
+use crate::parser::ast::{Ast, Comptime, ImportPath, NodeId, NodeKind, StructKind};
 
 use super::def::{DefId, DefKind, DefTable, Directive, DirectiveArg, LangItems, Visibility};
 use super::imports::{RawImport, RawTarget};
@@ -49,6 +49,7 @@ pub fn collect_file(
         pending_attribute: false,
         anon_impls: 0,
         blocks: 0,
+        block_label: "block",
     };
     if let Some(root) = ast.root() {
         if let NodeKind::File { items } = &ast.node(root).kind {
@@ -57,6 +58,48 @@ pub fn collect_file(
         }
     }
     cx.imports
+}
+
+/// The scope a `comptime` form was found in by collection, for the resolver to
+/// collect the parts of it that survive under (see [`collect_fragment`]).
+#[derive(Debug, Clone, Copy)]
+pub struct CollectScope(pub DefId);
+
+/// Collect the local items of `node` — one surviving part of a `comptime` form,
+/// built or chosen by name resolution after collection ran — under `scope`.
+///
+/// `serial` numbers the block namespaces it creates: two copies of one unrolled
+/// body declare the same names, and each copy's must be a definition of its own,
+/// with a canonical path of its own to be mangled from.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_fragment(
+    defs: &mut DefTable,
+    lang: &mut LangItems,
+    diags: &mut Vec<Diagnostic>,
+    ast: &Ast,
+    file: FileId,
+    tier: super::def::LangTier,
+    scope: DefId,
+    node: NodeId,
+    serial: &mut usize,
+) {
+    let mut cx = Collector {
+        defs,
+        lang,
+        diags,
+        ast,
+        file,
+        tier,
+        imports: Vec::new(),
+        in_impl: false,
+        pending: Vec::new(),
+        pending_attribute: false,
+        anon_impls: 0,
+        blocks: *serial,
+        block_label: "comptime",
+    };
+    cx.collect_body(node, scope);
+    *serial = cx.blocks;
 }
 
 struct Collector<'a> {
@@ -69,6 +112,9 @@ struct Collector<'a> {
     /// **defaults** a program may answer over (see [`LangItems`]).
     tier: super::def::LangTier,
     imports: Vec<RawImport>,
+    /// How a block namespace's name starts: `block` for a parsed body,
+    /// `comptime` for a part of a `comptime` form (see [`collect_fragment`]).
+    block_label: &'static str,
     /// Whether collection is inside an `impl` body, where a name may repeat
     /// across impls that share a host namespace.
     in_impl: bool,
@@ -340,6 +386,16 @@ impl Collector<'_> {
     /// is reached through the block's scope frame and nowhere else, so two
     /// blocks may each declare their own `Point`, and neither leaks out.
     fn collect_body(&mut self, node: NodeId, scope: DefId) {
+        // A `comptime` form is not collected here: which of its parts exist —
+        // which branch, how many copies of a body — is decided by name
+        // resolution, which collects each part that survives (see
+        // [`collect_fragment`]). Collecting the parsed form would define the
+        // items of a branch that is never taken, or of a body that is replaced
+        // by its copies. The scope is left on the node for that later call.
+        if self.ast.meta::<Comptime>(node).is_some() {
+            self.ast.set_meta(node, CollectScope(scope));
+            return;
+        }
         match self.ast.node(node).kind.clone() {
             NodeKind::Block { stmts, tail } => {
                 let (items, rest): (Vec<NodeId>, Vec<NodeId>) =
@@ -347,7 +403,7 @@ impl Collector<'_> {
                 let scope = match items.is_empty() {
                     true => scope,
                     false => {
-                        let name = Symbol::new(&format!("{{block#{}}}", self.blocks));
+                        let name = Symbol::new(&format!("{{{}#{}}}", self.block_label, self.blocks));
                         self.blocks += 1;
                         let mut canonical = self.defs.get(scope).canonical.clone();
                         canonical.push(name.clone());

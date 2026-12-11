@@ -319,7 +319,9 @@ particles: #soa []Particle          // stored column-wise
   it usable in constant contexts and at run time (see
   [05-functions-and-generics.md](05-functions-and-generics.md) §5.1). There is no
   `#comptime` directive; `::` already forces compile-time evaluation of its RHS,
-  and `#const` marks reusable const-safe functions.
+  `#const` marks reusable const-safe functions, and `comptime for` / `comptime
+  if` / `comptime match` choose code while compiling (see
+  [06-expressions-and-operators.md](06-expressions-and-operators.md) §6.14).
 
 ### Storage
 
@@ -502,8 +504,7 @@ hot :: func () {
 
 **Not yet implemented:** `#unsafe { ... }` and `#when(...)` written directly on
 a statement or a bare block, as in the `hot` example above, are specified here
-but not yet accepted by the parser — `parse_stmt` only special-cases
-`#comptime` on a `for` loop; any other decorated statement is parsed as if it
+but not yet accepted by the parser — a decorated statement is parsed as if it
 were a `::` binding and a directive with no `::` after it is a parse error.
 Today `#unsafe` parses only on a `func` or on a `::`-bound item (a directive on
 the item, not the statement holding it). The lowerer already understands an

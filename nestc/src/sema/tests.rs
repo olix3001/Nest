@@ -535,13 +535,12 @@ main :: func () -> i32 { return 0 }
 #[test]
 fn a_comptime_for_unrolls() {
     // The loop is gone: four copies of the body, each with its own binding of
-    // the loop variable. Unrolling happens in the *parser* because a copy of a
-    // body has to be an independent piece of program — a body copied after
-    // resolution would share its declarations with the original.
-    let src = "\
+    // the loop variable — over a range whose bound is a constant, not only a
+    // literal.
+    let src = "N :: 2 * 2
 f :: func () -> i32 {
   let mut total: i32 := 0
-  #comptime for i in 0..<4 { total = total + i }
+  comptime for i in 0..<N { total = total + i }
   return total
 }
 ";
@@ -550,25 +549,125 @@ f :: func () -> i32 {
     let ast = &s.asts[&entry_file(&s)];
     assert!(
         find(ast, |k| matches!(k, NodeKind::For { .. })).is_none(),
-        "a `#comptime for` survived as a loop"
+        "a `comptime for` survived as a loop"
     );
 }
 
 #[test]
 fn a_comptime_for_needs_a_constant_sequence() {
     // The error is at the loop, not at whatever the body did with a variable
-    // that never settled — which is the whole reason this is its own step.
-    let src = "\
-N :: 4
-f :: func () -> i32 {
-  #comptime for i in 0..<N { }
+    // that never settled.
+    let src = "f :: func (n: i32) -> i32 {
+  comptime for i in 0..<n { }
   return 0
 }
 ";
     let s = analyze1(src);
     assert!(s.has_errors());
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("range of integer literals"), "{d}");
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn the_comptime_directive_is_gone() {
+    let src = "f :: func () {
+  #comptime for i in 0..<2 { }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("write `comptime for`"), "{d}");
+}
+
+#[test]
+fn a_dead_comptime_branch_is_never_checked() {
+    // Neither resolved nor typed: the names and the type error in the dead
+    // branches are not reported, and neither is the dead `match` arm's.
+    let src = "LIMIT :: 3
+f :: func () -> i32 {
+  comptime if LIMIT > 5 {
+    let x: i32 := \"text\"
+    return nowhere()
+  } else if LIMIT == 3 {
+    return 1
+  }
+  comptime match LIMIT {
+    1 | 2 => { missing() },
+    n => { return n },
+  }
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+#[test]
+fn a_comptime_if_needs_a_known_bool() {
+    let src = "f :: func (b: bool) -> i32 {
+  comptime if b { return 1 }
+  comptime if 3 { return 2 }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not a value known while compiling"), "{d}");
+    assert!(d.contains("a `comptime if` condition is a `bool`, found 3"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_with_no_matching_arm_is_an_error() {
+    let src = "f :: func () {
+  comptime match 4 { 1 => {}, 2 => {} }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("no arm of this `comptime match` matches 4"), "{d}");
+}
+
+#[test]
+fn member_access_is_typed_per_copy() {
+    // `s.[m]` is `s.a` in one copy and `s.b` in the other, so the `bool` member
+    // is refused where an `i32` is wanted — in its own copy, and only there.
+    let src = "{ type_info } :: import <core/reflect>
+S :: struct { a: i32, b: bool }
+f :: func (s: S) -> i32 {
+  let mut n: i32 := 0
+  comptime for m in type_info.<S>().members { n = n + s.[m] }
+  return n
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(s.has_errors());
+    assert_eq!(d.matches("bool").count() >= 1, true, "{d}");
+    assert!(!d.contains("cannot resolve"), "{d}");
+}
+
+#[test]
+fn member_access_needs_a_comptime_member() {
+    let src = "S :: struct { a: i32 }
+f :: func (s: S, i: usize) -> i32 {
+  comptime for k in 0..<1 { return s.[k] }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`v.[m]` selects a member"), "{d}");
+}
+
+#[test]
+fn the_members_of_a_generic_parameter_are_refused() {
+    let src = "{ type_info } :: import <core/reflect>
+f :: func <T> (v: T) {
+  comptime for m in type_info.<T>().members { }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not supported yet"), "{d}");
 }
 
 #[test]

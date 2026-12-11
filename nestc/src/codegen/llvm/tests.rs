@@ -961,23 +961,50 @@ fn a_program_links_and_runs() {
             "E :: struct { op: str, code: i32 }\n             inner :: func () -> Result.<i32, E> { return .err(E { op: \"open\", code: 7 }) }\n             outer :: func () -> Result.<[]u8, E> {\n            \x20 let v: i32 := inner().?\n            \x20 return .ok(\"x\".as_bytes())\n             }\n             main :: func () -> i32 {\n            \x20 return outer().match {\n            \x20   .ok(_) => 0,\n            \x20   .err(e) => { if e.op != \"open\" { return 1 }; return e.code },\n            \x20 }\n             }\n",
             7,
         ),
-        // `#comptime for`, unrolled: four copies of the body, each typed on its
+        // `comptime for`, unrolled: four copies of the body, each typed on its
         // own, and the loop variable a compile-time constant — which is what
         // lets `[i]u8` be a different type in each. 0+1+2+3, then 1+1+2+2+3+3.
         (
             "{ size_of } :: import <core/mem>\n\
              main :: func () -> i32 {\n\
             \x20 let mut total: i32 := 0\n\
-            \x20 #comptime for i in 0..<4 { total = total + i }\n\
+            \x20 comptime for i in 0..<4 { total = total + i }\n\
             \x20 let mut n: usize := 0\n\
-            \x20 #comptime for k in 1..=3 {\n\
+            \x20 comptime for k in 1..=3 {\n\
             \x20   let a: [k]u8 := .{ 0; k }\n\
             \x20   n = n + a.len() + size_of.<[k]u8>()\n\
             \x20 }\n\
-            \x20 #comptime for z in 5..<5 { n = n + 1000 }\n\
+            \x20 comptime for z in 5..<5 { n = n + 1000 }\n\
             \x20 return total + cast.<i32>(n)\n\
              }\n",
             18,
+        ),
+        // The other `comptime` forms, and typed member access: each copy of
+        // the loop reads its own member at its own type, the dead branch and
+        // the dead arm are never compiled, and an array and a constant-bounded
+        // range unroll like a literal one. 7 + 1 + 100 (members), 3 (names),
+        // 60 (array), 3 (range), 10 (match), 2 (if).
+        (
+            "{ type_info } :: import <core/reflect>
+             S :: struct { a: u8, b: i64, c: bool }
+             Mode :: enum { fast, slow }
+             N :: 1 + 2
+             VALS :: ([3]i64 { 10, 20, 30 })
+             main :: func () -> i32 {
+              let s := S { a: 7, b: 100, c: true }
+              let mut t: i64 := 0
+              comptime for m in type_info.<S>().members {
+                comptime if m.name == \"c\" { if s.[m] { t = t + 1 } } else { t = t + cast.<i64>(s.[m]) }
+                t = t + cast.<i64>(m.name.len())
+              }
+              comptime for v in VALS { t = t + v }
+              comptime for i in 0..<N { t = t + 1 }
+              comptime match Mode.slow { .fast => { t = t + nothing }, .slow => { t = t + 10 } }
+              let w: i64 := comptime if N > 2 { 2 } else { 0 }
+              return cast.<i32>(t + w)
+             }
+",
+            186,
         ),
         // A call through a bound on a method taking `self: *Self` reaches the
         // concrete impl rather than a blanket one at `T = *bool`, and the

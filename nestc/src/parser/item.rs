@@ -328,16 +328,13 @@ impl Parser {
         let directives = self.parse_directives();
         let decorated = !attrs.is_empty() || !directives.is_empty();
 
-        // `#comptime` is taken first, whatever follows it: the directive says
-        // the statement is evaluated when the program is compiled, and the one
-        // statement that means for is a `for` (§9's directive family).
+        // The directive spelling of the old parser-level unroll. It is a keyword
+        // now (`comptime for`, §6.14), and a directive that quietly did nothing
+        // would leave the loop running at run time.
         if self.has_directive(&directives, "comptime") {
-            if matches!(self.peek(), Some(TokenKind::ForKw)) {
-                return (self.parse_comptime_for(start), false);
-            }
             self.error(
                 start,
-                "`#comptime` applies to a `for` loop: `#comptime for i in 0..<4 { … }`",
+                "`#comptime` is not a directive: write `comptime for`, `comptime if` or `comptime match`",
             );
         }
         match self.peek() {

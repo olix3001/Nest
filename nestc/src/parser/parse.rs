@@ -32,15 +32,11 @@ pub struct ParseError {
 /// built.
 pub struct Parser {
     /// Tokens after newline filtering (see [`filter_newlines`]).
-    tokens: Vec<Token>,
+    pub(crate) tokens: Vec<Token>,
     /// Index of the next unconsumed token.
-    ///
-    /// Readable and writable within the parser because one construct rewinds
-    /// it: `#comptime for` parses its body once per iteration, and a copy of a
-    /// body is the same tokens read again (see `parse_comptime_for`).
     pub(crate) pos: usize,
     /// The arena under construction.
-    ast: Ast,
+    pub(crate) ast: Ast,
     /// File every node is tagged with.
     file: FileId,
     /// Byte length of the source, for the end-of-input span.
@@ -109,6 +105,23 @@ impl Parser {
         }
     }
 
+    /// A parser over tokens already lexed and filtered, appending to `ast`:
+    /// how a `comptime for` is parsed again once per value (see
+    /// [`Parser::reparse_for`]). There is no source text, so no `///` doc is
+    /// found — a loop body declares nothing a doc would attach to.
+    pub(crate) fn from_tokens(tokens: Vec<Token>, file: FileId, ast: Ast) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            ast,
+            file,
+            src_len: 0,
+            src: String::new(),
+            errors: Vec::new(),
+            no_struct_lit: false,
+        }
+    }
+
     /// Parse `source` as a whole file, returning the finished arena (its root is
     /// the [`NodeKind::File`] node) and every diagnostic collected on the way.
     pub fn parse_file(source: &str, file: FileId) -> (Ast, Vec<ParseError>) {
@@ -131,9 +144,8 @@ impl Parser {
     }
 
     /// The span of an already-allocated node.
-    /// The kind of a node already built. Used by the one construct that has to
-    /// *read back* what it just parsed: `#comptime for` asks whether its
-    /// iterable is a range of literals.
+    /// The kind of a node already built, for the constructs that have to *read
+    /// back* what they just parsed.
     pub(crate) fn node_kind(&self, id: NodeId) -> NodeKind {
         self.ast.node(id).kind.clone()
     }
