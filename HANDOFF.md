@@ -52,7 +52,7 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Next: **1g (`Pin` + FFI lint)**, then **1h (performance)**, then **step 3
+Next: **1g follow-ups**, then **GC stress speed**, then **1h (performance)**, then **step 3
 (Windows) in full before anything else** (user): the whole language — nestc,
 std, twig, the core/std/twig suites, examples — must work on Windows before
 steps 2, 4–8.
@@ -101,28 +101,31 @@ Old WIP that can be dropped: branches `gc-1e`, `wip/1e-collector`,
   `cstr_at`); escape analysis moves a slice to the heap when `&s[i]` escapes,
   so such addresses are read out of the slice.
 
-## 1g: `Pin` and the FFI lint (design, agreed with the user)
+## 1g: `Pin` and the FFI lint (branch `gc-1g`, follow-ups in progress)
 
-- `Pin.<T>` in `core/mem`, re-exported by `std`. `mem.pin(x)` → a scope-bound
-  handle (`defer pin.release()`); pins are counted (nested pins work); a live
-  `Pin` is a root, so it also keeps the object alive. `pin.c_ptr()` is the
-  sanctioned way to a `c.ptr.<T>` of a managed object.
-  `mem.new_pinned.<T>()` / `mem.make_pinned.<[]T>(n)` for buffers C keeps long.
-  `gc_pin(x)` (spec §6.4.1) becomes a permanent `pin` without a handle.
-  Nothing moves yet, so the pinned bit only matters once a nursery exists;
-  implement the bit and pin table anyway.
-- Lint in sema (warning): `c.from_ptr(p)` of a managed `*T`, and `transmute` of
-  a managed reference to an integer → "pin it or use `c.from_ptr_unpinned`"
-  (new, silent, for C that neither keeps the address nor calls back).
-  **Error**: a managed reference (`*T`, `[]T`, `str`, `dyn`, closure) in an
-  `extern("c")` signature (enforces spec §11.4; fix the `malloc`/`qsort`
-  example in §11.3 to use `c.ptr`). Types only, no flow analysis.
-- Migrate `std`/`twig` call sites (incl. the slice workaround above); spec §11
-  and §6.4.1; docs `language/c-ffi.md`, `language/memory.md`.
-- Also: make `c.null` easy to find in `language/c-ffi.md` (the user wanted a
-  built-in null pointer, then chose the existing `c.null.<T>()`): show
-  `c.null()` with `T` inferred from context (check that it infers) next to
-  `is_null`.
+Done (6bc76c0..7fbc0a2): `core/mem/pin.nest` (`pin(p) -> Pin.<T>` with
+`release`/`c_ptr`/`get`, counted, pins are roots), `gc_pin(p: *T)` permanent,
+`_NEpin`/`_NEunpin` + `gc_unpin` intrinsic, `Allocator.pin/unpin`, collector
+pin table + per-block `PINNED` word, `c.from_ptr_unpinned`, `c.to_cstr` returns
+`Pin.<c.char>`; lint `nestc/src/sema/ffi.rs` (error: managed ref in an
+`extern("c")` signature; warning: `c.from_ptr` / `transmute` of a managed ref);
+std migrated (sys/process/net/http/write/float), spec §11 + §6.4.1, docs
+c-ffi.md (`c.null()` and Pinning), memory.md, allocator.md.
+
+User decisions (2026-12-11): `new_pinned` / `make_pinned.<T>(n)` return a
+`Pin` handle (release makes it collectible); `c.to_cstr` keeps returning a
+`Pin`; `Allocator.pin`/`unpin` default to no-ops (or the compiler falls back
+when missing) so existing allocators keep working.
+Known gaps (not planned now): `*T` in a `#c_vararg` tail and C fn-pointer
+types outside `extern("c")` signatures are not linted.
+
+## GC stress speed (after 1g, before 1h)
+
+`NEST_GC_STRESS=1` on allocation-heavy tests takes minutes: `collects.nest`
+does 4M allocations at ~125 µs per collection of a tiny heap. User chose:
+cap stress per test (collects/leak override to e.g. `NEST_GC_STRESS=1000`
+under the stress hook in `codegen/llvm/tests.rs`) **and** profile/speed up
+collections so their cost follows live data, not heap size.
 
 ## 1h: performance
 
