@@ -2937,6 +2937,72 @@ f :: func (p: *S) {
     }
 }
 
+// ===< The C boundary and the collector >===
+
+#[test]
+fn a_managed_reference_in_an_extern_c_signature_is_an_error() {
+    let src = "\
+c :: import <core/c>
+S :: struct { n: i32 }
+W :: #repr(\"C\") struct { p: *S }
+a :: extern(\"c\") func (p: *S) -> void
+b :: extern(\"c\") func (s: []u8) -> void
+d :: extern(\"c\") func (t: str) -> void
+e :: extern(\"c\") func () -> *S
+g :: extern(\"c\") func (w: W) -> void
+h :: extern(\"c\") func (f: *extern(\"c\") func (*S) -> void) -> void
+ok :: extern(\"c\") func (p: c.ptr.<S>, n: c.size_t, f: *extern(\"c\") func (c.ptr.<S>) -> c.int) -> c.ptr.<S>
+";
+    let errs = messages(src);
+    let about = |needle: &str| errs.iter().filter(|m| m.contains(needle)).count();
+    assert_eq!(errs.len(), 6, "{errs:#?}");
+    assert_eq!(about("parameter `p` of an `extern(\"c\")` function is `*S`"), 1, "{errs:#?}");
+    assert_eq!(about("parameter `s` of an `extern(\"c\")` function is `[]u8`"), 1, "{errs:#?}");
+    assert_eq!(about("parameter `t` of an `extern(\"c\")` function is `str`"), 1, "{errs:#?}");
+    assert_eq!(about("the result of an `extern(\"c\")` function is `*S`"), 1, "{errs:#?}");
+    assert_eq!(about("is `W` (which holds `*S`)"), 1, "{errs:#?}");
+    assert_eq!(about("a C function pointer taking `*S`"), 1, "{errs:#?}");
+}
+
+#[test]
+fn an_unpinned_address_of_a_managed_object_is_warned_about() {
+    let src = "\
+c :: import <core/c>
+{ transmute, pin } :: import <core/mem>
+S :: struct { n: i32 }
+f :: func (p: *S, xs: []u8) {
+  const a := c.from_ptr(p)
+  const b := transmute.<usize>(p)
+  const d := transmute.<usize>(xs)
+}
+";
+    let warns = warnings(src);
+    assert_eq!(warns.len(), 3, "{warns:#?}");
+    assert!(warns[0].contains("`c.from_ptr` hands C the address"), "{warns:#?}");
+    assert!(warns[1].contains("`transmute` of a managed reference"), "{warns:#?}");
+}
+
+#[test]
+fn a_pinned_or_explicitly_unpinned_address_is_not_warned_about() {
+    let src = "\
+c :: import <core/c>
+{ transmute, pin } :: import <core/mem>
+S :: struct { n: i32 }
+f :: func (p: *S, n: usize) {
+  const a := c.from_ptr_unpinned(p)
+  const held := pin(p)
+  const b := held.c_ptr()
+  held.release()
+  const back := transmute.<*S>(n)
+  const same := transmute.<*u8>(p)
+  const none: c.ptr.<S> := c.null()
+}
+";
+    let warns = warnings(src);
+    assert!(warns.is_empty(), "{warns:#?}");
+    assert!(messages(src).is_empty(), "{:#?}", messages(src));
+}
+
 #[test]
 fn section_and_offset_need_the_right_arguments() {
     // Both name a place in the object file, so both apply to the things that

@@ -702,8 +702,9 @@ start :: #lang(\"start\") func (m: *func () -> i32, argc: i32, argv: usize) -> i
 #[test]
 fn lir_snapshot_an_extern_function_has_no_blocks() {
     let src = "\
-puts :: extern(\"c\") func (s: *u8) -> i32
-shout :: func (s: *u8) -> i32 { return puts(s) }
+c :: import <core/c>
+puts :: extern(\"c\") func (s: c.ptr.<u8>) -> i32
+shout :: func (s: c.ptr.<u8>) -> i32 { return puts(s) }
 ";
     insta::assert_snapshot!(lir_text(src));
 }
@@ -721,10 +722,11 @@ shout :: func (s: *u8) -> i32 { return puts(s) }
 #[test]
 fn lir_snapshot_a_c_vararg_call_promotes_and_spills_its_tail() {
     let src = "\
+c :: import <core/c>
 extern(\"c\") {
-  printf :: #c_vararg func (fmt: *u8) -> i32
+  printf :: #c_vararg func (fmt: c.ptr.<u8>) -> i32
 }
-shout :: func (s: *u8, b: u8) -> i32 { return printf(s, 1, b) }
+shout :: func (s: c.ptr.<u8>, b: u8) -> i32 { return printf(s, 1, b) }
 ";
     insta::assert_snapshot!(lir_text(src));
 }

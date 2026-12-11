@@ -3,15 +3,15 @@ source: src/lir/tests.rs
 expression: lir_text(src)
 ---
 unit mem:main {
+  type core.mem.c.ptr.<u8> = struct {           // was a struct; size 8, align 8
+    addr: u64                    // +0
+  }
 
-  declare extern("c") func puts(s_0: *u8) -> i32  // puts
+  declare extern("c") func puts(s_0: core.mem.c.ptr.<u8>) -> i32  // puts
 
-  internal func shout(s_0: *u8) -> i32  // _NC5shout
+  internal func shout(s_0: core.mem.c.ptr.<u8>) -> i32  // _NC5shout
     let _1: i32
   bb0:                    // entry
     _1 := call puts(s_0)
-      @safepoint { live: [s_0]
-        s_0 := reloc s_0
-      }
     return _1
 }
