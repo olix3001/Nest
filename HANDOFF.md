@@ -218,6 +218,20 @@ future option.
   is `unroll`/`sequence`; `[i]u8` needs `Const::Param` for the synthetic
   param. 4d.3: `member_types()` in mono; `v.[m]` deferred node following the
   `ComptimeBranch` pattern (bump FORMAT).
+- **4d.2 done** (3ae4604): `comptime for` whose sequence needs types
+  (const-generic bounds, `size_of`/`type_info.<T>().size`, `m.size`,
+  `#const` calls, arrays from `#const` fns) is kept by resolution
+  (`defer_loop`; loop var = synthetic `DefKind::ConstParam`), typed once
+  (infer `For` arm), lowered to `If{cond: seq, then: body}` marked
+  `ir::ComptimeLoop{param}` (persisted, FORMAT 27); `mono::Decider::unroll`
+  clones the body per value (`Subst.consts`), deciding nested forms per
+  copy. Var works in `comptime if/match`, `[i]u8`, `f.<i>()`, nested loops,
+  closures; cap 65,536 copies. Gaps: scalar elements only; sequence type must
+  be known; local `::` items can't use the var; members over generic `T`
+  refused (`GENERIC_MEMBERS`). 4d.3 needs a const-value IR expr for
+  non-scalar substitution (`Cloner::const_lit`), a deferred `v.[m]` node with
+  opaque `Ty::MemberOf`, and ops/methods re-solved per copy in mono (like
+  `Dispatch::Generic` in `rewrite`).
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
