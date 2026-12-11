@@ -3,8 +3,7 @@ title: The precise collector (design)
 description: How Nest replaces Boehm with a precise, moving collector — roots, heap layout, interior pointers, pinning for C, and the plan to build it.
 ---
 
-Status: **steps 1b–1d implemented; 1e (the non-moving collector) in
-progress.** Every program with `std` now allocates from the precise
+Status: **steps 1b–1e implemented** (1e: the non-moving collector). Every program with `std` now allocates from the precise
 mark-sweep collector in `packages/core/gc/`, on every platform; Boehm and the
 `NEST_NO_GC` stand-in are gone from the compiler and the runtime. This page is
 the design and the order it is built in.
@@ -471,6 +470,14 @@ global allocator) with `std/rt/alloc.nest` claiming it by default.
   nestc --lib`) runs every program the compiler's tests build under both:
   the programs inherit the variables, and the helpers drop the verification
   report from what a test reads. CI runs it on Linux.
+- **Addresses handed to C are not roots** until 1g's `Pin`: `c.to_cstr`
+  answers an address, so a second allocation before the call may collect
+  the first string. `std` keeps such bytes in a slice until the call
+  (`std/os/sys.nest`, `nul_terminated` / `cstr_at`); the stress run is what
+  found `setenv`, `rename`, `getaddrinfo`, `exec` and `parse_f64` doing it.
+  Escape analysis also moves a slice local to the heap when `&s[i]`
+  escapes (the address is derived from `s` as far as `lir::promote` can
+  tell), so such an address is read out of the slice instead.
 
 ## Implementation plan
 
@@ -483,7 +490,7 @@ the Windows bridge (done).
 | 1b | **Type descriptors and the typed allocation path.** *(done)* LIR emits a `Desc` constant per allocated/rooted type (incl. tagged-union form for enums, slice/dyn ref kinds); `New`/`Make` pass it; `Allocator.alloc` gains `desc`; `std/rt/alloc.nest`, the test allocator and the no-std docs' bump allocator updated. Boehm/NO_GC ignore it. Golden tests for descriptors. | `nestc/src/lir/` (new `gc_desc.rs`, `lower` of `New`/`Make`), `nestc/src/ir/layout.rs` (read only), `nestc/src/codegen/llvm/unit.rs` (emit globals), `packages/core/mem/alloc.nest`, `packages/std/rt/alloc.nest`, `packages/core/rt/test.nest`, `docs/.../no-std/allocator.md`, `spec/06` |
 | 1c | **Shadow-stack lowering.** *(done)* `-C gc=precise\|none` option (in `common/options.rs`, recorded in `.nlib`, checked at link). Frame alloca, push/pop, register vs memory roots, per-safepoint `FrameMap` globals, store-before/reload-after; `nest_gc_top` global; `nest_guard_run` saves/restores it. Static root tables per package + `entry.rs` passes them to `nest_gc_init`. A debug runtime mode that walks the shadow stack at every safepoint and verifies every root points at an object start/inside the heap (Boehm still allocates). | `nestc/src/codegen/llvm/unit.rs` (+ a new `codegen/llvm/roots.rs`), `nestc/src/lir/safepoint.rs` (classify memory roots), `nestc/src/lir/entry.rs`, `nestc/src/common/options.rs`, `nestc/src/library/*` (setting in nlib), `nestc/runtime/nest_runtime.c` |
 | 1d | **Write barrier + interior-pointer rules.** *(done)* Barrier on every heap store of a reference (card marking), elided for stores into freshly allocated objects before the next safepoint. Spec text: empty slices untraced; statics are roots (§2.x). | `codegen/llvm/unit.rs`, `lir/` (mark heap stores), `spec/02`, `spec/03`, `spec/06`, `docs/.../language/memory.md` |
-| 1e | **The collector, in Nest (non-moving first).** *(in progress: collector, floor, std claim, Boehm out of the compiler/runtime done; justfile/CI cleanup, stress/verify suite runs and Linux check remain)* `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
+| 1e | **The collector, in Nest (non-moving first).** *(done)* `packages/core/gc/`: page source (C shim `nest_gc_pages`), blocks, object-start bitmaps, size-class mature space, large-object space, mark-sweep using descriptors, shadow-stack + static + leak-set roots, `free`, poison mode. Claimed by `std/rt/alloc.nest`; Boehm removed from `build.rs`, `link.rs`, `justfile`, `nest_runtime.c`, `NEST_NO_GC` removed. `examples/gc/*` and `memory_nothing_reaches_is_collected` pass on Windows and Linux. | `packages/core/gc/*` (new), `packages/std/rt/alloc.nest`, `nestc/build.rs`, `nestc/src/codegen/link.rs`, `nestc/runtime/nest_runtime.c`, `justfile`, `examples/gc/*`, `nestc/src/codegen/llvm/tests.rs` |
 | 1f | **Moving nursery.** Block nursery, inline bump fast path (codegen or `#inline` Nest), Cheney evacuation with forwarding headers and derived-pointer relocation, remembered set from 1d's cards, pinned blocks promoted in place, triggers/tuning env vars. Stress mode `NEST_GC_STRESS=1` (collect at every allocation) run over the codegen test corpus. | `packages/core/gc/*`, `nestc/src/codegen/llvm/unit.rs` (inline alloc), `nestc/src/codegen/llvm/tests.rs` |
 | 1g | **`Pin` and the FFI lint.** `core/mem` `Pin.<T>`, `pin`, `new_pinned`, `make_pinned`, `c.from_ptr_unpinned`; `gc_pin` re-expressed; sema lint (warning) on `c.from_ptr` / `transmute` of managed refs, error on managed refs in `extern("c")` signatures; migrate `std`/`twig` call sites; spec §11 and §6.4.1, docs `c-ffi.md`/`memory.md`. | `packages/core/mem/*`, `packages/core/c` (`c.nest`), `nestc/src/sema/` (new lint), `packages/std/**`, `twig/src/**`, `spec/11-c-ffi.md`, `spec/06`, `docs/.../language/c-ffi.md`, `docs/.../language/memory.md` |
 | 1h | **Performance pass.** `nogc` call-graph analysis to drop safepoints, back-edge polls, shared frame maps, benchmarks vs Boehm on Linux (Docker). Optional later: mature-space compaction; statepoints as a per-target alternative. | `nestc/src/lir/safepoint.rs`, `codegen/llvm/roots.rs` |
