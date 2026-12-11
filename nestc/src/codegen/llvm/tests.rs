@@ -1604,15 +1604,20 @@ fn run_on_host_in_mode(
     objects.extend(extra_objects.iter().cloned());
     // Without `std`, without its runtime: a program that still needed any of
     // it does not link.
-    let link = crate::codegen::link::LinkOptions {
+    let mut link = crate::codegen::link::LinkOptions {
         std_runtime: !no_std,
         entry: crate::driver::own_entry(&session),
         ..Default::default()
     };
+    // On Windows a stack's size is the executable's own, set when it is linked
+    // (there is no `ulimit` to set it with when it starts; see `with_stack`).
+    if let (true, Some(bytes)) = (cfg!(windows), stack) {
+        link.args.push(format!("-Wl,/STACK:{bytes}"));
+    }
     crate::codegen::link::link(&objects, &exe, &link).unwrap_or_else(|e| panic!("linking:\n{e}"));
     let mut command = match stack {
-        None => std::process::Command::new(&exe),
-        Some(bytes) => with_stack(&exe, bytes),
+        Some(bytes) if !cfg!(windows) => with_stack(&exe, bytes),
+        _ => std::process::Command::new(&exe),
     };
     command.envs(env.iter().copied());
     let mut out = command.output().expect("it runs");
@@ -1908,10 +1913,6 @@ fn trapped(status: &std::process::ExitStatus) -> bool {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "limits the stack with `sh -c ulimit`, which Windows does not have"
-)]
 fn recursion_past_the_end_of_the_stack_traps() {
     let Some(_) = crate::codegen::link::built_runtime() else {
         return;
