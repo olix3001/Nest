@@ -53,10 +53,15 @@
 //! once and a library carries IR rather than source, so a decision that
 //! depends on `T` can only be made on the IR, once `T` is known.
 //!
-//! A `comptime for` decides how many copies of its body exist, and so how
-//! many of everything inside are typed; its sequence still has to be known
-//! here, and one that needs types is refused with the reason. So are the
-//! members of a generic parameter.
+//! A `comptime for` whose sequence needs types is kept the same way (see
+//! [`Resolver::defer_loop`]), but its body is not copied here: it is resolved
+//! once, with the loop variable a [`DefKind::ConstParam`] of its own, typed
+//! once with that parameter opaque — like a `<const N>` — and lowered to a
+//! [`ComptimeLoop`](crate::ir::ComptimeLoop). Monomorphization evaluates the
+//! sequence per instantiation and makes one copy of the body per value, the
+//! parameter substituted by it. So the variable is a scalar, written as a
+//! literal in each copy. The members of a generic parameter are refused: each
+//! copy's `v.[m]` would need a member type that is not known here.
 
 use num_bigint::BigInt;
 
@@ -291,7 +296,13 @@ impl Resolver<'_> {
 
     fn unroll(&mut self, id: NodeId, iter: NodeId, ct: Comptime, scope: Option<DefId>) {
         self.resolve_node(iter);
-        let values = self.sequence(iter);
+        let values = match self.sequence(iter) {
+            Err(e) => match self.classify(iter, e) {
+                Ok(()) => return self.defer_loop(id, scope),
+                Err(e) => Err(e),
+            },
+            Ok(v) => Ok(v),
+        };
         // The loop as first parsed is replaced by its copies.
         let parsed = self.ast.node(id).kind.clone();
         if let NodeKind::For { pattern, body, .. } = parsed {
@@ -301,8 +312,8 @@ impl Resolver<'_> {
         self.discard(iter);
         let values = match values {
             Ok(v) => v,
-            Err(e) => {
-                self.report(iter, e);
+            Err((at, e)) => {
+                self.report(at, e);
                 return self.replace_with(id, Vec::new(), None, None);
             }
         };
@@ -368,6 +379,48 @@ impl Resolver<'_> {
             ));
         }
         self.replace_with(id, copies, None, scope);
+    }
+
+    /// Keep the `comptime for` `id` whose sequence needs types: its body is
+    /// resolved — and later typed and lowered — once, with the loop variable a
+    /// `const` parameter of its own, and monomorphization makes one copy of it
+    /// per value (see `ir::mono`).
+    fn defer_loop(&mut self, id: NodeId, scope: Option<DefId>) {
+        let NodeKind::For { pattern, body, .. } = self.ast.node(id).kind.clone() else {
+            return;
+        };
+        self.ast.set_meta(id, crate::ir::ComptimeBranch);
+        if let Some(scope) = scope {
+            let mut serial = self.ct_serial;
+            collect_fragment(
+                self.defs,
+                self.lang,
+                self.diags,
+                self.ast,
+                self.file,
+                self.tier,
+                scope,
+                body,
+                &mut serial,
+            );
+            self.ct_serial = serial;
+        }
+        self.push_scope();
+        let kind = self.ast.node(pattern).kind.clone();
+        match kind {
+            NodeKind::BindingPat { name, .. } => {
+                self.introduce(name, DefKind::ConstParam, pattern)
+            }
+            NodeKind::WildcardPat => {
+                self.introduce(Symbol::new("_"), DefKind::ConstParam, pattern)
+            }
+            _ => self.report(
+                pattern,
+                "a `comptime for` whose sequence needs types binds a name or `_`",
+            ),
+        }
+        self.resolve_node(body);
+        self.pop_scope();
     }
 
     /// The values a `comptime for` iterates.
@@ -825,7 +878,11 @@ impl Resolver<'_> {
         let d = self.defs.resolve_alias(d);
         let def = self.defs.get(d);
         if def.kind == DefKind::TypeParam {
-            return Err(GENERIC.into());
+            return Err(match field.as_str() {
+                "members" | "variants" => GENERIC_MEMBERS,
+                _ => GENERIC,
+            }
+            .into());
         }
         if matches!(field.as_str(), "members" | "variants")
             && def.file.is_some_and(|f| self.tree(f).is_none())
@@ -967,20 +1024,25 @@ const NOT_COMPTIME: &str = "this is not a value known while compiling: a `compti
 
 /// Why a call has no value here, `size_of` and `#const` functions included:
 /// they are answered by the const evaluator, which runs on typed code. A
-/// `comptime if` or `comptime match` over one waits for it (see
-/// [`Resolver::classify`]); a `comptime for` decides how much code exists
-/// before anything is typed, and cannot.
-const CALL: &str = "a call has no value in a `comptime for` sequence yet: \
-     `size_of`, `type_info.<T>().size` and `#const` functions are evaluated once the program \
-     is typed, which is after a `comptime for` is unrolled; their results are constants \
-     everywhere else, `comptime if` and `comptime match` included";
+/// `comptime` form over one waits for it (see [`Resolver::classify`]), so this
+/// is said only where nothing can wait.
+const CALL: &str = "a call has no value here: `size_of`, `type_info.<T>().size` and \
+     `#const` functions are evaluated once the program is typed; their results are \
+     constants in a `comptime if`, `comptime match` or `comptime for` condition, sequence \
+     or value";
 
 /// What every "the layout half of a description" error says, so the error is
 /// recognised as one that needs types.
 const LAYOUT: &str = "known only once types are laid out";
 
-const GENERIC: &str = "a generic parameter has no value until its function is instantiated; \
-     a `comptime for` over one is not supported yet";
+/// Why a generic parameter has no value here; a form over one waits for its
+/// function to be instantiated (see [`Resolver::classify`]).
+const GENERIC: &str = "a generic parameter has no value until its function is instantiated";
+
+/// The members of a generic parameter, which a `comptime for` cannot iterate
+/// yet: each copy's `v.[m]` names a member of a type not known here.
+const GENERIC_MEMBERS: &str = "the members of a generic parameter are known only once its \
+     function is instantiated; a `comptime for` over them is not supported yet";
 
 fn empty() -> NodeKind {
     NodeKind::Block {

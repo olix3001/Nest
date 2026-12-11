@@ -28,7 +28,8 @@ main :: func () {
 
 It iterates:
 
-- a range with constant bounds: `0..<4`, `1..=N` where `N :: 3`;
+- a range with constant bounds: `0..<4`, `1..=N` where `N :: 3`, or bounds that
+  depend on types (see [Looping by type](#looping-by-type));
 - an array constant or an array literal;
 - the members or variants of a struct or enum, through `type_info`:
 
@@ -209,9 +210,43 @@ branches of an ordinary `if` do. The function also has to return on every path,
 as with an ordinary `if`. A `comptime match` like this does not need a `_` arm,
 but using it with a value that no arm matches is an error.
 
-A `comptime for` decides how many copies of its body exist before anything is
-type-checked, so its range or array cannot call a function, read a member's
-layout, or depend on a generic parameter; `comptime for m in
-type_info.<T>().members` with a generic `T` is not supported yet. Those values
-are constants everywhere else, so read them in a `::` constant or in ordinary
-code.
+## Looping by type
+
+A `comptime for` range or array can ask about types too: a `const` generic
+parameter, `size_of.<T>()`, `type_info.<T>().size`, a member's `m.offset` or
+`m.size`, or a `#const` function. Inside a generic function the loop is unrolled
+separately for every instantiation:
+
+```nest
+{ size_of } :: import <core/mem>
+
+fill :: func <const N: usize> () -> usize {
+  let mut total: usize := 0
+  comptime for i in 0..<N {
+    // `i` is a constant in each copy: an array length, a generic argument,
+    // or the condition of another `comptime` form.
+    comptime if i == 0 { total = total + 100 }
+    let row: [i]u8 := .{ 1; i }
+    total = total + row.len()
+  }
+  return total
+}
+
+count_bytes :: func <T> () -> usize {
+  let mut n: usize := 0
+  comptime for _ in 0..<size_of.<T>() { n = n + 1 }
+  return n
+}
+```
+
+`fill.<3>()` contains three copies of the body, with `i` equal to `0`, `1` and
+`2`; `count_bytes.<u32>()` contains four. This works for generic functions from
+other packages too.
+
+The body is type-checked once, for every value of the loop variable, the way a
+generic function is checked once for every `T`. So the variable has to be an
+integer, `bool` or `char`, the sequence's type has to be known where the loop is
+written (write an array literal's type: `[2]usize { A, B }`), and a local `::`
+constant or function inside the body cannot use the variable.
+
+Looping over `type_info.<T>().members` with a generic `T` is not supported yet.

@@ -69,9 +69,9 @@ use crate::sema::ty::{Const, ConstArg, FloatWidth, Ty};
 
 use super::const_eval::ConstValue;
 use super::{
-    Arm, Binding, Block, ComptimeBranch, Dispatch, Expr, ExprKind, Function, ImplicitCast, IrId,
-    Linked, Meta, Pattern, PatternKind, VisitorMut, walk_block_mut, walk_expr_mut,
-    walk_function_mut, walk_pattern_mut, walk_stmt_mut,
+    Arm, Binding, Block, ComptimeBranch, ComptimeLoop, Dispatch, Expr, ExprKind, Function,
+    ImplicitCast, IrId, Linked, Meta, Pattern, PatternKind, VisitorMut, walk_block_mut,
+    walk_expr_mut, walk_function_mut, walk_pattern_mut, walk_stmt_mut,
 };
 
 /// What one [`Function`] in the monomorphized program *is*: an instantiation of
@@ -672,10 +672,11 @@ impl Mono<'_> {
         func
     }
 
-    // ===< `comptime if` / `comptime match` decided per instantiation >===
+    // ===< `comptime if` / `match` / `for` decided per instantiation >===
 
     /// Keep, of every [`ComptimeBranch`] in `func`, the one branch its condition
-    /// chooses now that every type in it is concrete.
+    /// chooses now that every type in it is concrete, and unroll every
+    /// [`ComptimeLoop`] over the values its sequence has now.
     ///
     /// `func` is already an instantiation — [`Cloner`] substituted its types,
     /// its calls' generic arguments, and each `const` parameter's literal — so
@@ -1907,8 +1908,8 @@ fn match_const(holes: &[DefId], pattern: &Const, k: &Const, out: &mut Subst) -> 
 
 // ===< Deciding a `comptime` branch >===
 
-/// Replaces each [`ComptimeBranch`] with the branch it chooses (see
-/// [`Mono::decide_comptime`]).
+/// Replaces each [`ComptimeBranch`] with the branch it chooses, and each
+/// [`ComptimeLoop`] with its copies (see [`Mono::decide_comptime`]).
 struct Decider<'a, 'b> {
     meta: &'a Meta,
     eval: super::const_eval::ConstEval<'b>,
@@ -2001,6 +2002,70 @@ impl Decider<'_, '_> {
         };
     }
 
+    /// Replace a [`ComptimeLoop`] with one copy of its body per value of its
+    /// sequence, each with the loop variable `param` substituted by its value.
+    ///
+    /// A copy is a [`Cloner`] pass over the body, the one that made `func` an
+    /// instantiation: fresh ids, and `param` — a `const` parameter of the body —
+    /// replaced by the value wherever it is read and in every type that mentions
+    /// it (`[i]u8`, `f.<i>()`). The forms inside the copies are decided by the
+    /// walk that follows, each with its own value in place.
+    fn unroll(&mut self, expr: &mut Expr, param: DefId) {
+        let marked = expr.id;
+        expr.id = self.fresh(marked, Some(Ty::Void));
+        let ExprKind::If { cond, then, .. } = std::mem::replace(&mut expr.kind, ExprKind::Error)
+        else {
+            return;
+        };
+        let elem = match self.meta.ty(cond.id) {
+            Some(Ty::Nominal { args, .. }) if args.len() == 1 => args[0].clone(),
+            Some(Ty::Array { inner, .. } | Ty::Slice { inner, .. }) => *inner,
+            _ => Ty::Error,
+        };
+        let values = match self.eval.eval(&cond) {
+            Ok(v) => match sequence(v) {
+                Ok(values) => values,
+                Err(why) => {
+                    self.error(cond.id, why);
+                    return;
+                }
+            },
+            Err(e) => {
+                if !e.reported {
+                    self.out
+                        .push(e.to_diagnostic(self.meta, "the sequence of this `comptime for`"));
+                }
+                return;
+            }
+        };
+        let mut stmts = Vec::with_capacity(values.len());
+        for value in values {
+            let mut subst = Subst::default();
+            subst
+                .consts
+                .insert(param, Const::known(elem.clone(), value));
+            let mut copy = then.clone();
+            Cloner {
+                meta: self.meta,
+                subst: &subst,
+                assoc: HashMap::new(),
+            }
+            .visit_block(&mut copy);
+            stmts.push(super::Stmt {
+                id: self.fresh(marked, None),
+                kind: super::StmtKind::Expr(Expr {
+                    id: self.fresh(marked, Some(Ty::Void)),
+                    kind: ExprKind::Block(copy),
+                }),
+            });
+        }
+        expr.kind = ExprKind::Block(Block {
+            id: self.fresh(marked, Some(Ty::Void)),
+            stmts,
+            tail: None,
+        });
+    }
+
     /// The `else` an `if` without one has: nothing, of type `void`.
     fn empty(&self, at: IrId) -> Block {
         Block {
@@ -2032,11 +2097,65 @@ impl Decider<'_, '_> {
 
 impl VisitorMut for Decider<'_, '_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
-        if self.meta.has::<ComptimeBranch>(expr.id) {
+        if let Some(ComptimeLoop { param }) = self.meta.get::<ComptimeLoop>(expr.id) {
+            self.unroll(expr, param);
+        } else if self.meta.has::<ComptimeBranch>(expr.id) {
             self.decide(expr);
         }
         // What was chosen may hold forms of its own.
         walk_expr_mut(self, expr);
+    }
+}
+
+/// The most copies one `comptime for` makes of its body.
+const UNROLL_LIMIT: usize = 65_536;
+
+/// The values a `comptime for` over `v` iterates: a range's, or an array's
+/// elements. Each is a scalar, which is all a loop variable typed once can be.
+fn sequence(v: ConstValue) -> Result<Vec<ConstValue>, String> {
+    let items = match v {
+        ConstValue::Variant { name, payload } => {
+            let bounds = match payload.as_slice() {
+                [ConstValue::Int(lo), ConstValue::Int(hi)] => Some((lo.clone(), hi.clone())),
+                _ => None,
+            };
+            let (lo, hi) = match (bounds, name.as_str()) {
+                (Some((lo, hi)), "inclusive") => (lo, hi + 1),
+                (Some((lo, hi)), "exclusive") => (lo, hi),
+                _ => return Err("a `comptime for` range needs both bounds".into()),
+            };
+            // A range that runs backwards is empty, as a `for` over it would be.
+            let count = if hi > lo { hi.clone() - &lo } else { 0.into() };
+            if count > UNROLL_LIMIT.into() {
+                return Err(format!(
+                    "this `comptime for` would make {count} copies of its body, more than the \
+                     {UNROLL_LIMIT} allowed"
+                ));
+            }
+            let mut out = Vec::new();
+            let mut n = lo;
+            while n < hi {
+                out.push(ConstValue::Int(n.clone()));
+                n += 1;
+            }
+            return Ok(out);
+        }
+        ConstValue::Aggregate(items) => items,
+        ConstValue::Frozen { value, .. } => return sequence(*value),
+        other => {
+            return Err(format!(
+                "a `comptime for` iterates a range or an array, found `{}`",
+                other.display()
+            ));
+        }
+    };
+    match items.iter().find(|v| value_lit(v).is_none()) {
+        Some(v) => Err(format!(
+            "a `comptime for` whose sequence needs types iterates integers, `bool`s or `char`s, \
+             found `{}`",
+            v.display()
+        )),
+        None => Ok(items),
     }
 }
 
@@ -2093,6 +2212,9 @@ impl Cloner<'_> {
         }
         if self.meta.has::<ComptimeBranch>(old) {
             self.meta.set(new, ComptimeBranch);
+        }
+        if let Some(l) = self.meta.get::<ComptimeLoop>(old) {
+            self.meta.set(new, l);
         }
         // Which locals live in cells is a fact about the body, and every
         // instantiation of it has the same ones.

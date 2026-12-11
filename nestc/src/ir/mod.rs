@@ -155,9 +155,27 @@ pub struct SpreadArgs;
 /// it in each instantiation, where every type is known, and keeps only the
 /// branch it chooses (see [`mono`]), so no marked node reaches code generation.
 ///
-/// Name resolution stamps the same marker on the AST node it keeps.
+/// Name resolution stamps the same marker on the AST node it keeps — on a
+/// `comptime for` too, which lowers to a [`ComptimeLoop`].
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ComptimeBranch;
+
+/// Marks a `comptime for` whose sequence needs types to be known — a range
+/// bounded by a `const` generic parameter, `size_of.<T>()`, a `#const` call
+/// (§6.14). It is carried by an [`ExprKind::If`] without `else`: `cond` is the
+/// sequence and `then` the body, which runs zero or more times and whose
+/// `break` and `continue` belong to the enclosing loop — which is what the
+/// checks before monomorphization see.
+///
+/// The body is typed and lowered once, with the loop variable as the `const`
+/// parameter `param`. Monomorphization evaluates the sequence in each
+/// instantiation and replaces the node with one copy of the body per value,
+/// `param` substituted by it (see [`mono`]), so no marked node reaches code
+/// generation.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ComptimeLoop {
+    pub param: DefId,
+}
 
 /// A whole lowered program: the type definitions it declares, the constants and
 /// static regions it declares, and every function that had a body.

@@ -2258,6 +2258,67 @@ impl Inferer<'_> {
                 }
                 result
             }
+            // A `comptime for` whose sequence needs types (only those survive
+            // desugaring): the body is typed once, its variable a `const`
+            // parameter of the sequence's element type, and monomorphization
+            // unrolls it (see `ir::ComptimeLoop`).
+            NodeKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                let ity = self.infer_expr(iter);
+                let ity = self.cx.resolve(&ity);
+                let elem = match &ity {
+                    Ty::Nominal { def, args }
+                        if args.len() == 1
+                            && self.lang.get("range").map(|r| self.defs.resolve_alias(r))
+                                == Some(*def) =>
+                    {
+                        Some(args[0].clone())
+                    }
+                    Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some((**inner).clone()),
+                    Ty::Error => Some(Ty::Error),
+                    _ => None,
+                };
+                let elem = match elem {
+                    Some(t) => {
+                        let t = self.cx.resolve(&t);
+                        let repr = self.numeric_repr(&self.cx.shallow(&t));
+                        if !repr.is_primitive() && !t.mentions_error() {
+                            let msg = format!(
+                                "a `comptime for` whose sequence needs types iterates numbers, \
+                                 `bool`s or `char`s, but this sequence holds `{}`",
+                                t.display(self.defs)
+                            );
+                            self.report(iter, msg);
+                            Ty::Error
+                        } else {
+                            t
+                        }
+                    }
+                    None => {
+                        let msg = match ity {
+                            Ty::Var(_) => "the type of this `comptime for` sequence must be \
+                                           known here: write the array's type, `[N]T { … }`"
+                                .to_string(),
+                            _ => format!(
+                                "a `comptime for` iterates a range or an array, found `{}`",
+                                ity.display(self.defs)
+                            ),
+                        };
+                        self.report(iter, msg);
+                        Ty::Error
+                    }
+                };
+                if let Some(DefMeta(param)) = self.ast.meta::<DefMeta>(pattern) {
+                    self.env.insert(param, elem.clone());
+                }
+                self.types.insert(pattern, elem);
+                let bty = self.infer_expr(body);
+                self.expect(body, &bty, &Ty::Void);
+                Ty::Void
+            }
             NodeKind::If { cond, then, els } => {
                 let cty = self.infer_expr(cond);
                 self.expect(cond, &cty, &Ty::Bool);
@@ -6867,6 +6928,11 @@ impl Inferer<'_> {
     }
 
     fn const_param_ty(&mut self, param: DefId) -> Ty {
+        // The variable of a `comptime for` unrolled per instantiation, whose
+        // type is its sequence's element type.
+        if let Some(t) = self.env.get(&param) {
+            return t.clone();
+        }
         let d = self.defs.get(param);
         let (Some(file), Some(node)) = (d.file, d.node) else {
             return Ty::Error;

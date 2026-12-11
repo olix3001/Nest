@@ -861,7 +861,10 @@ The sequence is one of:
   range is empty);
 - an array or slice constant, or an array literal;
 - `type_info.<T>().members` or `type_info.<T>().variants` (§12), for a struct or
-  enum `T` named at the loop.
+  enum `T` named at the loop (not a generic parameter).
+
+A range bound or array may also need types (see below); such a loop is unrolled
+once the program is typed.
 
 The loop is a statement and has type `void`. `break` and `continue` in the body
 refer to an enclosing run-time loop, not to the unrolled one.
@@ -926,10 +929,42 @@ instantiation whose value no arm matches is a compile error. A run-time value
 anywhere in the condition is an error, and so is a call to a function that is
 not `#const`.
 
-A `comptime for` decides how many copies of its body exist before anything is
-typed, so its sequence cannot use these: a call, a member's layout or a generic
-parameter in a `comptime for` sequence is an error. All of them are constants
-elsewhere — in a `::` binding, for instance.
+A `comptime for` sequence may read the same things: a range bounded by a
+`const` generic parameter, `size_of.<T>()`, `type_info.<T>().size`, a member's
+layout or a `#const` call, or an array a `#const` function returns. Such a loop
+is unrolled once the program is typed — inside a generic function, once per
+instantiation:
+
+```nest
+{ size_of } :: import <core/mem>
+
+sum_to :: func <const N: usize> () -> usize {
+  let mut total: usize := 0
+  comptime for i in 0..<N {
+    let row: [i]u8 := .{ 1; i }
+    total = total + row.len()
+  }
+  return total
+}
+
+zeroed_bytes :: func <T> () -> usize {
+  let mut n: usize := 0
+  comptime for _ in 0..<size_of.<T>() { n = n + 1 }
+  return n
+}
+```
+
+Its body is type-checked once, with the loop variable a `const` generic
+parameter of the sequence's element type (so it must be valid for every value),
+and each copy then has the variable bound to its value: it may appear in a
+`comptime` form, an array length or a generic argument (`f.<i>()`), and a
+nested `comptime if` or `comptime for` over it is decided per copy. The
+sequence's elements must be integers, `bool`s or `char`s, and its type must be
+known where the loop is written (an array literal names its type:
+`[2]usize { A, B }`). A local `::` item in such a body cannot use the variable,
+as with any `const` generic parameter. `break` and `continue` refer to an
+enclosing run-time loop, as above. The members or variants of a generic
+parameter cannot be iterated yet.
 
 ### Typed member access: `v.[m]`
 

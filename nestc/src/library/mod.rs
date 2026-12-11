@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 26;
+pub const FORMAT: u32 = 27;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -846,6 +846,62 @@ main :: func () -> i32 {
         assert!(has("width.<i64>", &[44]), "{names:#?}");
         assert!(has("pick.<0>", &[100]), "{names:#?}");
         assert!(has("pick.<5>", &[5]), "{names:#?}");
+    }
+
+    /// A `comptime for` over a library generic's `const` parameter travels in
+    /// the library's IR as written, and each instantiation unrolls it here.
+    #[test]
+    fn a_comptime_loop_in_a_library_generic_is_unrolled_here() {
+        let steps = library(
+            "steps",
+            r#"{ size_of } :: import <core/mem>
+
+@public steps :: func <const N: usize> () -> usize {
+    let mut t: usize := 0
+    comptime for i in 0..<N {
+        comptime if i == 1 { t = t + 70 } else { t = t + i }
+    }
+    return t
+}
+
+@public bytes :: func <T> () -> usize {
+    let mut t: usize := 0
+    comptime for i in 0..<size_of.<T>() { t = t + 3 }
+    return t
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"s :: import <steps>
+
+main :: func () -> i32 {
+    return cast.<i32>(s.steps.<3>() + s.bytes.<u16>())
+}
+"#,
+            &[core(), &steps],
+        );
+        clean(&session, file);
+        // Each instantiation's body holds one copy per value: the literal the
+        // variable became, or what the `comptime if` kept for it.
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("steps") || inst.name.contains("bytes") {
+                let mut lits = Vec::new();
+                collect_ints(f.body.as_ref().unwrap(), &mut lits);
+                seen.push((inst.name.clone(), lits));
+            }
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, lits: &[i64]| {
+            seen.iter()
+                .any(|(n, l)| n.contains(name) && l.as_slice() == lits)
+        };
+        assert!(has("steps.<3>", &[0, 0, 70, 2]), "{names:#?}");
+        assert!(has("bytes.<u16>", &[0, 3, 3]), "{names:#?}");
     }
 
     fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {

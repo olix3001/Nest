@@ -198,13 +198,15 @@ impl Cx<'_> {
         }
     }
 
-    /// A `comptime if` condition or `comptime match` scrutinee must be a
-    /// constant expression.
+    /// A `comptime if` condition, `comptime match` scrutinee or `comptime for`
+    /// sequence must be a constant expression.
     fn check_comptime_branch(&self, e: &Expr, out: &mut Vec<Diagnostic>) {
-        if !self.meta.has::<crate::ir::ComptimeBranch>(e.id) {
+        let looped = self.meta.has::<crate::ir::ComptimeLoop>(e.id);
+        if !looped && !self.meta.has::<crate::ir::ComptimeBranch>(e.id) {
             return;
         }
         let (what, value) = match &e.kind {
+            ExprKind::If { cond, .. } if looped => ("sequence of a `comptime for`", cond),
             ExprKind::If { cond, .. } => ("condition of a `comptime if`", cond),
             ExprKind::Match { scrutinee, .. } => ("value of a `comptime match`", scrutinee),
             _ => return,

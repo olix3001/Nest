@@ -1394,6 +1394,96 @@ fn comptime_branches_are_decided_per_instantiation() {
     );
 }
 
+/// A `comptime for` whose sequence needs types is unrolled per instantiation:
+/// each copy of the body sees the loop variable as a constant.
+#[test]
+fn comptime_loops_are_unrolled_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // sum: 0 + 1 + 2 + 3; lens: 100 + 1 + 2 + 3; bytes: 4 + 1; nested:
+    // 0 + 1 + 2 + 3; gen: 0 + 10 + 20. Total 153.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         sum :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { t = t + i }
+          return t
+         }
+         lens :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 1..=N {
+            comptime if i == 1 { t = t + 100 }
+            let buf: [i]u8 := .{ 0; i }
+            t = t + buf.len()
+          }
+          return t
+         }
+         bytes :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for _ in 0..<size_of.<T>() { t = t + 1 }
+          return t
+         }
+         nested :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { comptime for j in 0..<i { t = t + 1 } }
+          return t
+         }
+         get :: func <const K: usize> () -> usize { return K * 10 }
+         gen :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { t = t + get.<i>() }
+          return t
+         }
+         main :: func () -> i32 {
+          let t := sum.<4>() + lens.<3>() + bytes.<i32>() + bytes.<u8>() + nested.<4>() + gen.<3>()
+          return cast.<i32>(t)
+         }
+",
+        153,
+    );
+    // info: 16; dbl: 2 * 2; brk: one per pass of the `while`, whose
+    // `continue` the copies share; the loop in `main`: 16; table: 1 + 2 + 3.
+    // Total 45.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         { type_info } :: import <core/reflect>
+         S :: struct { a: u8, b: i64 }
+         twice :: #const func (n: usize) -> usize { return n * 2 }
+         table :: #const func () -> [3]usize { return .{ 1, 2, 3 } }
+         info :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<type_info.<T>().size { t = t + 1 }
+          return t
+         }
+         dbl :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<twice(size_of.<T>()) { t = t + 1 }
+          return t
+         }
+         brk :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          let mut k: usize := 0
+          while k < 3 {
+            k = k + 1
+            comptime for i in 0..<N {
+              if i == 1 { continue }
+              t = t + 1
+            }
+          }
+          return t
+         }
+         main :: func () -> i32 {
+          let mut t: usize := info.<S>() + dbl.<u16>() + brk.<3>()
+          comptime for i in 0..<size_of.<S>() { t = t + 1 }
+          comptime for x in table() { t = t + x }
+          return cast.<i32>(t)
+         }
+",
+        45,
+    );
+}
+
 /// **However many codegen units, one object.**
 ///
 /// A unit is a unit of work (§11) — four of them is how four cores compile a

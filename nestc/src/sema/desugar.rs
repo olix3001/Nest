@@ -81,6 +81,9 @@ impl Desugar<'_> {
             self.walk(child);
         }
         match kind {
+            // A `comptime for` whose sequence needs types is unrolled by
+            // monomorphization, not iterated (see `ir::ComptimeLoop`).
+            NodeKind::For { .. } if self.ast.has_meta::<crate::ir::ComptimeBranch>(id) => {}
             NodeKind::For {
                 pattern,
                 iter,

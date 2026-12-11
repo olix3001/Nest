@@ -1165,6 +1165,30 @@ impl Lowerer<'_> {
                 );
                 self.comptime_branch(node, e)
             }
+            // A `comptime for` monomorphization unrolls (the only `for` left
+            // after desugaring): an `if` whose condition is the sequence and
+            // whose body runs zero or more times (see `ir::ComptimeLoop`).
+            NodeKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                let cond = self.lower_expr(iter);
+                let then = self.lower_block(body);
+                let e = self.expr(
+                    node,
+                    ty,
+                    ExprKind::If {
+                        cond: Box::new(cond),
+                        then,
+                        els: None,
+                    },
+                );
+                if let Some(param) = self.def_of(pattern) {
+                    self.meta.set(e.id, crate::ir::ComptimeLoop { param });
+                }
+                e
+            }
             NodeKind::IfMatch {
                 pattern,
                 value,

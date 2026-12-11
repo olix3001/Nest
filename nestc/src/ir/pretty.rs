@@ -487,8 +487,16 @@ impl Printer<'_> {
                 cond, then, els, ..
             } => {
                 let c = self.expr(cond);
-                let kw = self.comptime_kw(e.id);
-                self.line(&format!("{kw}if {c} {{"));
+                match self.meta.get::<super::ComptimeLoop>(e.id) {
+                    Some(l) => {
+                        let name = &self.defs.get(l.param).name;
+                        self.line(&format!("comptime for {name} in {c} {{"));
+                    }
+                    None => {
+                        let kw = self.comptime_kw(e.id);
+                        self.line(&format!("{kw}if {c} {{"));
+                    }
+                }
                 self.indent += 1;
                 self.block(then);
                 self.indent -= 1;

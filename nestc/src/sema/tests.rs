@@ -682,13 +682,16 @@ f :: func () -> usize {
     assert_eq!(comptime_branches_left(&s), 0);
 }
 
-/// How many `comptime if` / `comptime match` nodes left for monomorphization
-/// survive it. None should: each is replaced by the branch it chose.
+/// How many `comptime if` / `comptime match` / `comptime for` nodes left for
+/// monomorphization survive it. None should: each is replaced by the branch it
+/// chose, or by its copies.
 fn comptime_branches_left(s: &Session) -> usize {
     struct Count<'a>(&'a crate::ir::Meta, usize);
     impl crate::ir::Visitor for Count<'_> {
         fn visit_expr(&mut self, e: &crate::ir::Expr) {
-            if self.0.has::<crate::ir::ComptimeBranch>(e.id) {
+            if self.0.has::<crate::ir::ComptimeBranch>(e.id)
+                || self.0.has::<crate::ir::ComptimeLoop>(e.id)
+            {
                 self.1 += 1;
             }
             crate::ir::walk_expr(self, e);
@@ -794,9 +797,74 @@ comptime_n :: func () -> i32 { return 0 }
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    // The only complaint is the call bounding the loop.
+    // The only complaint is the call bounding the loop, which is not `#const`.
     assert_eq!(s.diagnostics.len(), 1, "{d}");
-    assert!(d.contains("a call has no value"), "{d}");
+    assert!(d.contains("sequence of a `comptime for` must be known while compiling"), "{d}");
+    assert!(d.contains("is not `#const`"), "{d}");
+}
+
+#[test]
+fn a_comptime_for_over_a_generic_bound_is_unrolled_per_instantiation() {
+    // The sequence depends on `N` or `T`, so the body is typed once with the
+    // variable a `const` parameter, and each instantiation unrolls it: the
+    // variable is a constant in each copy, in a `comptime if`, an array
+    // length and a generic argument.
+    let src = "{ size_of } :: import <core/mem>
+twice :: #const func (n: usize) -> usize { return n * 2 }
+get :: func <const K: usize> () -> usize { return K }
+sum :: func <const N: usize> () -> usize {
+  let mut t: usize := 0
+  comptime for i in 0..<N {
+    comptime if i == 0 { t = t + 100 }
+    let buf: [i]u8 := .{ 0; i }
+    t = t + buf.len() + get.<i>()
+    comptime for j in 0..=i { t = t + j }
+  }
+  return t
+}
+bytes :: func <T> () -> usize {
+  let mut t: usize := 0
+  comptime for _ in 0..<twice(size_of.<T>()) { t = t + 1 }
+  return t
+}
+run :: func () -> usize {
+  let mut t: usize := sum.<0>() + sum.<3>() + bytes.<u8>() + bytes.<i64>()
+  comptime for i in 0..<size_of.<i32>() { t = t + i }
+  return t
+}
+main :: func () -> i32 { return cast.<i32>(run()) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+#[test]
+fn a_comptime_for_over_types_must_not_read_a_run_time_value() {
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (n: usize) -> usize {
+  comptime for i in n..<size_of.<T>() { }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn a_comptime_for_over_types_iterates_scalars() {
+    // Each copy's variable is written as its literal, so the sequence holds
+    // numbers, `bool`s or `char`s.
+    let src = "P :: struct { x: i32 }
+points :: #const func () -> [1]P { return .{ P { x: 1 } } }
+f :: func () {
+  comptime for p in points() { }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("iterates numbers, `bool`s or `char`s"), "{d}");
 }
 
 #[test]
