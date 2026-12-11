@@ -6,6 +6,11 @@ with the step it describes (`docs: update handoff`).
 
 ## Workflow (how this work is run)
 
+- **Always use subagents (user requirement).** The session reading this file is
+  the orchestrator: it does not implement steps itself. It spawns a subagent
+  for every step / sub-step (implementation, fixes, docs) and only reviews,
+  runs final checks, updates this file and merges. A fresh session resuming
+  from this file must do the same.
 - An orchestrating session hands each step to **one subagent at a time** (never
   parallel). Use `opus` for hard steps (GC, comptime, runtime), `sonnet` for
   mechanical ones (docs sweeps, renames). Keep each subagent under ~200k tokens of
@@ -21,6 +26,13 @@ with the step it describes (`docs: update handoff`).
 - Update the docs (`docs/src/content/docs/**`) and the spec (`spec/*.md`) in the
   same commit as the feature that changes them.
 - Ask the user when uncertain; batch questions together.
+- **Linux (Docker) runs only for native changes** (user, 2026-12-11): run them
+  when a change touches C / the runtime / platform code (e.g. replacing a C
+  library, `nest_runtime.c`, page source, linking). Compiler-only or
+  language-only changes are tested on Windows only. Docker recipe: image
+  `nest-ci`; `git -c core.autocrlf=false archive HEAD` (CRLF breaks the
+  justfile); `unset CARGO_TARGET_DIR`, mount a volume at `nestc/target`;
+  symlink `clang` → `clang-21` (nestc/.cargo/config.toml wants `clang`).
 
 ## Environment (Windows dev machine)
 
