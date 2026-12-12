@@ -14,7 +14,10 @@ Keep it current and short: what is done, what is next, what was decided.
 - One subagent at a time (never parallel). `opus` for hard steps (GC,
   comptime, runtime), `sonnet` for mechanical ones (docs sweeps, renames).
   Give it this file plus the exact paths it needs; scope it to one sub-step.
-  ~150k tokens is a soft target: keep context lean, but let it finish.
+  **Each subagent task must be finishable in under 200k tokens** (user,
+  2026-12-12): split steps up front into small sub-steps (one mechanism or
+  one feature slice each, with its tests); prefer more, smaller agents. If
+  one runs long, tell it to wrap up and hand the rest to a fresh agent.
 - Subagents may be blocked from editing HANDOFF.md; the orchestrator applies
   the update from the agent's report.
 - Commits: plain conventional-commits title (`feat: ...`, `fix: ...`,
@@ -258,6 +261,23 @@ future option.
   `v.[m] + 1.5` doesn't check literal kind vs member type; no `typeof`,
   `str ==` not `#const`, `Kind` has no `Eq`. Pre-existing warning: unused
   `Decls` import in `sema/tests.rs`.
+- **4d.4a done** (453868c): type-dependent comptime bodies checked per
+  instantiation. `Ty::MemberOf` → `Ty::Deferred{base, member: Option<DefId>,
+  path}` (`None` = value of a generic param type); `Inferer.per_copy`,
+  `per_copy_ty`, `try_per_copy`, `leave_per_copy` in infer; mono
+  `member_of`/`walk_steps`, `Mono.fix`; dropped arms unchecked, return-only
+  from arms OK; match payloads (`.Array(n, elem)`, `.Ptr(inner)`, name arms)
+  are per-copy `ConstParam`s (`bind_constants`). FORMAT 30. Gaps (small,
+  one agent): (1) `Self`-returning methods inherited by a `distinct` don't
+  re-wrap the result (`PerCopy::method`/`Fixer::call`); (2)
+  `leave_per_copy` only reverts `T`/`*T`/`[]T`, so e.g. a `Vec.<T>` or a
+  field/method result leaving a body stays deferred; (3) only values of
+  param type (behind ptr/slice) are opaque, `Vec.<T>` values use normal
+  generic lookup (deliberate; user informed); (4) `v[i]`/`v.[m][i]` on
+  deferred values, generic methods/named/default args on opaque receivers;
+  (5) record payloads `.V { a }` and `mut` names refused in deferred arms,
+  deref of a field of a `ConstParam` not constant; (6)
+  `resolve/comptime.rs` not rustfmt-clean.
 - **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
   - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
     `<const N: usize>`), functions first; structs/enums with 4e. Usable in
@@ -288,6 +308,12 @@ future option.
     `.Array(n, elem)`) are compile-time constants (nested comptime forms,
     `[n]u8`). Stays IR-based (typed once, mono checks; `.nlib`
     source-free). Errors name the instantiation.
+  - **Agent split (user-approved, 2026-12-12):** 4d.4a per-copy checking
+    (done; gaps listed under 4d.4a) → 4d.4b
+    `<trait Tr>` params end to end (parse, resolve, infer, mono, mangling,
+    `.nlib`, editors) → 4d.4c `str ==` `#const` + `ti :: type_info.<T>()`
+    local constant → 4d.4d `implements`/`has_member`/`member` on
+    `TypeInfo` + `trait_info.<Tr>()`. (4c may be merged into 4d.)
   - **LSP later (user, 2026-12-12):** first make everything work and
     compile; LSP support inside comptime bodies (and LSP-only special cases
     like offering `Tr`'s methods after `implements.<Tr>()`) comes after.
