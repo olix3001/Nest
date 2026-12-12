@@ -374,7 +374,7 @@ future option.
   param trait fail (dyn receivers not per-copy); per-copy calls go by
   method name, not trait membership; dyn-coercion bound error says "this
   call needs"; no `Tr.method(x)`, assoc types/consts via trait param;
-  `parser/fmt.rs` unchecked. `.nlib` notes: persist `DefKind::TraitParam`
+  `.nlib` notes: persist `DefKind::TraitParam`
   (`metadata.rs` ~512, next to `ConstParam`), `GenericArg::Trait`, bounds
   naming trait-param defs; FORMAT 31 → bump.
 - **4d.4b.2 done** (5511a46): `<trait Tr>` on structs/enums/impls. A trait
@@ -394,7 +394,15 @@ future option.
   `DefKind::TraitParam`, `GenericArg::Trait`, trait params in impl and type
   generics (`decl.rs` `type_param_defs`/`func_generic_param_defs`), the
   per-copy marking of `impl <trait Tr>` methods (now from AST in
-  `infer_file`). `parser/fmt.rs` handles neither trait nor const params.
+  `infer_file`).
+- **4d.4b.3 done** (98df98e, 69ede3f): trait params across `.nlib` (serde
+  derives cover them, FORMAT 32; per-copy facts already in IR); fixed mono
+  tie-break ignoring a type's trait arg (`Mono::traits_passed`); docs
+  metadata JSON `"trait": true`; tree-sitter `generic_parameter` +
+  corpus, vscode `generic-parameter` rule, docs grammar copy identical.
+  No source formatter exists (`parser/fmt.rs` is format specifiers).
+  Gaps: display names short for fn trait args, qualified for type trait
+  args; library tests don't link a real `.nlib` program.
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
