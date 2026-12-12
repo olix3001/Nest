@@ -1065,7 +1065,9 @@ The body is typed once, before the members are known. There, `v.[m]` has an
 **opaque type** of its own — distinct from every other type and from the member
 type of another loop variable — to which the rules of *Type-dependent bodies*
 above apply; in each copy it is the concrete member type. Indexing a member
-(`v.[m][i]`) is an error even in a copy where it would be valid.
+(`v.[m][i]`), or any other value whose type is known only per copy, is checked
+in each copy like any `a[i]`: through the member type's `Index` (or `IndexMut`
+for a write), an untyped integer index taking the type that impl's index has.
 
 ### Typed member access: `v.[m]`
 

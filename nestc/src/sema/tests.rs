@@ -1408,11 +1408,8 @@ around :: func <T> (w: W.<T>, v: T) -> T {
 #[test]
 fn a_member_selection_is_refused_where_it_cannot_work() {
     // A member is selected by a member loop's variable; any other index is
-    // not a member. Indexing a member has no per-copy lowering yet.
+    // not a member.
     let src = "{ type_info } :: import <core/reflect>
-f :: func <T> (v: T) {
-  comptime for m in type_info.<T>().members { let x := v.[m][0] }
-}
 g :: func <T> (v: T) {
   comptime for i in 0..<type_info.<T>().size { let x := v.[i] }
 }
@@ -1420,10 +1417,6 @@ g :: func <T> (v: T) {
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
     assert!(d.contains("`v.[m]` selects a member"), "{d}");
-    assert!(
-        d.contains("`<member `m` of T>` cannot be indexed yet"),
-        "{d}"
-    );
 }
 
 #[test]
@@ -12463,4 +12456,26 @@ main :: func () -> i32 {
     let s = analyze1(src);
     assert!(diag_contains(&s, "a float literal cannot be a `i32` in this copy"), "{:#?}", s.diagnostics);
     assert_eq!(s.diagnostics.iter().filter(|d| d.message.contains("float literal")).count(), 5, "{:#?}", s.diagnostics);
+}
+
+/// `v[i]` on a value whose type is known only per copy is checked in each:
+/// an unindexable member, and a non-`usize` index into an array, are errors
+/// naming the instantiation.
+#[test]
+fn indexing_values_known_per_copy_is_checked_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+firsts :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  let k: i32 := 0
+  comptime for m in type_info.<T>().members { t = t + v.[m][0] + v.[m][k] }
+  return t
+}
+L :: struct { xs: [3]i64, n: bool }
+main :: func () -> i32 {
+  return cast.<i32>(firsts(L { xs: [3]i64 { 1, 2, 3 }, n: true }))
+}
+";
+    let s = analyze1(src);
+    assert!(diag_contains(&s, "an index into a `[3]i64` is a `usize`, found `i32` in this copy"), "{:#?}", s.diagnostics);
+    assert!(diag_contains(&s, "`bool` has no method `index`"), "{:#?}", s.diagnostics);
 }

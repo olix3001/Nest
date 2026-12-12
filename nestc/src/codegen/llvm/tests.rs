@@ -5243,3 +5243,52 @@ fn literal_operands_of_members_take_the_member_type() {
         16,
     );
 }
+
+/// `v[i]` and `v.[m][i]` on values known only per copy: arrays, slices,
+/// pointers to arrays and a user `Index` impl, read and written.
+#[test]
+fn indexing_values_known_per_copy() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // L: xs[0] + xs[2] = 1 + 3, ys[0] + ys[2] = 10 + 30, p[0] + p[2] = 1 + 3;
+    // M: G's index is always its base, 100 + 100; + 2 -> 250. bump writes
+    // xs[1] = 9: 1 + 9 + 3 = 13. w[1] = 20, first(a) = a[1] = 2.
+    // 250 + 13 + 20 + 2 = 285.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         { Index } :: import <core/ops>
+         G :: struct { base: i64 }
+         impl Index.<usize> for G {
+          Output :: i64
+          index :: func (self: *Self, i: usize) -> *i64 {
+            return &self.base
+          }
+         }
+         L :: struct { xs: [3]i64, ys: []i64, p: *[3]i64 }
+         M :: struct { g: G }
+         ends :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members { t = t + v.[m][0] + v.[m][2] }
+          return t
+         }
+         bump :: func <T> (v: *mut T) {
+          comptime for m in type_info.<T>().members {
+            comptime if m.size == 24 { v.[m][1] = 9 }
+          }
+         }
+         first :: func <T> (v: T) -> i64 {
+          comptime if type_info.<T>().size == 24 { return v[1] } else { return 0 }
+         }
+         main :: func () -> i32 {
+          let a := [3]i64 { 1, 2, 3 }
+          let w := [3]i64 { 10, 20, 30 }
+          let mut l := L { xs: a, ys: w[..], p: &a }
+          let g := ends(l) + ends(M { g: G { base: 100 } }) + 2
+          bump(&mut l)
+          return cast.<i32>(g + l.xs[0] + l.xs[1] + l.xs[2] + w[1] + first(a))
+         }
+",
+        285,
+    );
+}

@@ -2535,6 +2535,8 @@ struct Decider<'a, 'b> {
 trait PerCopy {
     fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String>;
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty>;
+    /// `usize`, which a built-in sequence is indexed by.
+    fn usize_ty(&self) -> Option<Ty>;
 }
 
 /// A method a copy found on its member's concrete type (see [`PerCopy`]).
@@ -2758,6 +2760,13 @@ impl PerCopy for Mono<'_> {
 
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty> {
         self.project(linked, base, trait_def, name)
+    }
+
+    fn usize_ty(&self) -> Option<Ty> {
+        self.lang.get("usize").map(|&def| Ty::Nominal {
+            def,
+            args: Vec::new(),
+        })
     }
 }
 
@@ -3073,7 +3082,9 @@ impl VisitorMut for Fixer<'_, '_, '_> {
         if meta.has::<MemberField>(expr.id) {
             self.field(expr);
         } else if let Some(MemberCall { name }) = meta.get::<MemberCall>(expr.id) {
-            self.call(expr, &name);
+            if !self.builtin_index(expr, &name) {
+                self.call(expr, &name);
+            }
         }
     }
 }
@@ -3136,6 +3147,73 @@ impl Fixer<'_, '_, '_> {
                 def,
             },
         };
+    }
+
+    /// `v[i]` (see `sema::lower::lower_member_index`) whose value is an array
+    /// or a slice in this copy, behind any pointers: the address of element
+    /// `i`, as lowering makes it of a sequence it knows. Whether it was one.
+    fn builtin_index(&mut self, expr: &mut Expr, name: &Symbol) -> bool {
+        if !matches!(name.as_str(), "index" | "index_mut") {
+            return false;
+        }
+        let ExprKind::Call { args, .. } = &mut expr.kind else {
+            return false;
+        };
+        if args.len() != 2 {
+            return false;
+        }
+        let recv_ty = self.ty(args[0].id);
+        if mentions_member(&recv_ty) || recv_ty.mentions_error() {
+            return false;
+        }
+        let (elem, mutable) = match strip_ptrs(&recv_ty) {
+            Ty::Array { inner, .. } => (*inner, name.as_str() == "index_mut"),
+            Ty::Slice { inner, mutable } => (*inner, mutable),
+            _ => return false,
+        };
+        let mut args = std::mem::take(args);
+        let index = args.pop().expect("two arguments");
+        let seq = self.deref_all(args.pop().expect("two arguments"));
+        let seq_ty = self.ty(seq.id);
+        let recv = self.wrap(
+            seq,
+            Ty::Ptr {
+                mutable: false,
+                inner: Box::new(seq_ty),
+            },
+            |place| ExprKind::Ref {
+                mutable: false,
+                place,
+            },
+        );
+        let usize_ty = self.decider.lookup.usize_ty().unwrap_or(Ty::Error);
+        let got = self.ty(index.id);
+        if !(got == usize_ty || got.mentions_error()) {
+            if matches!(index.kind, ExprKind::Lit(Lit::Int(_))) {
+                self.decider.meta.set_ty(index.id, usize_ty.clone());
+            } else {
+                let message = format!(
+                    "an index into a `{}` is a `usize`, found `{}` in this copy",
+                    strip_ptrs(&recv_ty).display(self.decider.defs),
+                    got.display(self.decider.defs)
+                );
+                self.decider.copy_error(index.id, message);
+                expr.kind = ExprKind::Error;
+                return true;
+            }
+        }
+        self.decider.meta.set_ty(
+            expr.id,
+            Ty::Ptr {
+                mutable,
+                inner: Box::new(elem),
+            },
+        );
+        expr.kind = ExprKind::Intrinsic {
+            name: Symbol::new("index"),
+            args: vec![recv, index],
+        };
+        true
     }
 
     /// `recv.name(args)` on the concrete type `recv` has in this copy: the
@@ -4336,6 +4414,14 @@ fn walk_steps(
                 },
                 Err(_) => return None,
             },
+            // A built-in sequence's index is a `usize` (see
+            // `Fixer::builtin_index`).
+            MemberStep::Param { method, index: 0 }
+                if matches!(method.as_str(), "index" | "index_mut")
+                    && matches!(strip_ptrs(&ty), Ty::Array { .. } | Ty::Slice { .. }) =>
+            {
+                lookup.usize_ty()?
+            }
             // The receiver is the signature's first parameter.
             MemberStep::Param { method, index } => {
                 match lookup.method(linked, &ty, method).ok()?.sig {

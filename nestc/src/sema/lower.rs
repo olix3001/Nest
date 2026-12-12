@@ -1185,6 +1185,11 @@ impl Lowerer<'_> {
                 }
                 e
             }
+            NodeKind::Index { base, index }
+                if let Some(m) = self.ast.meta::<crate::ir::MemberCall>(node) =>
+            {
+                self.lower_member_index(node, m, base, index, ty)
+            }
             NodeKind::Index { base, index } => match self.ast.meta::<OpResolution>(node) {
                 Some(res) => self.lower_index_call(node, res, base, index, ty),
                 None => self.expr(node, ty, ExprKind::Error),
@@ -1788,6 +1793,45 @@ impl Lowerer<'_> {
         );
         self.meta.set(call.id, m);
         call
+    }
+
+    /// `v[i]` on a value whose type is known only per copy: `index(v, i).*`
+    /// (or `index_mut` for a write) with a placeholder callee, which each copy
+    /// resolves on the concrete type like a method call (see
+    /// [`crate::ir::MemberCall`]).
+    fn lower_member_index(
+        &mut self,
+        node: NodeId,
+        m: crate::ir::MemberCall,
+        base: NodeId,
+        index: NodeId,
+        ty: Ty,
+    ) -> Expr {
+        let recv = self.lower_expr(base);
+        let index = self.lower_expr(index);
+        let placeholder = self.expr(node, Ty::Void, ExprKind::Tuple { elems: Vec::new() });
+        let ptr = Ty::Ptr {
+            mutable: m.name.as_str() == "index_mut",
+            inner: Box::new(ty.clone()),
+        };
+        let call = self.expr(
+            node,
+            ptr,
+            ExprKind::Call {
+                callee: Box::new(placeholder),
+                args: vec![recv, index],
+                builtin: None,
+                dispatch: Dispatch::Static,
+            },
+        );
+        self.meta.set(call.id, m);
+        self.expr(
+            node,
+            ty,
+            ExprKind::Deref {
+                base: Box::new(call),
+            },
+        )
     }
 
     fn lower_method_call(

@@ -396,7 +396,9 @@ In each copy, `v.[m]` works the way the member itself would:
 - using it where a known type is wanted, or putting a value of a known type
   into it: `total = total + v.[m]` with `total: i64` works for any integer
   member that fits in an `i64`;
-- writing it: `p.[m] = p.[m] * 2` through a pointer `p: *mut T`.
+- writing it: `p.[m] = p.[m] * 2` through a pointer `p: *mut T`;
+- indexing it, when it is an array, a slice, a pointer to an array or a type
+  with an `Index` impl: `v.[m][0]`, and `p.[m][1] = 9` through a pointer.
 
 `m` itself is a constant in each copy, so `m.name`, `m.offset` and `m.size` can
 be used in a `comptime if`, in a `comptime match` and at run time.
@@ -407,5 +409,5 @@ function is used with, pointing at the line in the loop. A copy whose member is
 a `bool` cannot add `1` to it, a `str` member cannot be cast to a number, and a
 member without the trait a method or a generic needs is an error there. Use
 `comptime if` or `comptime match` on `m` to keep such lines out of the copies
-they do not fit. A member cannot be indexed (`v.[m][0]`) inside such a loop,
-and a method called on it cannot take generic arguments or be generic itself.
+they do not fit. A method called on a member cannot take generic arguments
+or be generic itself.

@@ -3795,15 +3795,44 @@ impl Inferer<'_> {
                     return Some(Outcome::Solved);
                 }
                 // Indexing, the one other projection that calls a method of
-                // the impl it selects, has no per-copy lowering yet.
-                if method.is_some() {
-                    let msg = format!(
-                        "`{}` cannot be indexed yet: its type is known only in each copy                          of the `comptime for`",
-                        head.display(self.defs)
+                // the impl it selects: the element is one more step from the
+                // value, and each copy finds the impl's method on the
+                // concrete type and calls it (see `ir::MemberCall`).
+                if let Some(method) = method {
+                    let Some(projected) = self.member_step(
+                        &head,
+                        super::ty::MemberStep::Assoc {
+                            trait_def: *trait_def,
+                            name: assoc.clone(),
+                        },
+                    ) else {
+                        return None;
+                    };
+                    let _ = self.cx.unify(out, &projected);
+                    // An untyped number index is typed as the parameter each
+                    // copy's impl takes, as a literal method argument is.
+                    if let Some(ity) = args.first()
+                        && matches!(
+                            self.cx.var_kind(ity),
+                            Some(TyVarKind::Int | TyVarKind::Float)
+                        )
+                        && let Some(param) = self.member_step(
+                            &head,
+                            super::ty::MemberStep::Param {
+                                method: method.clone(),
+                                index: 0,
+                            },
+                        )
+                    {
+                        let _ = self.cx.unify(ity, &param);
+                    }
+                    self.ast.set_meta(
+                        *origin,
+                        crate::ir::MemberCall {
+                            name: method.clone(),
+                        },
                     );
-                    self.report(*origin, msg);
-                    let _ = self.cx.unify(out, &Ty::Error);
-                    return Some(Outcome::Failed);
+                    return Some(Outcome::Solved);
                 }
                 // Any other associated type is one more step from the member,
                 // resolved in each copy through the impl it names there; the
