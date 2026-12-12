@@ -416,6 +416,24 @@ future option.
   `DefaultValue` meta, own generics through `PerCopy::method`); an inherent
   `index` method beats an `Index` impl per copy; diagnostics in `infer.rs`
   with runs of spaces (line-continuation leftovers, e.g. ~2203, ~9824).
+- **4d.4a gaps all done** (27aaeeb..2aa0916; merged + pushed 2026-12-12):
+  named/default/generic args on per-copy calls (`ir::MemberCall`
+  `names`/`targs`/`indexing`, `MemberStep::Method(Symbol, Vec<Ty>)`,
+  `Fixer::bind_args`/`instantiate`, FORMAT 34, works across `.nlib`);
+  per-copy `v[i]` uses the `Index`/`IndexMut` lang trait; space runs in
+  diagnostics fixed; no test-build warnings. Pre-merge: generic 56, trait
+  57, per_copy 13, nest-lsp 41, core, std 37/37 + 1/1, twig 23/23 pass.
+  Leftovers: omitted `#caller_location` default in a per-copy call is an
+  error; `const` own generics on per-copy methods refused; positional
+  untyped literal to an own-generic param not range-checked; defaults
+  mentioning impl generics not substituted; `generic_step` ignores written
+  generic args; untyped literal in written `v.index(5)` prefers the
+  `Index` param type. Open trait gaps (4d.4b.1/b.2 entries) still
+  unscheduled. Not rustfmt-clean (pre-existing): `const_eval.rs`,
+  `reflect.rs`, `codegen/llvm/mod.rs`, `parser/expr.rs`, `parser/tests.rs`,
+  `sema/collect.rs`, `sema/tests.rs`.
+- **Stopped here (user, 2026-12-12).** Next when told: 4d.4c (`str ==`
+  `#const`, `ti :: type_info.<T>()` local constant; may fold into 4d.4d).
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
@@ -440,7 +458,7 @@ future option.
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
-| 4 | Comptime/reflection + `#when` placement. | 4a–4d.3 (+ follow-up) done; next 4d.4 (trait params, reflection queries, per-copy checking), 4e pending (see Step 4 progress) |
+| 4 | Comptime/reflection + `#when` placement. | 4a–4d.4b + 4d.4a gaps done; next 4d.4c/4d.4d (reflection queries), 4e pending (see Step 4 progress) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, workspaces, package sources under `src/`, full `nest.toml` docs page. Needs step 3. | designed (see Decisions) |
