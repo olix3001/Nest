@@ -278,6 +278,21 @@ future option.
   (5) record payloads `.V { a }` and `mut` names refused in deferred arms,
   deref of a field of a `ConstParam` not constant; (6)
   `resolve/comptime.rs` not rustfmt-clean.
+- **4d.4a gaps done** (38e010e): all generic-typed values per copy in
+  bodies. Named generics over `T` (`W.<T>`, `Option.<T>`, `Vec.<T>`) keep
+  their structural type (patterns, coercions work) but fields/methods are
+  looked up per copy; tuples/ptrs/slices/arrays keep shape with opaque
+  elements; operators/`for` on a `Vec.<T>` value pick the impl generically.
+  `leave_per_copy` gives leaving values their generic form
+  (`generic_form`/`generic_step`/`generic_method_sig`); distinct `Self`
+  rebound (`rebind_ty` pub(crate)); record payloads in deferred arms; `mut`
+  payloads a clear error. Guard test
+  `generic_code_outside_comptime_bodies_is_typed_as_before`; nest-lsp
+  41/41. **Regression being fixed:** generic methods (own type params),
+  named/default args on `Vec.<T>` receivers inside bodies are now refused
+  (worked before). Unverified: out-of-order record payload `.V { k, n }`
+  (binds by position). Mono doesn't re-check leaving values' concrete type
+  vs generic form. Still: `v[i]`/`v.[m][i]` on opaque values.
 - **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
   - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
     `<const N: usize>`), functions first; structs/enums with 4e. Usable in
@@ -293,6 +308,13 @@ future option.
     supertraits, methods: name/receiver/param+return `TypeInfo`/has
     default, assoc types and consts, object-safe; no implementor list).
     Work on generic `T` and on `v.[m]` types (per copy).
+  - **Member types `T.[m]` (user, 2026-12-12, part of 4d.4d):** in type
+    position, the type of member `m` (a comptime `Member`) of `T`:
+    `Vec.<T.[m]>`, `let x: T.[m]`, `type_info.<T.[m]>()`,
+    `P.[type_info.<P>().member("x")]`. On a generic `T` it is the
+    `Ty::Deferred{base: T, member: m}` that `v.[m]` has (resolved per copy);
+    on a concrete type it folds to the field's type. A general
+    `typeof(expr)` is deferred (maybe later).
   - **Uniform rule (user, 2026-12-12), no special cases:** everything
     inside a type-dependent comptime body (`comptime if/match/for` kept for
     mono) is **checked per instantiation**. Values whose types involve
