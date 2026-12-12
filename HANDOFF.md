@@ -359,6 +359,9 @@ future option.
     It matters to the user, so don't design it out.
   - `ti :: type_info.<T>()` usable as a local constant (also in generics).
   - Needs `str ==` `#const`.
+- **Push point (user, 2026-12-12):** when 4d.4b is fully done (b.1–b.3),
+  merge `step-4d4` into main and push origin main (then bump zed `rev`);
+  then continue with the 4d.4a gaps.
 - **4d.4b.1 done** (be72e95, branch `step-4d4`): `<trait Tr>` on functions.
   `DefKind::TraitParam`, `GenericArg::Trait` in `Instantiation`, passed
   explicitly (`f.<Show, i32>(x)`, never inferred); a fn with a trait param
@@ -374,6 +377,24 @@ future option.
   `parser/fmt.rs` unchecked. `.nlib` notes: persist `DefKind::TraitParam`
   (`metadata.rs` ~512, next to `ConstParam`), `GenericArg::Trait`, bounds
   naming trait-param defs; FORMAT 31 → bump.
+- **4d.4b.2 done** (5511a46): `<trait Tr>` on structs/enums/impls. A trait
+  arg in a type's args is the trait's own `Ty::Nominal{def: trait, args: []}`
+  (identity, unification, impl matching, display, reflection names, layout,
+  mangling come free); inside an impl `Nominal{TraitParam}` solves like a
+  type param; every subst maps `Dyn{TraitParam}` (`trait_of_arg`). Methods of
+  `impl <trait Tr>` typed per copy; dyn method calls on a param trait work
+  (`PerCopy::method` on `Dyn` → `Dispatch::Virtual`). New: too many generic
+  args on a struct/enum is an error (was silently accepted). Gaps: `for d in
+  arr` over `[N]*dyn Tr` in a generic impl → "no method `into_iter`";
+  `Vec.<*dyn Tr>` and `Registry.<Show>.new()` untested; dyn calls only
+  reach the trait's own methods (no supertraits, no generic methods); no
+  trait-arg inference from struct literals. Pre-existing bug: `let m: E :=
+  .Some(&n)` with a `*dyn Show` payload casts the whole enum → segfault.
+  `.nlib` notes for 4d.4b.3: trait args in `Ty` serialize already; persist
+  `DefKind::TraitParam`, `GenericArg::Trait`, trait params in impl and type
+  generics (`decl.rs` `type_param_defs`/`func_generic_param_defs`), the
+  per-copy marking of `impl <trait Tr>` methods (now from AST in
+  `infer_file`). `parser/fmt.rs` handles neither trait nor const params.
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
