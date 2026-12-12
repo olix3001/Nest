@@ -283,10 +283,14 @@ equal :: func <T> (a: T, b: T) -> bool {
 
 In each copy, `v.[m]` works the way the member itself would:
 
-- operators: `v.[m] + 1`, `a.[m] == b.[m]`, `a.[m] < b.[m]`. On a struct member
-  they call its `Add`, `Eq` or `Ord` impl;
+- operators: `v.[m] + 1`, `-v.[m]`, `!v.[m]`, `a.[m] == b.[m]`,
+  `a.[m] < b.[m]`. On a struct member they call its `Add`, `Eq` or `Ord`
+  impl. The two sides may be members of two loops: `a.[m] * b.[n]`;
 - `cast.<i64>(v.[m])`;
-- methods of a trait: `v.[m].weight()`, for a trait some impl implements;
+- its own fields, as deep as they go: `v.[m].x`, `v.[m].pos.y`, and writing
+  them through a pointer: `p.[m].x = 0`;
+- its methods, its type's own or a trait's: `v.[m].len()`,
+  `p.[m].bump(3)`. A number literal passed to one takes the parameter's type;
 - passing it to a generic function, whose parameter type becomes the member's
   type: `describe(v.[m])` with `describe :: func <U> (x: U)` can ask
   `type_info.<U>()` about it;
@@ -304,5 +308,5 @@ function is used with, pointing at the line in the loop. A copy whose member is
 a `bool` cannot add `1` to it, a `str` member cannot be cast to a number, and a
 member without the trait a method or a generic needs is an error there. Use
 `comptime if` or `comptime match` on `m` to keep such lines out of the copies
-they do not fit. A member's own members (`v.[m].x`) and methods that do not
-come from a trait cannot be used inside such a loop.
+they do not fit. A member cannot be indexed (`v.[m][0]`) inside such a loop,
+and a method called on it cannot take generic arguments or be generic itself.

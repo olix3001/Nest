@@ -997,22 +997,34 @@ member type, once the instantiation is known:
 - a literal may take the member type; the member must then be a number;
 - `cast.<U>(v.[m])` requires the member to be a number, `bool`, `char` or
   pointer;
-- a method call `v.[m].name(…)` is a call of the method `name` of the one trait
-  that declares a method of that name (among the traits some impl implements;
-  several is an error — call it as `Trait.name(v.[m])`); the member must
-  implement that trait;
+- a field access `v.[m].x` (or `v.[m].0`) reads the field of that name of
+  the member, through any pointers, as `.name` does (§6.3); it has an opaque
+  type of its own until then, to which these rules apply in turn, and it may
+  be assigned to where the member could be;
+- a method call `v.[m].name(…)` is looked up on the member type as a method
+  call on it would be: an inherent method first, then the method `name` of the
+  one trait that declares it and that the member type implements (several is
+  an error — call it as `Trait.name(v.[m])`). The receiver is borrowed or
+  dereferenced to what the method's `self` takes, and each argument must have
+  its parameter's type or widen to it (§3.1); an untyped number literal takes
+  the parameter's type, which must then be a number of the literal's kind. The
+  result has an opaque type of its own. The method may not be generic beyond
+  its receiver, and the call may not give generic or named arguments;
+- an associated type of the member's impl of a trait (other than an
+  operator's `Output`) is an opaque type of its own, and the member must
+  implement the trait;
 - passed to a generic function, it instantiates the parameter it is passed for
   with the member type; the member must satisfy that parameter's bounds;
 - where another type `U` is expected — an operand beside a `U`, an assignment,
   an argument — or a `U` is given where the member type is expected, the
-  member type must be `U` or an integer type that widens to it (§3.1).
+  member type must be `U` or an integer type that widens to it (§3.1). Two
+  different opaque types meeting as operands (`a.[m] * b.[n]`, members of two
+  loops) are checked the same way, the right one against the left.
 
 A check that fails is a compile error reported at the expression, for the
 instantiation and member it fails for; a copy removed by a `comptime if` or
-`comptime match` is not checked. What needs the member type to type an
-expression is an error even in a copy where it would be valid: the member's
-own fields (`v.[m].x`), its methods that do not come from a trait, and
-associated types other than an operator's `Output`.
+`comptime match` is not checked. Indexing a member (`v.[m][i]`) is an error
+even in a copy where it would be valid.
 
 ### Typed member access: `v.[m]`
 

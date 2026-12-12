@@ -229,6 +229,9 @@ impl Lowerer<'_> {
         if let Some(c) = self.ast.meta::<crate::ir::DeferredCoerce>(node) {
             self.meta.set(id, c);
         }
+        if let Some(f) = self.ast.meta::<crate::ir::MemberField>(node) {
+            self.meta.set(id, f);
+        }
         Expr { id, kind }
     }
 
@@ -992,14 +995,19 @@ impl Lowerer<'_> {
                 // `Expr::Field` a named access does, so every later stage reads
                 // the offset off the struct's own definition (directives
                 // included) rather than re-deriving it positionally.
-                if let Some(def) = self.resolved_def(node) {
+                //
+                // A position of a member known only per copy is a field each
+                // copy resolves (see `ir::MemberField`).
+                let member = self.ast.meta::<crate::ir::MemberField>(node).is_some();
+                let def = self.resolved_def(node);
+                if def.is_some() || member {
                     return self.expr(
                         node,
                         ty,
                         ExprKind::Field {
                             base: Box::new(base),
                             name: Symbol::new(&index.to_string()),
-                            def: Some(def),
+                            def,
                         },
                     );
                 }
@@ -1313,6 +1321,9 @@ impl Lowerer<'_> {
         };
         if let Some(m) = self.ast.meta::<FuncCallMethod>(head) {
             return self.lower_func_call_method(node, head, m, args, ty);
+        }
+        if let Some(m) = self.ast.meta::<crate::ir::MemberCall>(head) {
+            return self.lower_member_call(node, head, m, args, ty);
         }
         if let Some(res) = self.ast.meta::<MethodRes>(head) {
             return self.lower_method_call(node, head, res, args, ty);
@@ -1714,6 +1725,41 @@ impl Lowerer<'_> {
             },
         );
         self.meta.set(call.id, crate::ir::SpreadArgs);
+        call
+    }
+
+    /// `v.[m].name(args)` on a member known only per copy: a call whose
+    /// callee is a placeholder and whose first argument is the receiver as
+    /// written. Each copy finds the method and adjusts the receiver and the
+    /// arguments to it (see [`crate::ir::MemberCall`]).
+    fn lower_member_call(
+        &mut self,
+        node: NodeId,
+        callee: NodeId,
+        m: crate::ir::MemberCall,
+        args: &[NodeId],
+        ty: Ty,
+    ) -> Expr {
+        let NodeKind::FieldAccess { base, .. } = self.ast.node(callee).kind.clone() else {
+            return self.expr(node, ty, ExprKind::Error);
+        };
+        let recv = self.lower_expr(base);
+        let slots: Vec<Option<NodeId>> = args.iter().copied().map(Some).collect();
+        let mut all = vec![recv];
+        all.extend(self.lower_args(None, &slots, node));
+        // Nothing to call yet, and not an error either: an empty tuple.
+        let placeholder = self.expr(callee, Ty::Void, ExprKind::Tuple { elems: Vec::new() });
+        let call = self.expr(
+            node,
+            ty,
+            ExprKind::Call {
+                callee: Box::new(placeholder),
+                args: all,
+                builtin: None,
+                dispatch: Dispatch::Static,
+            },
+        );
+        self.meta.set(call.id, m);
         call
     }
 

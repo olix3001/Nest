@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 28;
+pub const FORMAT: u32 = 29;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -976,6 +976,73 @@ main :: func () -> i32 {
         };
         assert!(has("sum_ints.<", &["x", "y"]), "{names:#?}");
         assert!(has("eq.<", &["x", "x", "ok", "ok", "y", "y"]), "{names:#?}");
+    }
+
+    /// What a library generic reaches from a member — a field of it, a method
+    /// of it — travels unresolved and is looked up here on the member's type,
+    /// a method this program declares included.
+    #[test]
+    fn a_library_member_loop_reaches_through_the_members_here() {
+        let refl = library(
+            "refl",
+            r#"{ type_info } :: import <core/reflect>
+
+@public bump_all :: func <T> (p: *mut T) -> i64 {
+    let mut t: i64 := 0
+    comptime for m in type_info.<T>().members {
+        p.[m].bump(3)
+        t = t + cast.<i64>(p.[m].x)
+    }
+    return t
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"r :: import <refl>
+
+V :: struct { x: i32 }
+impl V { bump :: func (self: *mut Self, by: i32) { self.x = self.x + by } }
+P :: struct { a: V, b: V }
+
+main :: func () -> i32 {
+    let mut p := P { a: V { x: 1 }, b: V { x: 2 } }
+    return cast.<i32>(r.bump_all(&mut p))
+}
+"#,
+            &[core(), &refl],
+        );
+        clean(&session, file);
+        struct Calls<'a>(&'a crate::sema::def::DefTable, &'a mut Vec<String>);
+        impl crate::ir::Visitor for Calls<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Field { name, .. } = &e.kind {
+                    self.1.push(name.to_string());
+                }
+                if let crate::ir::ExprKind::Call { callee, .. } = &e.kind
+                    && let crate::ir::ExprKind::Global(d) = &callee.kind
+                {
+                    self.1.push(format!("{}()", self.0.get(*d).name));
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("bump_all") {
+                crate::ir::Visitor::visit_function(&mut Calls(&session.defs, &mut seen), f);
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "bump()", "a", "add()", "x", "a", "bump()", "b", "add()", "x", "b"
+            ],
+            "{seen:#?}"
+        );
     }
 
     fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {

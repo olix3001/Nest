@@ -187,6 +187,24 @@ pub struct MemberPick {
     pub param: DefId,
 }
 
+/// Marks an [`ExprKind::Field`] whose base is reached from a `v.[m]` whose
+/// member is known only per copy (its type a [`Ty::MemberOf`]): `v.[m].x`.
+/// Each copy resolves it on the concrete type — through any pointers, to a
+/// named field or a tuple position — or reports that the type has no such
+/// field (see [`mono`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MemberField;
+
+/// Marks an [`ExprKind::Call`] of a method on a `v.[m]` whose member is known
+/// only per copy: `v.[m].len()`. The callee is a placeholder and `args[0]` the
+/// receiver as written; each copy looks `name` up on the concrete type, the
+/// way a method call on it would — an inherent method first, then a trait's —
+/// and adjusts the receiver and the arguments to it (see [`mono`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MemberCall {
+    pub name: Symbol,
+}
+
 /// Bounds inference assumed for a [`Ty::MemberOf`] — the type of a `v.[m]`
 /// whose member is known only per copy — and that each copy checks once the
 /// member's type is substituted: `f(v.[m])` for `f :: func <U: Show>` needs

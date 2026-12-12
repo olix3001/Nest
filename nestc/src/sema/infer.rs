@@ -1336,9 +1336,10 @@ fn rigid_self_in(ty: &Ty, trait_def: DefId, params: &[Ty]) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(go).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(go(inner))),
-        Ty::MemberOf { base, param } => Ty::MemberOf {
+        Ty::MemberOf { base, param, path } => Ty::MemberOf {
             base: Box::new(go(base)),
             param: *param,
+            path: path.clone(),
         },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,
@@ -2104,6 +2105,9 @@ impl Inferer<'_> {
                 let bty = self.infer_expr(base);
                 let bty = self.pin_str(&bty);
                 let bty = self.settle(&bty);
+                if let Some(t) = self.member_field(node, &bty, name.as_str()) {
+                    return t;
+                }
                 if let Some(ft) = self.field_ty_at(Some(node), &bty, name.as_str()) {
                     return ft;
                 }
@@ -2128,6 +2132,9 @@ impl Inferer<'_> {
             }
             NodeKind::TupleIndex { base, index } => {
                 let bty = self.infer_expr(base);
+                if let Some(t) = self.member_field(node, &bty, &index.to_string()) {
+                    return t;
+                }
                 if let Ty::Tuple(elems) = self.autoderef(&bty) {
                     if let Some(t) = elems.get(index as usize) {
                         return t.clone();
@@ -2738,7 +2745,84 @@ impl Inferer<'_> {
         Ty::MemberOf {
             base: Box::new(head),
             param,
+            path: Vec::new(),
         }
+    }
+
+    /// The receiver `recv` with one more step from a `v.[m]` whose member is
+    /// known only per copy, or `None` when `recv` is not reached from one.
+    ///
+    /// What the step yields is not known until then either: it is the same
+    /// opaque [`Ty::MemberOf`], one step longer, and each copy resolves the
+    /// step on the concrete type (see `ir::mono`).
+    fn member_step(&self, recv: &Ty, step: super::ty::MemberStep) -> Option<Ty> {
+        let recv = self.cx.resolve(recv);
+        let Ty::MemberOf {
+            base,
+            param,
+            mut path,
+        } = self.autoderef(&recv)
+        else {
+            return None;
+        };
+        path.push(step);
+        Some(Ty::MemberOf { base, param, path })
+    }
+
+    /// `v.[m].x` (or `v.[m].0`) where the member is known only per copy: the
+    /// field is looked up in each copy, on the member's concrete type, and
+    /// typed as an opaque step from the member until then.
+    fn member_field(&mut self, node: NodeId, recv: &Ty, name: &str) -> Option<Ty> {
+        let ty = self.member_step(recv, super::ty::MemberStep::Field(Symbol::new(name)))?;
+        self.ast.set_meta(node, crate::ir::MemberField);
+        Some(ty)
+    }
+
+    /// `v.[m].name(args)` where the member is known only per copy: which method
+    /// it calls — an inherent one, or a trait's — is looked up in each copy on
+    /// the member's concrete type, and what it returns is an opaque step from
+    /// the member until then. The arguments are typed on their own; each copy
+    /// checks them against the method it found.
+    fn member_call(
+        &mut self,
+        callee: NodeId,
+        recv: &Ty,
+        name: &Symbol,
+        args: &[NodeId],
+        targs: &[NodeId],
+    ) -> Option<Ty> {
+        let ty = self.member_step(recv, super::ty::MemberStep::Method(name.clone()))?;
+        if !targs.is_empty() {
+            self.report(
+                callee,
+                format!(
+                    "`{name}` is looked up on each copy's member, so it cannot take generic \
+                     arguments here"
+                ),
+            );
+        }
+        self.reject_named_args(args, "a method on a member is looked up in each copy");
+        for (index, &a) in args.iter().enumerate() {
+            let aty = self.infer_expr(a);
+            // An untyped number stays one until each copy knows the
+            // parameter it is passed to: it is typed as that parameter, the
+            // way a literal meeting a `v.[m]` in an operator is typed as it.
+            if matches!(
+                self.cx.var_kind(&aty),
+                Some(TyVarKind::Int | TyVarKind::Float)
+            ) && let Some(param) = self.member_step(
+                recv,
+                super::ty::MemberStep::Param {
+                    method: name.clone(),
+                    index,
+                },
+            ) {
+                let _ = self.cx.unify(&aty, &param);
+            }
+        }
+        self.ast
+            .set_meta(callee, crate::ir::MemberCall { name: name.clone() });
+        Some(ty)
     }
 
     /// Type an assignment's place, routing `a[i]` through `IndexMut` instead of
@@ -2893,6 +2977,9 @@ impl Inferer<'_> {
         let (node, from, to) = match (member(&l), member(&r)) {
             (true, false) if known(&r) => (lhs, l, r),
             (false, true) if known(&l) => (rhs, r, l),
+            // Two members, of two loops or two bases: the right one converts
+            // to the left one's type, which each copy checks.
+            (true, true) if l != r && !l.mentions_var() && !r.mentions_var() => (rhs, r, l),
             _ => return (lty, rty),
         };
         self.try_member_coerce(node, &from, &to);
@@ -3244,10 +3331,11 @@ impl Inferer<'_> {
             Obligation::Projection {
                 self_ty,
                 trait_def,
+                args,
                 assoc,
                 out,
                 origin,
-                ..
+                method,
             } => {
                 let head = self.cx.shallow(self_ty);
                 if !matches!(head, Ty::MemberOf { .. }) {
@@ -3260,15 +3348,41 @@ impl Inferer<'_> {
                     let _ = self.cx.unify(out, &head);
                     return Some(Outcome::Solved);
                 }
-                let msg = format!(
-                    "`{}` of `{}` is not known until each copy of the `comptime for` names \
-                     its member",
-                    assoc,
-                    head.display(self.defs)
-                );
-                self.report(*origin, msg);
-                let _ = self.cx.unify(out, &Ty::Error);
-                Some(Outcome::Failed)
+                // Indexing, the one other projection that calls a method of
+                // the impl it selects, has no per-copy lowering yet.
+                if method.is_some() {
+                    let msg = format!(
+                        "`{}` cannot be indexed yet: its type is known only in each copy                          of the `comptime for`",
+                        head.display(self.defs)
+                    );
+                    self.report(*origin, msg);
+                    let _ = self.cx.unify(out, &Ty::Error);
+                    return Some(Outcome::Failed);
+                }
+                // Any other associated type is one more step from the member,
+                // resolved in each copy through the impl it names there; the
+                // impl itself is a bound each copy checks.
+                let Some(projected) = self.member_step(
+                    &head,
+                    super::ty::MemberStep::Assoc {
+                        trait_def: *trait_def,
+                        name: assoc.clone(),
+                    },
+                ) else {
+                    return None;
+                };
+                let _ = self.cx.unify(out, &projected);
+                let mut bounds = self
+                    .ast
+                    .meta::<crate::ir::DeferredBounds>(*origin)
+                    .unwrap_or_default();
+                bounds.0.push(crate::ir::DeferredBound {
+                    self_ty: head,
+                    trait_def: *trait_def,
+                    args: args.iter().map(|a| self.cx.resolve(a)).collect(),
+                });
+                self.ast.set_meta(*origin, bounds);
+                Some(Outcome::Solved)
             }
             _ => None,
         }
@@ -4902,25 +5016,10 @@ impl Inferer<'_> {
                     };
                     return self.infer_method_call(callee, &recv, m, d, args, &targs);
                 }
-                // A method on a `v.[m]` whose member is known only per copy: a
-                // trait's method, called through the impl each copy selects.
-                if let Some(found) = self.member_method_def(&recv, name.as_str()) {
-                    let Some((trait_def, m)) = found else {
-                        self.report(
-                            callee,
-                            format!(
-                                "several traits have a method `{name}`: call it as \
-                                 `Trait.{name}(v.[m])`"
-                            ),
-                        );
-                        self.infer_args_only(args);
-                        return Ty::Error;
-                    };
-                    let d = MethodDispatch::Generic {
-                        trait_def,
-                        args: Vec::new(),
-                    };
-                    return self.infer_method_call(callee, &recv, m, d, args, &targs);
+                // A method on a `v.[m]` whose member is known only per copy,
+                // looked up in each copy on the member's concrete type.
+                if let Some(ty) = self.member_call(callee, &recv, &name, args, &targs) {
+                    return ty;
                 }
                 // A method on a trait object resolves in the trait itself; which
                 // impl runs is a vtable lookup a later stage performs.
@@ -6123,36 +6222,6 @@ impl Inferer<'_> {
         best.map(|(_, i, m)| (i, m))
     }
 
-    /// Resolve `name` on a `v.[m]` whose member is known only per copy
-    /// ([`Ty::MemberOf`], or a pointer to one): the trait declaring a method of
-    /// that name — among the traits some impl implements — and the method's
-    /// declaration. `None` when the receiver is not one; `Some(None)` when
-    /// several traits declare the name.
-    fn member_method_def(&self, recv: &Ty, name: &str) -> Option<Option<(DefId, DefId)>> {
-        if !matches!(self.autoderef(recv), Ty::MemberOf { .. }) {
-            return None;
-        }
-        let name = Symbol::new(name);
-        let mut found: Vec<(DefId, DefId)> = Vec::new();
-        for imp in &self.impls.impls {
-            let Some(t) = imp.trait_def else { continue };
-            let t = self.defs.resolve_alias(t);
-            if found.iter().any(|(f, _)| *f == t) {
-                continue;
-            }
-            if let Some(&m) = self.defs.get(t).ns.members.get(&name)
-                && self.defs.get(m).kind == DefKind::Func
-            {
-                found.push((t, m));
-            }
-        }
-        match found.as_slice() {
-            [] => None,
-            [one] => Some(Some(*one)),
-            _ => Some(None),
-        }
-    }
-
     /// Resolve `name` through the trait bounds of a generic type parameter
     /// receiver (`<I: Summing>` → `it.total()` is `Summing.total`).
     fn bound_method_def(&mut self, recv: &Ty, name: &str) -> Option<(DefId, Vec<Ty>)> {
@@ -7286,9 +7355,10 @@ impl Inferer<'_> {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.subst_type_params(inner, map))),
-            Ty::MemberOf { base, param } => Ty::MemberOf {
+            Ty::MemberOf { base, param, path } => Ty::MemberOf {
                 base: Box::new(self.subst_type_params(base, map)),
                 param: *param,
+                path: path.clone(),
             },
             Ty::Func { params, ret, c } => Ty::Func {
                 c: *c,
@@ -10716,9 +10786,10 @@ fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| rebind_ty(e, from, to)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(rebind_ty(inner, from, to))),
-        Ty::MemberOf { base, param } => Ty::MemberOf {
+        Ty::MemberOf { base, param, path } => Ty::MemberOf {
             base: Box::new(rebind_ty(base, from, to)),
             param: *param,
+            path: path.clone(),
         },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,

@@ -1560,6 +1560,88 @@ fn comptime_member_loops_read_each_member() {
     );
 }
 
+/// What a copy reaches from its member is the concrete member's too: fields
+/// (nested, and written through a pointer), inherent methods (borrowing the
+/// receiver, taking a literal as their parameter's type, and `core`'s
+/// intrinsic `.len()`), unary operators, and two members of two loops in one
+/// operator.
+#[test]
+fn comptime_member_loops_reach_through_each_member() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // fields(p): a 1 + 5 + 2 = 8, b 10 + 6 + 20 = 36: 44. writes: a.x 5,
+    // b.x 14, both w.y 2. fields(p): a 5 + 2 + 10 = 17, b 14 + 2 + 28 = 44:
+    // 61. unary: -7 + ~250u8 (5) + 100 = 98. dot: 2 * 4 + 3 * 5 = 23.
+    // lens: 3 + 2 = 5. 44 + 61 + 98 + 23 + 5 - 205 = 26.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         W :: struct { y: i64 }
+         V :: struct { x: i32, w: W }
+         impl V {
+          twice :: func (self: *Self) -> i32 { return self.x * 2 }
+          bump :: func (self: *mut Self, by: i32) { self.x = self.x + by }
+         }
+         P :: struct { a: V, b: V }
+         N :: struct { i: i32, k: u8, ok: bool }
+         A :: struct { x: i32, y: i32 }
+         B :: struct(i32, i32)
+         fields :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            t = t + cast.<i64>(v.[m].x) + v.[m].w.y + cast.<i64>(v.[m].twice())
+          }
+          return t
+         }
+         writes :: func <T> (p: *mut T) {
+          comptime for m in type_info.<T>().members {
+            p.[m].x = p.[m].x + 1
+            p.[m].w.y = 2
+            p.[m].bump(3)
+          }
+         }
+         unary :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime match m.kind {
+              .Int => { t = t + cast.<i64>(-v.[m]) },
+              .Uint => { t = t + cast.<i64>(~v.[m]) },
+              .Bool => { if !v.[m] { t = t + 100 } },
+              _ => {},
+            }
+          }
+          return t
+         }
+         L :: struct { xs: [3]i32, ys: []i32 }
+         lens :: func <T> (v: T) -> usize {
+          let mut t: usize := 0
+          comptime for m in type_info.<T>().members { t = t + v.[m].len() }
+          return t
+         }
+         dot :: func <T, U> (a: T, b: U) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime for n in type_info.<U>().members {
+              comptime if m.index == n.index { t = t + cast.<i64>(a.[m] * b.[n]) }
+            }
+          }
+          return t
+         }
+         main :: func () -> i32 {
+          let mut p := P { a: V { x: 1, w: W { y: 5 } }, b: V { x: 10, w: W { y: 6 } } }
+          let f0 := fields(p)
+          writes(&mut p)
+          let f1 := fields(p)
+          let u := unary(N { i: 7, k: 250, ok: false })
+          let d := dot(A { x: 2, y: 3 }, B(4, 5))
+          let l := lens(L { xs: [_]i32 { 1, 2, 3 }, ys: [_]i32 { 4, 5 }[..] })
+          return cast.<i32>(f0 + f1 + u + d + cast.<i64>(l) - 205)
+         }
+",
+        26,
+    );
+}
+
 /// **However many codegen units, one object.**
 ///
 /// A unit is a unit of work (§11) — four of them is how four cores compile a

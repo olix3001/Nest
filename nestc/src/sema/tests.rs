@@ -973,12 +973,21 @@ casts :: func <T> (v: T) -> i64 {
   comptime for m in type_info.<T>().members { t = t + cast.<i64>(v.[m]) }
   return t
 }
+W :: struct { x: i32 }
+impl W { by :: func (self: Self, w: W) -> i32 { return self.x + w.x } }
+M :: struct { w: W }
+reach :: func <T> (v: T) -> i32 {
+  let mut t: i32 := 0
+  comptime for m in type_info.<T>().members { t = t + v.[m].y + v.[m].by(1) }
+  return t
+}
 run :: func () {
   let n := N { s: \"a\", b: true, x: 1 }
   let _ := total(n)
   let _ := weights(n)
   let _ := less(n, n)
   let _ := casts(n)
+  let _ := reach(M { w: W { x: 1 } })
 }
 ";
     let s = analyze1(src);
@@ -991,8 +1000,12 @@ run :: func () {
         d.contains("does not implement `Weigh`, which this call needs of the member"),
         "{d}"
     );
+    assert!(d.contains("str` has no method `weight`"), "{d}");
+    // A step from the member is looked up on its type in each copy, and a
+    // literal passed to a method becomes its parameter's type there.
+    assert!(d.contains("`W` has no field `y`"), "{d}");
     assert!(
-        d.contains("does not implement `Weigh`, which this call on the member needs"),
+        d.contains("argument 1 of `by` is a `W`, which a number literal cannot be"),
         "{d}"
     );
     assert!(
@@ -1005,12 +1018,12 @@ run :: func () {
 }
 
 #[test]
-fn a_member_selected_per_copy_is_opaque_until_then() {
-    // What the member's own members or associated types are is not known
-    // while the body is typed once.
+fn a_member_selection_is_refused_where_it_cannot_work() {
+    // A member is selected by a member loop's variable; any other index is
+    // not a member. Indexing a member has no per-copy lowering yet.
     let src = "{ type_info } :: import <core/reflect>
 f :: func <T> (v: T) {
-  comptime for m in type_info.<T>().members { let x := v.[m].field }
+  comptime for m in type_info.<T>().members { let x := v.[m][0] }
 }
 g :: func <T> (v: T) {
   comptime for i in 0..<type_info.<T>().size { let x := v.[i] }
@@ -1018,8 +1031,8 @@ g :: func <T> (v: T) {
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("<member `m` of T>"), "{d}");
     assert!(d.contains("`v.[m]` selects a member"), "{d}");
+    assert!(d.contains("`<member `m` of T>` cannot be indexed yet"), "{d}");
 }
 
 #[test]
@@ -11948,4 +11961,28 @@ fn a_static_in_a_namespace_builds_a_struct_beside_it() {
          }\n\
          main :: func () { }\n",
     );
+}
+
+/// An associated type reached from a member — what a generic it is passed to
+/// returns — is the one its type's impl names in each copy.
+#[test]
+fn an_associated_type_of_a_member_is_resolved_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+Tr :: trait { Out :: type
+  get :: func (self: Self) -> Self.Out }
+impl Tr for i32 { Out :: i64
+  get :: func (self: Self) -> i64 { return cast.<i64>(self) } }
+impl Tr for bool { Out :: i64
+  get :: func (self: Self) -> i64 { return 7 } }
+via :: func <U: Tr> (x: U) -> U.Out { return x.get() }
+sum :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + via(v.[m]) }
+  return t
+}
+P :: struct { a: i32, b: bool }
+main :: func () -> i32 { return cast.<i32>(sum(P { a: 1, b: true })) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
 }

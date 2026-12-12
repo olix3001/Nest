@@ -331,6 +331,21 @@ impl Const {
     }
 }
 
+/// One step from a member selected per copy to a type reached from it (see
+/// [`Ty::MemberOf`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum MemberStep {
+    /// The field `name` (or tuple position) of the value.
+    Field(Symbol),
+    /// What the value's method `name` returns.
+    Method(Symbol),
+    /// The type of argument `index` (the receiver not counted) of the value's
+    /// method `method`: what an untyped literal passed to it becomes.
+    Param { method: Symbol, index: usize },
+    /// The associated type `name` of the value's impl of `trait_def`.
+    Assoc { trait_def: DefId, name: Symbol },
+}
+
 /// A type. Cheap to clone; nested types are boxed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Ty {
@@ -475,9 +490,14 @@ pub enum Ty {
     /// hold and checked in each copy, once monomorphization has substituted
     /// the concrete member type (see `ir::mono`). Nothing past that point sees
     /// one.
+    ///
+    /// `path` is what the body reached from the member, each step known only
+    /// per copy too: `v.[m].x` is the field `x` of it, `v.[m].len()` what its
+    /// method `len` returns. Empty for the member itself.
     MemberOf {
         base: Box<Ty>,
         param: DefId,
+        path: Vec<MemberStep>,
     },
     /// A type that could not be determined; a diagnostic was already reported.
     /// Unifies with anything so one error does not cascade.
@@ -697,11 +717,25 @@ impl Ty {
             Ty::Void => "void".into(),
             Ty::Never => "never".into(),
             Ty::Opaque => "opaque".into(),
-            Ty::MemberOf { base, param } => format!(
-                "<member `{}` of {}>",
-                defs.get(*param).name,
-                base.display_with(defs, pinned)
-            ),
+            Ty::MemberOf { base, param, path } => {
+                let mut out = format!(
+                    "<member `{}` of {}>",
+                    defs.get(*param).name,
+                    base.display_with(defs, pinned)
+                );
+                for step in path {
+                    match step {
+                        MemberStep::Field(name) | MemberStep::Assoc { name, .. } => {
+                            out.push_str(&format!(".{name}"))
+                        }
+                        MemberStep::Method(name) => out.push_str(&format!(".{name}()")),
+                        MemberStep::Param { method, index } => {
+                            out.push_str(&format!(".{method}(#{index})"))
+                        }
+                    }
+                }
+                out
+            }
             // The pointer-sized integers print by their bare name. They are
             // `distinct` declarations in `core` like any other nominal (§3.1),
             // but they stand exactly where a primitive used to: every program
@@ -1125,9 +1159,10 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.name_literals(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.name_literals(&inner))),
-            Ty::MemberOf { base, param } => Ty::MemberOf {
+            Ty::MemberOf { base, param, path } => Ty::MemberOf {
                 base: Box::new(self.name_literals(&base)),
                 param,
+                path,
             },
             Ty::Dyn { def, assoc } => Ty::Dyn {
                 def,
@@ -1392,9 +1427,10 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.resolve(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.resolve(&inner))),
-            Ty::MemberOf { base, param } => Ty::MemberOf {
+            Ty::MemberOf { base, param, path } => Ty::MemberOf {
                 base: Box::new(self.resolve(&base)),
                 param,
+                path,
             },
             Ty::Dyn { def, assoc } => Ty::Dyn {
                 def,
@@ -1636,9 +1672,18 @@ impl InferCtxt {
                 Ok(())
             }
             (Ty::Spread(x), Ty::Spread(y)) => self.unify(x, y),
-            (Ty::MemberOf { base: x, param: p }, Ty::MemberOf { base: y, param: q }) if p == q => {
-                self.unify(x, y)
-            }
+            (
+                Ty::MemberOf {
+                    base: x,
+                    param: p,
+                    path: xs,
+                },
+                Ty::MemberOf {
+                    base: y,
+                    param: q,
+                    path: ys,
+                },
+            ) if p == q && xs == ys => self.unify(x, y),
             // Both sides are sorted by name, so equal field *sets* line up
             // position by position and a single zip decides it.
             (Ty::Struct(xs), Ty::Struct(ys))
@@ -1849,9 +1894,10 @@ impl InferCtxt {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.finalize(&inner, on_ambiguous))),
-            Ty::MemberOf { base, param } => Ty::MemberOf {
+            Ty::MemberOf { base, param, path } => Ty::MemberOf {
                 base: Box::new(self.finalize(&base, on_ambiguous)),
                 param,
+                path,
             },
             Ty::Struct(fields) => Ty::Struct(
                 fields

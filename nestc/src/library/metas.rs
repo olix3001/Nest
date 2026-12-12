@@ -17,7 +17,7 @@ use crate::common::source::FileSpan;
 use crate::ir::const_eval::ConstValue;
 use crate::ir::{
     Boxed, ComptimeBranch, ComptimeLoop, DefaultValue, DeferredBounds, DeferredCoerce,
-    ImplicitCast, MemberPick, SpreadArgs,
+    ImplicitCast, MemberCall, MemberField, MemberPick, SpreadArgs,
 };
 use crate::sema::def::Directive;
 use crate::sema::infer::{
@@ -93,6 +93,8 @@ persisted! {
     ComptimeBranch(ComptimeBranch),
     ComptimeLoop(ComptimeLoop),
     MemberPick(MemberPick),
+    MemberField(MemberField),
+    MemberCall(MemberCall),
     DeferredBounds(DeferredBounds),
     DeferredCoerce(DeferredCoerce),
     Generics(Generics),

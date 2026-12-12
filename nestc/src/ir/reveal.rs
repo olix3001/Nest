@@ -168,9 +168,10 @@ fn map(ty: &Ty, f: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| map(e, f)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(map(inner, f))),
-        Ty::MemberOf { base, param } => Ty::MemberOf {
+        Ty::MemberOf { base, param, path } => Ty::MemberOf {
             base: Box::new(map(base, f)),
             param: *param,
+            path: path.clone(),
         },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,

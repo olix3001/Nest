@@ -65,13 +65,14 @@ use crate::parser::ast::Lit;
 use crate::sema::def::{DefId, DefKind, DefTable};
 use crate::sema::impls::ImplTable;
 use crate::sema::infer::{GenericArg, Generics, ImplTarget, Instantiation, RangeReported};
-use crate::sema::ty::{Const, ConstArg, FloatWidth, Ty};
+use crate::sema::ty::{Const, ConstArg, FloatWidth, MemberStep, Ty};
 
 use super::const_eval::ConstValue;
 use super::{
     Arm, Binding, Block, ComptimeBranch, ComptimeLoop, DeferredBounds, Dispatch, Expr, ExprKind,
-    Function, ImplicitCast, IrId, Linked, MemberPick, Meta, Pattern, PatternKind, VisitorMut,
-    walk_block_mut, walk_expr_mut, walk_function_mut, walk_pattern_mut, walk_stmt_mut,
+    Function, ImplicitCast, IrId, Linked, MemberCall, MemberField, MemberPick, Meta, Pattern,
+    PatternKind, VisitorMut, walk_block_mut, walk_expr_mut, walk_function_mut, walk_pattern_mut,
+    walk_stmt_mut,
 };
 
 /// What one [`Function`] in the monomorphized program *is*: an instantiation of
@@ -705,17 +706,42 @@ impl Mono<'_> {
     /// every other constant: `size_of.<T>()` reads the layout of what `T` became
     /// and a `#const` call runs.
     fn decide_comptime(&mut self, linked: &Linked, func: &mut Function) {
-        let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
-        let mut decider = Decider {
-            meta: self.meta,
-            defs: self.defs,
-            linked,
-            layouts: &layouts,
-            eval: super::const_eval::ConstEval::new(self.defs, self.meta, linked, &layouts),
-            out: &mut self.out,
-            per_copy: &mut self.per_copy,
-        };
-        decider.visit_function(func);
+        // The instantiation a diagnostic about one of its copies names.
+        self.current = self
+            .meta
+            .get::<Instance>(func.id)
+            .filter(|i| !i.args.is_empty())
+            .map(|i| i.name.to_string());
+        // The decider looks methods and impls up through `self` while it
+        // reports into these, so they are lent to it apart.
+        let mut out = std::mem::take(&mut self.out);
+        let mut per_copy = std::mem::take(&mut self.per_copy);
+        {
+            let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
+            let mut decider = Decider {
+                meta: self.meta,
+                defs: self.defs,
+                linked,
+                layouts: &layouts,
+                eval: super::const_eval::ConstEval::new(self.defs, self.meta, linked, &layouts),
+                out: &mut out,
+                per_copy: &mut per_copy,
+                lookup: &*self,
+                current: self.current.clone(),
+                fixes: false,
+            };
+            decider.visit_function(func);
+            // Only now, with every `comptime if`/`match` decided, so a copy's
+            // dead branch is not held to what its member does not have.
+            if decider.fixes {
+                let mut fixer = Fixer {
+                    decider: &mut decider,
+                };
+                fixer.visit_function(func);
+            }
+        }
+        self.out = out;
+        self.per_copy = per_copy;
     }
 
     // ===< Walking a concrete function >===
@@ -1130,7 +1156,7 @@ impl Mono<'_> {
     /// declaration and the impl's list the same ones, so they line up by
     /// position), the impl's from the match.
     fn select(
-        &mut self,
+        &self,
         linked: &Linked,
         trait_def: DefId,
         method: DefId,
@@ -2174,7 +2200,7 @@ pub(crate) struct Subst {
     /// What each `v.[m]` type means in one copy of a `comptime for` over
     /// members: the loop variable, the concrete type whose member it selects,
     /// and that member's type (see [`Ty::MemberOf`]).
-    pub(crate) members: Vec<(DefId, Ty, Ty)>,
+    pub(crate) members: Vec<(DefId, Ty, Vec<MemberStep>, Ty)>,
 }
 
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
@@ -2214,17 +2240,18 @@ pub(crate) fn subst_ty(subst: &Subst, ty: &Ty) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| subst_ty(subst, e)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(subst_ty(subst, inner))),
-        Ty::MemberOf { base, param } => {
+        Ty::MemberOf { base, param, path } => {
             let base = subst_ty(subst, base);
             match subst
                 .members
                 .iter()
-                .find(|(p, b, _)| p == param && *b == base)
+                .find(|(p, b, s, _)| p == param && *b == base && s == path)
             {
-                Some((_, _, member)) => member.clone(),
+                Some((_, _, _, member)) => member.clone(),
                 None => Ty::MemberOf {
                     base: Box::new(base),
                     param: *param,
+                    path: path.clone(),
                 },
             }
         }
@@ -2377,6 +2404,175 @@ struct Decider<'a, 'b> {
     eval: super::const_eval::ConstEval<'b>,
     out: &'a mut Vec<Diagnostic>,
     per_copy: &'a mut HashSet<IrId>,
+    /// Methods and associated types of a copy's concrete member types.
+    lookup: &'b dyn PerCopy,
+    /// The instantiation being decided, which a diagnostic names.
+    current: Option<String>,
+    /// Whether a copy reached through its member (see [`Fixer`]).
+    fixes: bool,
+}
+
+/// What a copy of a `comptime for` over members asks about the concrete type
+/// of a step from its member: a method of it, an associated type of it (see
+/// [`Ty::MemberOf`]).
+trait PerCopy {
+    fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String>;
+    fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty>;
+    /// Whether `ty` is a number (an integer when `int_only`), or a `distinct`
+    /// over one.
+    fn numeric(&self, linked: &Linked, ty: &Ty, int_only: bool) -> bool;
+}
+
+/// A method a copy found on its member's concrete type (see [`PerCopy`]).
+struct FoundMethod {
+    /// The function called: an inherent method, or the trait's declaration
+    /// when `trait_def` says it is reached through an impl.
+    target: DefId,
+    /// The trait whose impl supplies it, when it is a trait's method.
+    trait_def: Option<DefId>,
+    /// An inherent method's generic arguments (its impl's).
+    args: Vec<GenericArg>,
+    /// Its signature at this receiver.
+    sig: Ty,
+    /// The intrinsic it is, for an `#intrinsic` method (`[]T.len`): there
+    /// is no function to call, and the call lowers to the intrinsic.
+    intrinsic: Option<Symbol>,
+}
+
+impl PerCopy for Mono<'_> {
+    /// `name` on a value of type `recv` (through any pointers), the way a
+    /// method call finds it: an inherent method first, then the method of the
+    /// one trait that declares it and that the type implements.
+    fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String> {
+        let ty = strip_ptrs(recv);
+        let shown = ty.display(self.defs);
+        let generic = || {
+            format!(
+                "`{shown}.{name}` is generic over more than its receiver, which a method \
+                 on a member cannot be yet"
+            )
+        };
+        for (i, imp) in self.impls.impls.iter().enumerate() {
+            if imp.trait_def.is_some() {
+                continue;
+            }
+            let Some(&m) = imp.members.get(name) else {
+                continue;
+            };
+            let Some(target) = self.targets.get(i) else {
+                continue;
+            };
+            let mut bindings = Subst::default();
+            if self.defs.get(m).kind != DefKind::Func
+                || !match_ty(&imp.generics, &target.self_ty, &ty, &mut bindings)
+            {
+                continue;
+            }
+            if self.own_count(linked, m) > 0 {
+                return Err(generic());
+            }
+            let intrinsic = self.defs.get(m).intrinsic_tag();
+            // An intrinsic has no body, so no function to read the type off:
+            // its declaration has it.
+            let declared = match linked.get(m).and_then(|f| self.meta.ty(f.id)) {
+                Some(t) => t,
+                None => match self.decls.get(&m) {
+                    Some(crate::sema::decl::Decl::Func(f)) if intrinsic.is_some() => match &f.sig {
+                        Some(t) => t.clone(),
+                        None => continue,
+                    },
+                    _ => continue,
+                },
+            };
+            return Ok(FoundMethod {
+                target: m,
+                trait_def: None,
+                args: if intrinsic.is_some() {
+                    Vec::new()
+                } else {
+                    self.inherited_args(linked, m, &bindings)
+                },
+                sig: subst_ty(&bindings, &declared),
+                intrinsic,
+            });
+        }
+        let mut found: Vec<(DefId, DefId)> = Vec::new();
+        let mut seen: Vec<DefId> = Vec::new();
+        for imp in &self.impls.impls {
+            let Some(t) = imp.trait_def else { continue };
+            let t = self.defs.resolve_alias(t);
+            if seen.contains(&t) {
+                continue;
+            }
+            seen.push(t);
+            let Some(&decl) = self.defs.get(t).ns.members.get(name) else {
+                continue;
+            };
+            if self.defs.get(decl).kind == DefKind::Func
+                && self.match_impl(linked, t, &ty, &[]).is_some()
+            {
+                found.push((t, decl));
+            }
+        }
+        let (t, decl) = match found.as_slice() {
+            [] => return Err(format!("`{shown}` has no method `{name}`")),
+            [one] => *one,
+            _ => {
+                return Err(format!(
+                    "`{shown}` has a method `{name}` from several traits: call it as \
+                     `Trait.{name}(v)`"
+                ));
+            }
+        };
+        let Some((target, targs)) = self.select(linked, t, decl, &ty, &[], &[]) else {
+            return Err(format!("`{shown}` has no method `{name}`"));
+        };
+        if self.own_count(linked, target) > 0 {
+            return Err(generic());
+        }
+        let Some(declared) = linked.get(target).and_then(|f| self.meta.ty(f.id)) else {
+            return Err(format!("`{shown}` has no method `{name}`"));
+        };
+        let mut subst = Subst::default();
+        for (p, a) in self.generics_of(linked, target).iter().zip(&targs) {
+            match a {
+                GenericArg::Ty(x) => {
+                    subst.tys.insert(*p, x.clone());
+                }
+                GenericArg::Const(k) => {
+                    subst.consts.insert(*p, k.clone());
+                }
+            }
+        }
+        // A default body is written against the trait's own `Self`.
+        if self.default_body_of(target).is_some() {
+            subst.tys.insert(t, ty.clone());
+        }
+        Ok(FoundMethod {
+            target: decl,
+            trait_def: Some(t),
+            args: Vec::new(),
+            sig: subst_ty(&subst, &declared),
+            intrinsic: None,
+        })
+    }
+
+    fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty> {
+        self.project(linked, base, trait_def, name)
+    }
+
+    fn numeric(&self, linked: &Linked, ty: &Ty, int_only: bool) -> bool {
+        self.is_numeric(linked, ty, int_only)
+    }
+}
+
+/// `ty` with every pointer it is behind taken off: what a field access or a
+/// method call on it reaches through auto-deref.
+fn strip_ptrs(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Ptr { inner, .. } => strip_ptrs(inner),
+        _ => ty.clone(),
+    }
 }
 
 impl Decider<'_, '_> {
@@ -2515,9 +2711,17 @@ impl Decider<'_, '_> {
             // A member is selected by its name, which the description holds.
             let name = member_name(&value).unwrap_or_else(|| i.to_string());
             let mut subst = Subst::default();
-            for base in &bases {
-                if let Some((_, _, t)) = self.member_of(base, &name) {
-                    subst.members.push((param, base.clone(), t));
+            for (base, path) in &bases {
+                // A step the member's type does not have is reported where it
+                // is taken (see `Fixer`); its type is an error until then.
+                match self.member_path(base, &name, path) {
+                    Some(t) => subst.members.push((param, base.clone(), path.clone(), t)),
+                    None if !path.is_empty() => {
+                        subst
+                            .members
+                            .push((param, base.clone(), path.clone(), Ty::Error))
+                    }
+                    None => {}
                 }
             }
             subst
@@ -2534,6 +2738,7 @@ impl Decider<'_, '_> {
             self.per_copy.extend(cloner.picked);
             if !bases.is_empty() {
                 self.pick(&mut copy, param, &name);
+                self.fixes = true;
             }
             stmts.push(super::Stmt {
                 id: self.fresh(marked, None),
@@ -2557,6 +2762,12 @@ impl Decider<'_, '_> {
             let i: usize = name.parse().ok()?;
             return Some((Symbol::new(name), None, elems.get(i)?.clone()));
         }
+        if let Ty::Struct(fields) = base {
+            return fields
+                .iter()
+                .find(|(n, _)| n.as_str() == name)
+                .map(|(n, t)| (n.clone(), None, t.clone()));
+        }
         let Ty::Nominal { def, .. } = base else {
             return None;
         };
@@ -2570,6 +2781,36 @@ impl Decider<'_, '_> {
             .zip(types)
             .find(|(m, _)| m.name.as_str() == name)
             .map(|(m, (_, t))| (m.name.clone(), m.def, t))
+    }
+
+    /// The type the body reached from the member `name` of `base` through
+    /// `path`, in one copy: `None` when the member or a step is not there.
+    fn member_path(&self, base: &Ty, name: &str, path: &[MemberStep]) -> Option<Ty> {
+        let (_, _, mut ty) = self.member_of(base, name)?;
+        for step in path {
+            ty = match step {
+                MemberStep::Field(field) => self.member_of(&strip_ptrs(&ty), field.as_str())?.2,
+                MemberStep::Method(method) => match self.lookup.method(self.linked, &ty, method) {
+                    Ok(found) => match found.sig {
+                        Ty::Func { ret, .. } => *ret,
+                        _ => return None,
+                    },
+                    Err(_) => return None,
+                },
+                // The receiver is the signature's first parameter.
+                MemberStep::Param { method, index } => {
+                    match self.lookup.method(self.linked, &ty, method).ok()?.sig {
+                        Ty::Func { params, .. } => params.get(index + 1)?.clone(),
+                        _ => return None,
+                    }
+                }
+                MemberStep::Assoc { trait_def, name } => {
+                    self.lookup
+                        .assoc(self.linked, &strip_ptrs(&ty), *trait_def, name)?
+                }
+            };
+        }
+        Some(ty)
     }
 
     /// Name the member every `v.[m]` of the loop over `param` reads in one copy
@@ -2609,6 +2850,305 @@ impl Decider<'_, '_> {
             d = d.with_primary(span, "decided here");
         }
         self.out.push(d);
+    }
+
+    /// A diagnostic about what one copy of a `comptime for` does with its
+    /// member, naming the instantiation, since the line is the same in all.
+    fn copy_error(&mut self, at: IrId, message: String) {
+        let mut d = Diagnostic::error(message);
+        if let Some(span) = self.meta.span(at) {
+            d = d.with_primary(span, "here");
+        }
+        if let Some(name) = &self.current {
+            d = d.with_note(format!("in `{name}`"));
+        }
+        self.out.push(d);
+    }
+}
+
+/// Resolves the field accesses and method calls on values reached from a
+/// copy's member (see [`MemberField`], [`MemberCall`]), once every copy is
+/// made and every `comptime` branch decided. Inner first, so a step sees its
+/// base already resolved.
+struct Fixer<'d, 'a, 'b> {
+    decider: &'d mut Decider<'a, 'b>,
+}
+
+impl VisitorMut for Fixer<'_, '_, '_> {
+    fn visit_expr(&mut self, expr: &mut Expr) {
+        walk_expr_mut(self, expr);
+        let meta = self.decider.meta;
+        if meta.has::<MemberField>(expr.id) {
+            self.field(expr);
+        } else if let Some(MemberCall { name }) = meta.get::<MemberCall>(expr.id) {
+            self.call(expr, &name);
+        }
+    }
+}
+
+impl Fixer<'_, '_, '_> {
+    fn ty(&self, id: IrId) -> Ty {
+        self.decider.meta.ty_or_error(id)
+    }
+
+    /// Wrap `e` in a node of type `ty`.
+    fn wrap(&self, e: Expr, ty: Ty, kind: impl FnOnce(Box<Expr>) -> ExprKind) -> Expr {
+        let id = self.decider.fresh(e.id, Some(ty));
+        Expr {
+            id,
+            kind: kind(Box::new(e)),
+        }
+    }
+
+    /// `e`, dereferenced until it is not a pointer.
+    fn deref_all(&self, mut e: Expr) -> Expr {
+        while let Ty::Ptr { inner, .. } = self.ty(e.id) {
+            e = self.wrap(e, *inner, |base| ExprKind::Deref { base });
+        }
+        e
+    }
+
+    /// `base.name` on the concrete type `base` has in this copy.
+    fn field(&mut self, expr: &mut Expr) {
+        let ExprKind::Field { base, name, .. } = &mut expr.kind else {
+            return;
+        };
+        let bty = self.ty(base.id);
+        if mentions_member(&bty) {
+            return;
+        }
+        if bty.mentions_error() {
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        let name = name.clone();
+        let placeholder = Box::new(Expr {
+            id: expr.id,
+            kind: ExprKind::Error,
+        });
+        let base = self.deref_all(*std::mem::replace(base, placeholder));
+        let bty = self.ty(base.id);
+        let Some((field, def, _)) = self.decider.member_of(&bty, name.as_str()) else {
+            let shown = bty.display(self.decider.defs);
+            self.decider
+                .copy_error(expr.id, format!("`{shown}` has no field `{name}`"));
+            expr.kind = ExprKind::Error;
+            return;
+        };
+        let base = Box::new(base);
+        expr.kind = match (&bty, field.as_str().parse::<u64>()) {
+            (Ty::Tuple(_), Ok(index)) => ExprKind::TupleIndex { base, index },
+            _ => ExprKind::Field {
+                base,
+                name: field,
+                def,
+            },
+        };
+    }
+
+    /// `recv.name(args)` on the concrete type `recv` has in this copy: the
+    /// method found the way a call on that type finds it, the receiver
+    /// borrowed or dereferenced to what its `self` takes, and each argument
+    /// checked against its parameter.
+    fn call(&mut self, expr: &mut Expr, name: &Symbol) {
+        let ExprKind::Call {
+            callee,
+            args,
+            dispatch,
+            ..
+        } = &mut expr.kind
+        else {
+            return;
+        };
+        let Some(recv_ty) = args.first().map(|a| self.ty(a.id)) else {
+            return;
+        };
+        if mentions_member(&recv_ty) {
+            return;
+        }
+        if recv_ty.mentions_error() {
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        let found = match self
+            .decider
+            .lookup
+            .method(self.decider.linked, &recv_ty, name)
+        {
+            Ok(found) => found,
+            Err(why) => {
+                self.decider.copy_error(expr.id, why);
+                expr.kind = ExprKind::Error;
+                return;
+            }
+        };
+        let Ty::Func { params, .. } = &found.sig else {
+            expr.kind = ExprKind::Error;
+            return;
+        };
+        if params.len() != args.len() {
+            let message = format!(
+                "`{name}` takes {} argument(s) here, and this call passes {}",
+                params.len().saturating_sub(1),
+                args.len() - 1
+            );
+            self.decider.copy_error(expr.id, message);
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        // The receiver, to what `self` takes: borrowed, or read through
+        // pointers.
+        let mut recv = args.remove(0);
+        let want = params[0].clone();
+        for _ in 0..8 {
+            let got = self.ty(recv.id);
+            if same_or_weaker(&got, &want) {
+                break;
+            }
+            if let Ty::Ptr { mutable, inner } = &want
+                && **inner == got
+            {
+                let mutable = *mutable;
+                recv = self.wrap(recv, want.clone(), |place| ExprKind::Ref { mutable, place });
+                break;
+            }
+            match got {
+                Ty::Ptr { inner, .. } => {
+                    recv = self.wrap(recv, *inner, |base| ExprKind::Deref { base });
+                }
+                _ => break,
+            }
+        }
+        if !same_or_weaker(&self.ty(recv.id), &want) {
+            let message = format!(
+                "`{name}` takes its receiver as `{}`, and this one is a `{}`",
+                want.display(self.decider.defs),
+                recv_ty.display(self.decider.defs)
+            );
+            self.decider.copy_error(expr.id, message);
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        args.insert(0, recv);
+        // Each argument, as its parameter's type: a literal becomes one, an
+        // integer widens to one, anything else has to be one.
+        for (i, (arg, want)) in args.iter_mut().zip(params.iter()).enumerate().skip(1) {
+            let got = self.ty(arg.id);
+            // Inference typed an untyped number as the parameter, whatever
+            // that turned out to be: it has to be a number of the literal's
+            // kind.
+            let (linked, lookup) = (self.decider.linked, self.decider.lookup);
+            let fits = match &arg.kind {
+                ExprKind::Lit(Lit::Int(_)) => Some(lookup.numeric(linked, want, true)),
+                ExprKind::Lit(Lit::Float(_)) => {
+                    Some(lookup.numeric(linked, want, false) && !lookup.numeric(linked, want, true))
+                }
+                _ => None,
+            };
+            if fits == Some(false) && !want.mentions_error() {
+                let message = format!(
+                    "argument {i} of `{name}` is a `{}`, which a number literal cannot be",
+                    want.display(self.decider.defs)
+                );
+                self.decider.copy_error(arg.id, message);
+                continue;
+            }
+            if same_or_weaker(&got, want) || got.mentions_error() {
+                continue;
+            }
+            let literal = match &arg.kind {
+                ExprKind::Lit(Lit::Int(_)) => want.int_parts().is_some(),
+                ExprKind::Lit(Lit::Float(_)) => matches!(want, Ty::Float(_)),
+                _ => false,
+            };
+            if literal {
+                self.decider.meta.set_ty(arg.id, want.clone());
+                continue;
+            }
+            let widens = matches!((got.int_parts(), want.int_parts()),
+                (Some(f), Some(t)) if crate::sema::ty::int_widens(f, t));
+            if widens {
+                let placeholder = Expr {
+                    id: arg.id,
+                    kind: ExprKind::Error,
+                };
+                let value = std::mem::replace(arg, placeholder);
+                let id = self.decider.fresh(value.id, Some(want.clone()));
+                self.decider.meta.set(id, ImplicitCast);
+                *arg = Expr {
+                    id,
+                    kind: ExprKind::Intrinsic {
+                        name: Symbol::new("cast"),
+                        args: vec![value],
+                    },
+                };
+                continue;
+            }
+            let message = format!(
+                "argument {i} of `{name}` is a `{}`, found `{}` in this copy of the \
+                 `comptime for`",
+                want.display(self.decider.defs),
+                got.display(self.decider.defs)
+            );
+            self.decider.copy_error(arg.id, message);
+        }
+        if let Some(tag) = found.intrinsic {
+            let mut args = std::mem::take(args);
+            expr.kind = if tag.as_str() == "len" {
+                // What lowering makes of `.len()`: the length of the sequence
+                // behind the receiver, a constant for an array.
+                let base = self.deref_all(args.remove(0));
+                match self.ty(base.id) {
+                    Ty::Array { len, .. } if let Some(n) = len.value() => {
+                        ExprKind::Lit(Lit::Int(n.into()))
+                    }
+                    _ => ExprKind::Intrinsic {
+                        name: tag,
+                        args: vec![base],
+                    },
+                }
+            } else {
+                ExprKind::Intrinsic { name: tag, args }
+            };
+            return;
+        }
+        self.decider.meta.set_ty(callee.id, found.sig.clone());
+        match found.trait_def {
+            Some(trait_def) => {
+                callee.kind = ExprKind::Global(found.target);
+                *dispatch = Dispatch::Generic {
+                    trait_def,
+                    method: found.target,
+                    self_ty: strip_ptrs(&recv_ty),
+                    trait_args: Vec::new(),
+                };
+            }
+            None => {
+                callee.kind = ExprKind::Global(found.target);
+                *dispatch = Dispatch::Static;
+                if !found.args.is_empty() {
+                    self.decider.meta.set(expr.id, Instantiation(found.args));
+                }
+            }
+        }
+    }
+}
+
+/// Whether a value of type `got` is one of type `want` as it is: the same
+/// type, or a `*mut T` where a `*T` is wanted.
+fn same_or_weaker(got: &Ty, want: &Ty) -> bool {
+    match (got, want) {
+        (
+            Ty::Ptr {
+                mutable: true,
+                inner: a,
+            },
+            Ty::Ptr {
+                mutable: false,
+                inner: b,
+            },
+        ) => a == b,
+        _ => got == want,
     }
 }
 
@@ -2674,19 +3214,27 @@ impl VisitorMut for Picker<'_, '_, '_> {
 }
 
 /// Collects the concrete types whose member a `v.[m]` of the loop over
-/// `param` reads (see [`Ty::MemberOf`]).
+/// `param` reads, each with the steps the body took from the member (see
+/// [`Ty::MemberOf`]).
 struct MemberBases<'a, 'o> {
     meta: &'a Meta,
     param: DefId,
-    out: &'o mut Vec<Ty>,
+    out: &'o mut Vec<(Ty, Vec<MemberStep>)>,
 }
 
 impl MemberBases<'_, '_> {
     fn ty(&mut self, ty: &Ty) {
         match ty {
-            Ty::MemberOf { base, param } => {
-                if *param == self.param && !self.out.contains(base) {
-                    self.out.push((**base).clone());
+            Ty::MemberOf { base, param, path } => {
+                if *param == self.param {
+                    // The member itself is resolved first: every step starts
+                    // from it.
+                    for n in 0..=path.len() {
+                        let key = ((**base).clone(), path[..n].to_vec());
+                        if !self.out.contains(&key) {
+                            self.out.push(key);
+                        }
+                    }
                 }
                 self.ty(base);
             }
@@ -2883,6 +3431,17 @@ impl Cloner<'_> {
         }
         if let Some(p) = self.meta.get::<MemberPick>(old) {
             self.meta.set(new, p);
+        }
+        if self.meta.has::<MemberField>(old) {
+            self.meta.set(new, MemberField);
+        }
+        if let Some(c) = self.meta.get::<MemberCall>(old) {
+            self.meta.set(new, c);
+        }
+        // The value of an outer loop's variable a copy carries on its read
+        // (see `ExprKind::ConstParam` below), kept by an inner loop's copies.
+        if let Some(v) = self.meta.get::<ConstValue>(old) {
+            self.meta.set(new, v);
         }
         if let Some(c) = self.meta.get::<super::DeferredCoerce>(old) {
             self.meta.set(
