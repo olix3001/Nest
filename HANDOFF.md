@@ -248,6 +248,52 @@ future option.
   not `#const`, `Kind` has no `Eq`. Notes for 4e: `ConstParam` with a
   `ConstValue` in meta already flows to LIR; struct-const mangling/dedup
   (`push_const`, instantiation key) still open.
+- **4d.3 follow-up done** (a3bc31e): `v.[m].x` (nested, writes through
+  pointers), inherent/trait/intrinsic methods on `v.[m]` (`ir::MemberCall`,
+  `.len()`), unary ops, `a.[m] * b.[n]`; `Ty::MemberOf.path`
+  (`MemberStep::{Field, Method, Param, Assoc}`; literal args take the
+  method's parameter type), FORMAT 29. Mono `Fixer` runs once after
+  `decider.visit_function` (dead arms not checked). Gaps: `v.[m][i]`
+  refused; generic methods / named args / default params on members;
+  `v.[m] + 1.5` doesn't check literal kind vs member type; no `typeof`,
+  `str ==` not `#const`, `Kind` has no `Eq`. Pre-existing warning: unused
+  `Decls` import in `sema/tests.rs`.
+- **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
+  - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
+    `<const N: usize>`), functions first; structs/enums with 4e. Usable in
+    bounds (`<trait Tr, T: Tr>`) and `dyn Tr`; a bound on a parameter
+    trait is assumed generically and checked per instantiation
+    (`DeferredBounds`-style); mono substitutes it; mangling, `.nlib`,
+    editors. (User rejected `type_id.<dyn Tr>()`, trait names as values
+    and string names as alternatives.)
+  - Reflection queries as `#const` core fns with real signatures:
+    `TypeInfo.implements.<trait Tr>()`, `.has_member("x")`,
+    `.member("x") -> Member` used as `v.[type_info.<T>().member("x")]`,
+    `trait_info.<trait Tr>() -> *TraitInfo` (name, generic params,
+    supertraits, methods: name/receiver/param+return `TypeInfo`/has
+    default, assoc types and consts, object-safe; no implementor list).
+    Work on generic `T` and on `v.[m]` types (per copy).
+  - **Uniform rule (user, 2026-12-12), no special cases:** everything
+    inside a type-dependent comptime body (`comptime if/match/for` kept for
+    mono) is **checked per instantiation**. Values whose types involve
+    generic params are opaque there (generalize the 4d.3 `MemberOf`
+    deferral to `Ty::Param` and anything derived: fields, methods,
+    operators, calls, coercions), typed without assumptions and checked in
+    each copy; dropped arms/branches are never checked; the "must return
+    on all paths across every arm" gap goes away. Nothing is assumed
+    while typing, not even after `….implements.<Tr>()`: `v.show()` is just
+    checked in the copies where that branch survived (user: no special
+    case for `implements` either).
+    Payload bindings of type-dependent matches (`.Ptr(inner)`,
+    `.Array(n, elem)`) are compile-time constants (nested comptime forms,
+    `[n]u8`). Stays IR-based (typed once, mono checks; `.nlib`
+    source-free). Errors name the instantiation.
+  - **LSP later (user, 2026-12-12):** first make everything work and
+    compile; LSP support inside comptime bodies (and LSP-only special cases
+    like offering `Tr`'s methods after `implements.<Tr>()`) comes after.
+    It matters to the user, so don't design it out.
+  - `ti :: type_info.<T>()` usable as a local constant (also in generics).
+  - Needs `str ==` `#const`.
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
@@ -272,7 +318,7 @@ future option.
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
-| 4 | Comptime/reflection + `#when` placement. | 4a–4c done; 4d (staged) in progress, 4e pending (see Step 4 progress) |
+| 4 | Comptime/reflection + `#when` placement. | 4a–4d.3 (+ follow-up) done; next 4d.4 (trait params, reflection queries, per-copy checking), 4e pending (see Step 4 progress) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, workspaces, package sources under `src/`, full `nest.toml` docs page. Needs step 3. | designed (see Decisions) |
