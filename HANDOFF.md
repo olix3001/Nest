@@ -403,6 +403,19 @@ future option.
   No source formatter exists (`parser/fmt.rs` is format specifiers).
   Gaps: display names short for fn trait args, qualified for type trait
   args; library tests don't link a real `.nlib` program.
+- **4d.4a gaps, part 1 done** (branch `step-4d4-gaps`, 475d516..6b84dce):
+  unknown fields in record variant patterns reported everywhere;
+  `impl Eq for Kind` (`#const`, by carried type ids) + `const_eval` folds a
+  path-named payload-less variant; `v.[m] + 1.5` already checked (tests
+  added); `v[i]`/`v.[m][i]` per copy (`MemberCall` `index`/`index_mut`,
+  `Fixer::builtin_index`, user `Index` via per-copy lookup); `Decider::decide`
+  checks values leaving a comptime form against the substituted generic
+  type. Left: **gap 1** named/default/generic args on per-copy calls (plan:
+  `names`/`targs` on `ir::MemberCall` + FORMAT bump, reorder in
+  `Fixer::call` by `linked.get(target).params`, defaults from
+  `DefaultValue` meta, own generics through `PerCopy::method`); an inherent
+  `index` method beats an `Index` impl per copy; diagnostics in `infer.rs`
+  with runs of spaces (line-continuation leftovers, e.g. ~2203, ~9824).
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
