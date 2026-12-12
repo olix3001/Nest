@@ -288,11 +288,20 @@ future option.
   rebound (`rebind_ty` pub(crate)); record payloads in deferred arms; `mut`
   payloads a clear error. Guard test
   `generic_code_outside_comptime_bodies_is_typed_as_before`; nest-lsp
-  41/41. **Regression being fixed:** generic methods (own type params),
-  named/default args on `Vec.<T>` receivers inside bodies are now refused
-  (worked before). Unverified: out-of-order record payload `.V { k, n }`
-  (binds by position). Mono doesn't re-check leaving values' concrete type
-  vs generic form. Still: `v[i]`/`v.[m][i]` on opaque values.
+  41/41. Regression fixed (f99010b): inside bodies, calls on a named
+  generic receiver that resolve generically and need generic args, named
+  or default args or own type params take the old generic path
+  (`call_wants_generic_lookup`); record payloads now bind by name in
+  every `match` (`PayloadOrder` meta, FORMAT 31; it was a pre-existing
+  run-time bug too). Gaps: per-copy-only methods and opaque `T`/`v.[m]`
+  receivers still refuse named/default/generic args; `v[i]`/`v.[m][i]` on
+  opaque values; mono doesn't re-check leaving values vs generic form;
+  unknown field names in record variant patterns not checked.
+- **Merge point (user, 2026-12-12):** once the per-copy regression fix
+  lands (basic comptime done), merge `step-4` into main and **push origin
+  main**, then **stop** (user: don't start 4d.4b until told); 4d.4b+ goes
+  on a new branch from main later. Done 2026-12-12 (pre-merge: core,
+  std 37/37 + 1/1, twig 23/23 pass on Windows).
 - **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
   - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
     `<const N: usize>`), functions first; structs/enums with 4e. Usable in
