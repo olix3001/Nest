@@ -146,6 +146,60 @@ Positional and `name = type` arguments mix freely: `Map.<K, Value = V>`.
 A call is held to its callee's bounds where it's written: passing a type
 that doesn't implement one is an error at the call site.
 
+### Trait parameters
+
+A `trait Tr` parameter takes a **trait**, so one function can work with
+whichever trait its caller names. Use it as a bound or in `dyn Tr`:
+
+```nest
+call   :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+fwd    :: func <trait Tr, T: Tr> (x: *T) -> i32 { return call.<Tr, T>(x) }
+erase  :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+
+let n := call.<Show, i32>(&five)
+```
+
+- The trait is always passed explicitly (`.<Show, i32>`); it is never
+  inferred.
+- `Tr` is not a type or a value: `x: Tr` is an error, `dyn Tr` is the trait
+  object type.
+- Because the trait isn't known until a call passes one, what the body does
+  with a value of a type bounded by `Tr` is checked for each call's trait
+  and types: `x.show()` must exist for the type and trait the caller
+  passed, and a method several traits declare is the one of the passed
+  trait. An error there names the instantiation, e.g. ``in `g.<Twice, i32>` ``.
+- A method called on a `*dyn Tr` is the passed trait's, called through
+  the object's vtable: `d.show()` in `func <trait Tr> (d: *dyn Tr)` works
+  for every call that passes a trait declaring `show`.
+
+Structs, enums and `impl` blocks take trait parameters too, mixed with type
+parameters. Each trait passed makes a distinct type: `Registry.<Show>` and
+`Registry.<Debug>` are different types with their own methods.
+
+```nest
+Registry :: struct <trait Tr> { first: *dyn Tr, second: *dyn Tr }
+Held     :: struct <trait Tr, T: Tr> { item: T, erased: *dyn Tr }
+Maybe    :: enum <trait Tr> { None, Some(*dyn Tr) }
+
+impl <trait Tr> Registry.<Tr> {
+  total :: func (self: *Self) -> i32 { return self.first.show() + self.second.show() }
+}
+impl <trait Tr> Show for Registry.<Tr> {
+  show :: func (self: *Self) -> i32 { return self.total() }
+}
+
+let r := Registry.<Show> { first: &a, second: &b }
+let n := r.total()
+```
+
+- A type use always passes the trait: `Registry.<Show>`. Leaving it out
+  (`r: Registry`) or passing something that isn't a trait is an error.
+- Methods of an `impl <trait Tr>` are checked for each trait the program
+  uses the type with, like a function with a trait parameter: `total`
+  above is fine for `Registry.<Show>`, and an error in `Registry.<Debug>`
+  if `Debug` has no `show`.
+- A `trait` declaration can't take a trait parameter.
+
 ### `.<...>` and inference
 
 Type arguments are usually inferred and the turbofish omitted. When

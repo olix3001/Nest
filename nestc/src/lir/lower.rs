@@ -4280,7 +4280,9 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         let crate::sema::infer::Instantiation(args) = self.cx.meta.get(at)?;
         match args.first()? {
             crate::sema::infer::GenericArg::Ty(t) => Some(t.clone()),
-            crate::sema::infer::GenericArg::Const(_) => None,
+            crate::sema::infer::GenericArg::Const(_) | crate::sema::infer::GenericArg::Trait(_) => {
+                None
+            }
         }
     }
 

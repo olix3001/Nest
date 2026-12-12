@@ -188,6 +188,7 @@ pub fn run(
         lang: HashMap::new(),
         per_copy: HashSet::new(),
         current: None,
+        passed_traits: Vec::new(),
         fix: false,
     };
     mono.lang = mono
@@ -393,6 +394,10 @@ struct Mono<'a> {
     /// The instantiation being rewritten, which a diagnostic about one of its
     /// operators names.
     current: Option<String>,
+    /// The traits the instantiation being checked was passed for its
+    /// `<trait Tr>` parameters: a method name more than one trait of the
+    /// receiver declares is the one of these traits, as its bound says.
+    passed_traits: Vec<DefId>,
     /// Whether the instantiation [`Mono::instantiate`] just made reaches
     /// through a value known only per copy (a field or a method of a `v: T`
     /// in a type dependent `comptime` body), which [`Fixer`] resolves once
@@ -401,6 +406,23 @@ struct Mono<'a> {
 }
 
 impl Mono<'_> {
+    /// The traits `args` pass for `<trait Tr>` parameters: a function's as
+    /// [`GenericArg::Trait`], a type's (as an impl method's instantiation
+    /// carries them) as the trait's own nominal type.
+    fn traits_passed(&self, args: &[GenericArg]) -> Vec<DefId> {
+        args.iter()
+            .filter_map(|a| match a {
+                GenericArg::Trait(t) => Some(*t),
+                GenericArg::Ty(Ty::Nominal { def, args })
+                    if args.is_empty() && self.defs.get(*def).kind == DefKind::Trait =>
+                {
+                    Some(*def)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// What `def` is generic over, or an empty list when it is concrete or
     /// inference never reached it.
     fn generics_of(&self, linked: &Linked, def: DefId) -> Vec<DefId> {
@@ -441,6 +463,9 @@ impl Mono<'_> {
                 }
                 GenericArg::Const(k) => {
                     subst.consts.insert(*p, k.clone());
+                }
+                GenericArg::Trait(t) => {
+                    subst.traits.insert(*p, *t);
                 }
             }
         }
@@ -647,6 +672,9 @@ impl Mono<'_> {
                 GenericArg::Const(k) => {
                     subst.consts.insert(*p, k.clone());
                 }
+                GenericArg::Trait(t) => {
+                    subst.traits.insert(*p, *t);
+                }
             }
         }
         // A default body's `Self` is the argument past its declared ones, and
@@ -686,6 +714,7 @@ impl Mono<'_> {
         // `T` is concrete (see [`Ty::Deferred`]). A step this instantiation's
         // type does not have is reported where it is taken, if its branch
         // survives (see `Fixer`); its type is an error until then.
+        self.passed_traits = self.traits_passed(args);
         let mut roots = Vec::new();
         super::Visitor::visit_function(
             &mut MemberBases {
@@ -742,11 +771,14 @@ impl Mono<'_> {
     /// and a `#const` call runs.
     fn decide_comptime(&mut self, linked: &Linked, func: &mut Function) {
         // The instantiation a diagnostic about one of its copies names.
-        self.current = self
-            .meta
-            .get::<Instance>(func.id)
+        let instance = self.meta.get::<Instance>(func.id);
+        self.current = instance
+            .as_ref()
             .filter(|i| !i.args.is_empty())
             .map(|i| i.name.to_string());
+        self.passed_traits = instance
+            .map(|i| self.traits_passed(&i.args))
+            .unwrap_or_default();
         // The decider looks methods and impls up through `self` while it
         // reports into these, so they are lent to it apart.
         let mut out = std::mem::take(&mut self.out);
@@ -1677,6 +1709,9 @@ impl VisitorMut for Rewriter<'_, '_> {
             // and something will later jump through one of them. Nothing else in
             // the program mentions those methods, so without this they would
             // never be instantiated and the vtable would have holes.
+            // One a `<trait Tr>` parameter's object, or a pointee known only
+            // per copy, was assumed to have: this copy may not.
+            ExprKind::DynCast { .. } if !self.mono.bounds_met(self.linked, expr.id) => {}
             ExprKind::DynCast { concrete, .. } => {
                 let concrete = concrete.clone();
                 if let Some(t) = dyn_trait(self.mono.meta, expr.id) {
@@ -2200,6 +2235,7 @@ fn display_name(
             .map(|a| match a {
                 GenericArg::Ty(t) => t.display(defs),
                 GenericArg::Const(k) => k.display(defs),
+                GenericArg::Trait(t) => defs.get(*t).name.to_string(),
             })
             .collect();
         format!(".<{}>", inner.join(", "))
@@ -2250,11 +2286,33 @@ fn display_name(
 pub(crate) struct Subst {
     pub(crate) tys: HashMap<DefId, Ty>,
     pub(crate) consts: HashMap<DefId, Const>,
+    /// What each `<trait Tr>` parameter stands for.
+    pub(crate) traits: HashMap<DefId, DefId>,
     /// What each type known only per copy means here (see [`Ty::Deferred`]):
     /// the loop variable (`None` for a value of a generic parameter's own
     /// type), the concrete type it selects a member of (or is), the steps the
     /// body took from there, and the concrete type they reach.
     pub(crate) members: Vec<(Option<DefId>, Ty, Vec<MemberStep>, Ty)>,
+}
+
+/// The trait `def` stands for under `subst`: what a `<trait Tr>` parameter
+/// was bound to, or `def` itself.
+pub(crate) fn subst_trait(subst: &Subst, def: DefId) -> DefId {
+    subst
+        .traits
+        .get(&def)
+        .copied()
+        .or_else(|| trait_of_arg(subst.tys.get(&def)?))
+        .unwrap_or(def)
+}
+
+/// The trait a type's `<trait Tr>` argument names: it stands in the type's
+/// arguments (and in a substitution's types) as the trait's own nominal.
+pub(crate) fn trait_of_arg(ty: &Ty) -> Option<DefId> {
+    match ty {
+        Ty::Nominal { def, args } if args.is_empty() => Some(*def),
+        _ => None,
+    }
 }
 
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
@@ -2315,7 +2373,7 @@ pub(crate) fn subst_ty(subst: &Subst, ty: &Ty) -> Ty {
             }
         }
         Ty::Dyn { def, assoc } => Ty::Dyn {
-            def: *def,
+            def: subst_trait(subst, *def),
             assoc: assoc
                 .iter()
                 .map(|(n, t)| (n.clone(), (|e| subst_ty(subst, e))(t)))
@@ -2505,12 +2563,42 @@ impl PerCopy for Mono<'_> {
     fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String> {
         let ty = strip_ptrs(recv);
         let shown = ty.display(self.defs);
-        let generic = || {
-            format!(
-                "`{shown}.{name}` is generic over more than its receiver, which a method \
-                 on a member cannot be yet"
-            )
-        };
+        // A trait object (of a `<trait Tr>` parameter's trait, substituted):
+        // the trait's own method, called through the vtable.
+        if let Ty::Dyn { def, .. } = &ty {
+            let t = self.defs.resolve_alias(*def);
+            let decl = self
+                .defs
+                .get(t)
+                .ns
+                .members
+                .get(name)
+                .copied()
+                .filter(|&d| self.defs.get(d).kind == DefKind::Func)
+                .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
+            let declared = linked
+                .get(decl)
+                .and_then(|f| self.meta.ty(f.id))
+                .or_else(|| match self.decls.get(&decl) {
+                    Some(crate::sema::decl::Decl::Func(f)) => f.sig.clone(),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
+            if self.own_count(linked, decl) > 0 {
+                return Err(generic_msg(&shown, name));
+            }
+            let mut subst = Subst::default();
+            subst.tys.insert(t, ty.clone());
+            return Ok(FoundMethod {
+                target: decl,
+                trait_def: Some(t),
+                args: Vec::new(),
+                sig: subst_ty(&subst, &declared),
+                intrinsic: None,
+                repr: None,
+            });
+        }
+        let generic = || generic_msg(&shown, name);
         for (i, imp) in self.impls.impls.iter().enumerate() {
             if imp.trait_def.is_some() {
                 continue;
@@ -2612,6 +2700,18 @@ impl PerCopy for Mono<'_> {
                 return Err(format!("`{shown}` has no method `{name}`"));
             }
             [one] => *one,
+            several
+                if several
+                    .iter()
+                    .filter(|(t, _)| self.passed_traits.contains(t))
+                    .count()
+                    == 1 =>
+            {
+                *several
+                    .iter()
+                    .find(|(t, _)| self.passed_traits.contains(t))
+                    .unwrap()
+            }
             _ => {
                 return Err(format!(
                     "`{shown}` has a method `{name}` from several traits: call it as \
@@ -2637,6 +2737,9 @@ impl PerCopy for Mono<'_> {
                 GenericArg::Const(k) => {
                     subst.consts.insert(*p, k.clone());
                 }
+                GenericArg::Trait(t) => {
+                    subst.traits.insert(*p, *t);
+                }
             }
         }
         // A default body is written against the trait's own `Self`.
@@ -2656,6 +2759,14 @@ impl PerCopy for Mono<'_> {
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty> {
         self.project(linked, base, trait_def, name)
     }
+}
+
+/// Why a method found per copy cannot be called there: it has generic
+/// parameters of its own.
+fn generic_msg(shown: &str, name: &Symbol) -> String {
+    format!(
+        "`{shown}.{name}` is generic over more than its receiver, which a method          on a member cannot be yet"
+    )
 }
 
 /// `ty` with every pointer it is behind taken off: what a field access or a
@@ -3187,6 +3298,17 @@ impl Fixer<'_, '_, '_> {
         }
         self.decider.meta.set_ty(callee.id, found.sig.clone());
         match found.trait_def {
+            // A call through a trait object: its vtable's slot.
+            Some(trait_def)
+                if matches!(strip_ptrs(&recv_ty), Ty::Dyn { def, .. }
+                    if self.decider.defs.resolve_alias(def) == trait_def) =>
+            {
+                callee.kind = ExprKind::Global(found.target);
+                *dispatch = Dispatch::Virtual {
+                    trait_def,
+                    method: found.target,
+                };
+            }
             Some(trait_def) => {
                 callee.kind = ExprKind::Global(found.target);
                 *dispatch = Dispatch::Generic {
@@ -3520,7 +3642,7 @@ impl Cloner<'_> {
                 .into_iter()
                 .map(|b| super::DeferredBound {
                     self_ty: subst_ty(self.subst, &b.self_ty),
-                    trait_def: b.trait_def,
+                    trait_def: subst_trait(self.subst, b.trait_def),
                     args: b.args.iter().map(|a| subst_ty(self.subst, a)).collect(),
                 })
                 .collect();
@@ -3540,6 +3662,7 @@ impl Cloner<'_> {
                 .map(|a| match a {
                     GenericArg::Ty(t) => GenericArg::Ty(subst_ty(self.subst, t)),
                     GenericArg::Const(k) => GenericArg::Const(subst_const(self.subst, k)),
+                    GenericArg::Trait(t) => GenericArg::Trait(subst_trait(self.subst, *t)),
                 })
                 .collect();
             self.meta.set(new, Instantiation(args));
@@ -3903,6 +4026,17 @@ fn push_args(s: &mut String, defs: &DefTable, args: &[GenericArg]) {
         match a {
             GenericArg::Ty(t) => push_ty(s, defs, t),
             GenericArg::Const(k) => push_const(s, defs, k),
+            // A trait argument: its path, as a trait object's is.
+            GenericArg::Trait(t) => {
+                s.push('T');
+                for seg in &defs.get(*t).canonical {
+                    push_len(s, seg.as_str());
+                }
+                if defs.get(*t).canonical.is_empty() {
+                    push_len(s, defs.get(*t).name.as_str());
+                }
+                s.push('E');
+            }
         }
     }
     s.push('E');

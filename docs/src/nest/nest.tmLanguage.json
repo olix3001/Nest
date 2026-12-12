@@ -32,6 +32,9 @@
       "include": "#struct-fields"
     },
     {
+      "include": "#generic-parameter"
+    },
+    {
       "include": "#binding-name"
     },
     {
@@ -403,6 +406,18 @@
       "comment": "`name:` outside a parameter list — a named argument, field initializer, field pattern, or #when key",
       "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=:(?![:=]))",
       "name": "variable.other.member.nest"
+    },
+    "generic-parameter": {
+      "comment": "`<trait Tr, const N: usize>` — a trait or const parameter in a generic parameter list",
+      "match": "(?<=<|,)\\s*\\b(trait|const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.nest"
+        },
+        "2": {
+          "name": "entity.name.type.parameter.nest"
+        }
+      }
     },
     "binding-name": {
       "comment": "let/const introduce a local, even when a `: T` follows",

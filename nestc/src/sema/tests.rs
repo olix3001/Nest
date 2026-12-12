@@ -612,7 +612,10 @@ fn a_comptime_if_needs_a_known_bool() {
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
     assert!(d.contains("not a value known while compiling"), "{d}");
-    assert!(d.contains("a `comptime if` condition is a `bool`, found 3"), "{d}");
+    assert!(
+        d.contains("a `comptime if` condition is a `bool`, found 3"),
+        "{d}"
+    );
 }
 
 #[test]
@@ -623,7 +626,10 @@ fn a_comptime_match_with_no_matching_arm_is_an_error() {
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("no arm of this `comptime match` matches 4"), "{d}");
+    assert!(
+        d.contains("no arm of this `comptime match` matches 4"),
+        "{d}"
+    );
 }
 
 #[test]
@@ -758,7 +764,10 @@ main :: func () -> i32 { return f.<i32>() + f.<u8>() }
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
     assert_eq!(s.diagnostics.len(), 1, "{d}");
-    assert!(d.contains("condition of a `comptime if` must be known while compiling"), "{d}");
+    assert!(
+        d.contains("condition of a `comptime if` must be known while compiling"),
+        "{d}"
+    );
     assert!(d.contains("is not `#const`"), "{d}");
 }
 
@@ -772,7 +781,10 @@ main :: func () -> i32 { return pick.<0>() + pick.<3>() }
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("no arm of this `comptime match` matches `3`"), "{d}");
+    assert!(
+        d.contains("no arm of this `comptime match` matches `3`"),
+        "{d}"
+    );
 }
 
 #[test]
@@ -799,7 +811,10 @@ comptime_n :: func () -> i32 { return 0 }
     let d = format!("{:#?}", s.diagnostics);
     // The only complaint is the call bounding the loop, which is not `#const`.
     assert_eq!(s.diagnostics.len(), 1, "{d}");
-    assert!(d.contains("sequence of a `comptime for` must be known while compiling"), "{d}");
+    assert!(
+        d.contains("sequence of a `comptime for` must be known while compiling"),
+        "{d}"
+    );
     assert!(d.contains("is not `#const`"), "{d}");
 }
 
@@ -1059,13 +1074,25 @@ run :: func () {
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
     assert!(d.contains("`P` has no method `nope`"), "{d}");
-    assert!(d.contains("`P` has no `+`: it does not implement `core.ops.Add`"), "{d}");
-    assert!(d.contains("`P` does not implement `Show`, which this call needs"), "{d}");
+    assert!(
+        d.contains("`P` has no `+`: it does not implement `core.ops.Add`"),
+        "{d}"
+    );
+    assert!(
+        d.contains("`P` does not implement `Show`, which this call needs"),
+        "{d}"
+    );
     assert!(d.contains("expected `i32`, found `P` in this copy"), "{d}");
     assert!(d.contains("in `f.<P>`"), "{d}");
-    assert!(d.contains("a float literal cannot be a `i32` in this copy"), "{d}");
+    assert!(
+        d.contains("a float literal cannot be a `i32` in this copy"),
+        "{d}"
+    );
     assert!(d.contains("in `g.<i32>`"), "{d}");
-    assert!(d.contains("no arm of this `comptime match` matches `.Bool`"), "{d}");
+    assert!(
+        d.contains("no arm of this `comptime match` matches `.Bool`"),
+        "{d}"
+    );
     assert!(d.contains("in `h.<bool>`"), "{d}");
     // `f.<bool>` keeps no body (a `bool` is one byte), so nothing in it is
     // checked: no `bool` has a field `x`, and that is not an error.
@@ -1090,7 +1117,10 @@ g :: func <T> (v: T) -> T {
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("`T` does not implement `core.ops.Add.<T>`"), "{d}");
+    assert!(
+        d.contains("`T` does not implement `core.ops.Add.<T>`"),
+        "{d}"
+    );
     assert!(d.contains("expected `T`, found `comptime_int`"), "{d}");
 }
 
@@ -1122,7 +1152,179 @@ run :: func () {
     let d = format!("{:#?}", s.diagnostics);
     // Only the second function is wrong: a constant is not `mut`.
     assert_eq!(s.diagnostics.len(), 1, "{d}");
-    assert!(d.contains("`n` is a compile-time constant of each copy"), "{d}");
+    assert!(
+        d.contains("`n` is a compile-time constant of each copy"),
+        "{d}"
+    );
+}
+
+#[test]
+fn trait_generic_parameters_are_passed_explicitly_and_checked_per_instantiation() {
+    // `<trait Tr>` takes a trait at each call; a bound on it, the methods it
+    // promises, `dyn Tr` and passing it on are checked in each instantiation.
+    let src = "Show :: trait { show :: func (self: *Self) -> i32 }
+Twice :: trait { twice :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+impl Twice for i32 { twice :: func (self: *Self) -> i32 { return self.* * 2 } }
+call :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+fwd :: func <trait Tr, T: Tr> (x: *T) -> i32 { return call.<Tr, T>(x) }
+make :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+pass :: func <trait Tr> (d: *dyn Tr) -> *dyn Tr { return d }
+main :: func () -> i32 {
+  let n: i32 := 3
+  let _ := pass.<Twice>(make.<Twice, i32>(&n))
+  return call.<Show, i32>(&n) + fwd.<Show, i32>(&n)
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+#[test]
+fn a_bound_on_a_trait_parameter_is_checked_per_instantiation() {
+    let src = "Show :: trait { show :: func (self: Self) -> i32 }
+Twice :: trait { twice :: func (self: Self) -> i32 }
+impl Show for i32 { show :: func (self: Self) -> i32 { return self + 1 } }
+id :: func <trait Tr, T: Tr> (x: T) -> T { return x }
+g :: func <trait Tr, T> (x: T) -> T { return id.<Tr, T>(x) }
+";
+    // At a call that passes the trait, as any bound.
+    let s = analyze1(&format!(
+        "{src}run :: func () {{ let _ := id.<Twice, i32>(1) }}\n"
+    ));
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`i32` does not implement `Twice`"), "{d}");
+    // Through a generic caller, in the instantiation that passes it.
+    let s = analyze1(&format!(
+        "{src}run :: func () {{ let _ := g.<Show, i32>(1)\n let _ := g.<Twice, i32>(1) }}\n"
+    ));
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(
+        d.contains("`i32` does not implement `Twice`, which this call needs"),
+        "{d}"
+    );
+    assert!(d.contains("in `g.<Twice, i32>`"), "{d}");
+    assert!(!d.contains("g.<Show, i32>"), "{d}");
+}
+
+#[test]
+fn a_trait_parameter_is_neither_a_type_nor_a_value() {
+    let src = "Show :: trait { show :: func (self: Self) -> i32 }
+f :: func <trait Tr> (x: Tr) -> i32 { return 0 }
+g :: func <trait Tr> () -> i32 { let t := Tr; return 0 }
+h :: func <trait Tr, T: Tr> (x: T) -> T { return x }
+run :: func () {
+  let _ := h.<i32, i32>(1)
+  let _ := h(1)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    for want in [
+        "`Tr` is a `trait` generic parameter — a trait, not a type",
+        "`Tr` is a `trait` generic parameter — a trait, not a value",
+        "the `trait` generic parameter `Tr` takes a trait",
+        "the `trait` generic parameter `Tr` must be passed explicitly",
+    ] {
+        assert!(d.contains(want), "{want}: {d}");
+    }
+}
+
+/// A program over a struct generic in a trait: its fields hold `*dyn Tr`,
+/// an inherent impl calls through them, a trait impl is on it.
+pub(crate) const TRAIT_GENERIC_STRUCT: &str = "Show :: trait { show :: func (self: *Self) -> i32 }
+Twice :: trait { twice :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+impl Twice for i32 { twice :: func (self: *Self) -> i32 { return self.* * 2 } }
+P :: struct { x: i32 }
+impl Show for P { show :: func (self: *Self) -> i32 { return self.x * 10 } }
+Pair :: struct <trait Tr> { a: *dyn Tr, b: *dyn Tr }
+impl <trait Tr> Pair.<Tr> {
+  first :: func (self: *Self) -> *dyn Tr { return self.a }
+}
+impl Pair.<Show> {
+  sum :: func (self: *Self) -> i32 { return self.a.show() + self.b.show() }
+}
+impl <trait Tr> Show for Pair.<Tr> {
+  show :: func (self: *Self) -> i32 { return 1000 }
+}
+Held :: struct <trait Tr, T: Tr> { item: T, d: *dyn Tr }
+impl <trait Tr, T: Tr> Held.<Tr, T> {
+  get :: func (self: *Self) -> *dyn Tr { return self.d }
+}
+Maybe :: enum <trait Tr> { None, Some(*dyn Tr) }
+use_show :: func (d: *dyn Show) -> i32 { return d.show() }
+use_twice :: func (d: *dyn Twice) -> i32 { return d.twice() }
+";
+
+#[test]
+fn trait_generic_parameters_on_structs_enums_and_impls() {
+    let src = format!(
+        "{TRAIT_GENERIC_STRUCT}main :: func () -> i32 {{
+  let n: i32 := 3
+  let p := P {{ x: 2 }}
+  let s: Pair.<Show> := Pair.<Show> {{ a: &n, b: &p }}
+  let t := Pair.<Twice> {{ a: &n, b: &n }}
+  let h := Held.<Show, i32> {{ item: 1, d: &p }}
+  let dn: *dyn Show := &n
+  let m: Maybe.<Show> := .Some(dn)
+  let k := m.match {{ .Some(d) => d.show(), .None => 0 }}
+  return s.sum() + use_show(s.first()) + use_twice(t.first()) + s.show() + use_show(h.get()) + k
+}}
+"
+    );
+    let s = analyze1(&src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+#[test]
+fn each_trait_argument_of_a_type_makes_distinct_symbols() {
+    let src = format!(
+        "{TRAIT_GENERIC_STRUCT}@public main :: func () -> i32 {{
+  let n: i32 := 3
+  let s := Pair.<Show> {{ a: &n, b: &n }}
+  let t := Pair.<Twice> {{ a: &n, b: &n }}
+  return use_show(s.first()) + use_twice(t.first())
+}}
+"
+    );
+    let session = analyze_clean(&src);
+    let firsts: Vec<(String, String)> = session
+        .linked
+        .funcs()
+        .filter(|f| f.name.as_str() == "first")
+        .filter_map(|f| session.ir_meta.get::<crate::ir::mono::Instance>(f.id))
+        .map(|i| (i.name.to_string(), i.symbol.to_string()))
+        .collect();
+    assert_eq!(firsts.len(), 2, "{firsts:?}");
+    assert_ne!(firsts[0].1, firsts[1].1, "{firsts:?}");
+    let names: Vec<&str> = firsts.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.iter().any(|n| n.contains("Pair.<Show>")), "{names:?}");
+    assert!(
+        names.iter().any(|n| n.contains("Pair.<Twice>")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn a_type_with_a_trait_parameter_must_be_passed_a_trait() {
+    let src = "Show :: trait { show :: func (self: *Self) -> i32 }
+Pair :: struct <trait Tr> { a: *dyn Tr }
+Bad :: trait <trait Tr> { f :: func (self: *Self) -> i32 }
+f :: func (p: *Pair) -> i32 { return 0 }
+g :: func (p: *Pair.<i32>) -> i32 { return 0 }
+h :: func (p: *Pair.<Show, Show>) -> i32 { return 0 }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    for want in [
+        "the `trait` generic parameter `Tr` of `Pair` must be passed explicitly",
+        "the `trait` generic parameter `Tr` takes a trait",
+        "`trait Tr` parameters are not supported on a `trait` declaration",
+        "`Pair` takes 1 generic argument",
+    ] {
+        assert!(d.contains(want), "{want}: {d}");
+    }
 }
 
 #[test]
@@ -1177,7 +1379,8 @@ around :: func <T> (w: W.<T>, v: T) -> T {
     impl crate::ir::Visitor for Opaque<'_> {
         fn visit_expr(&mut self, e: &crate::ir::Expr) {
             if self.0.ty(e.id).is_some_and(|t| deferred(&t)) {
-                self.1.push(format!("{:?}", e.kind).chars().take(120).collect());
+                self.1
+                    .push(format!("{:?}", e.kind).chars().take(120).collect());
             }
             if !self.0.has::<crate::ir::ComptimeBranch>(e.id) {
                 crate::ir::walk_expr(self, e);
@@ -1192,7 +1395,12 @@ around :: func <T> (w: W.<T>, v: T) -> T {
         seen += 1;
         let mut o = Opaque(&s.ir_meta, Vec::new());
         crate::ir::Visitor::visit_function(&mut o, f);
-        assert!(o.1.is_empty(), "`{}` has types known only per copy: {:#?}", f.name, o.1);
+        assert!(
+            o.1.is_empty(),
+            "`{}` has types known only per copy: {:#?}",
+            f.name,
+            o.1
+        );
     }
     assert!(seen >= 2, "both generic functions are in the IR");
 }
@@ -1212,7 +1420,10 @@ g :: func <T> (v: T) {
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
     assert!(d.contains("`v.[m]` selects a member"), "{d}");
-    assert!(d.contains("`<member `m` of T>` cannot be indexed yet"), "{d}");
+    assert!(
+        d.contains("`<member `m` of T>` cannot be indexed yet"),
+        "{d}"
+    );
 }
 
 #[test]
@@ -2626,7 +2837,8 @@ tests :: namespace { @public n :: func () {} }
         |_| {},
     );
     assert!(
-        old.iter().any(|m| m.contains("`#when` goes after the `::`")),
+        old.iter()
+            .any(|m| m.contains("`#when` goes after the `::`")),
         "{old:#?}"
     );
 }
@@ -2657,7 +2869,8 @@ f :: func () -> i32 {
         |_| {},
     );
     assert!(
-        gone.iter().any(|m| m.contains("cannot resolve name `only`")),
+        gone.iter()
+            .any(|m| m.contains("cannot resolve name `only`")),
         "{gone:#?}"
     );
 }
@@ -2733,10 +2946,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
             .any(|m| m.contains("`debug` is not a condition")),
         "{flag:#?}"
     );
-    let empty = when_messages(
-        "n :: #when namespace { @public x :: func () {} }\n",
-        |_| {},
-    );
+    let empty = when_messages("n :: #when namespace { @public x :: func () {} }\n", |_| {});
     assert!(
         empty
             .iter()
@@ -12165,4 +12375,32 @@ main :: func () -> i32 { return cast.<i32>(sum(P { a: 1, b: true })) }
 ";
     let s = analyze1(src);
     assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+/// A trait passed for an impl's `<trait Tr>` picks, per copy, which of the
+/// receiver's same-named methods a `T: Tr` call means.
+#[test]
+fn a_type_trait_argument_breaks_a_method_name_tie_per_copy() {
+    let src = "Show :: trait { show :: func (self: *Self) -> i32 }
+Mine :: trait { show :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+impl Mine for i32 { show :: func (self: *Self) -> i32 { return self.* * 2 } }
+P :: struct { x: i32 }
+impl Show for P { show :: func (self: *Self) -> i32 { return self.x * 10 } }
+impl Mine for P { show :: func (self: *Self) -> i32 { return self.x } }
+Held :: struct <trait Tr, T: Tr> { item: T, d: *dyn Tr }
+impl <trait Tr, T: Tr> Held.<Tr, T> {
+    get :: func (self: *Self) -> i32 { return self.item.show() + self.d.show() }
+}
+@public main :: func () -> i32 {
+    let n: i32 := 3
+    let p := P { x: 2 }
+    let h := Held.<Mine, P> { item: p, d: &n }
+    return h.get()
+}
+";
+    let session = analyze_clean(src);
+    let mut residue = Vec::new();
+    crate::ir::check::residue::check(&session.defs, &session.ir_meta, &session.linked, &mut residue);
+    assert!(residue.is_empty(), "{residue:#?}");
 }

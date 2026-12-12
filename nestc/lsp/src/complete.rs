@@ -896,7 +896,11 @@ impl Cx<'_> {
             .filter(|d| {
                 matches!(
                     d.kind,
-                    DefKind::Local | DefKind::Param | DefKind::TypeParam | DefKind::ConstParam
+                    DefKind::Local
+                        | DefKind::Param
+                        | DefKind::TypeParam
+                        | DefKind::ConstParam
+                        | DefKind::TraitParam
                 )
             })
             .filter(|d| d.file == Some(self.file))
@@ -1377,7 +1381,7 @@ fn item(s: &Session, def: DefId, snippets: bool) -> CompletionItem {
         DefKind::Namespace | DefKind::External | DefKind::Import => CompletionItemKind::MODULE,
         DefKind::Struct | DefKind::Closure => CompletionItemKind::STRUCT,
         DefKind::Enum => CompletionItemKind::ENUM,
-        DefKind::Trait => CompletionItemKind::INTERFACE,
+        DefKind::Trait | DefKind::TraitParam => CompletionItemKind::INTERFACE,
         DefKind::TypeAlias | DefKind::Primitive => CompletionItemKind::CLASS,
         DefKind::TypeParam => CompletionItemKind::TYPE_PARAMETER,
         DefKind::Const | DefKind::ConstParam => CompletionItemKind::CONSTANT,

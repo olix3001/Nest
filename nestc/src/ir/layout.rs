@@ -841,7 +841,10 @@ pub(crate) fn subst_ty(map: &HashMap<DefId, Ty>, ty: &Ty) -> Ty {
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| subst_ty(map, e)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(subst_ty(map, inner))),
         Ty::Dyn { def, assoc } => Ty::Dyn {
-            def: *def,
+            def: match map.get(def) {
+                Some(Ty::Nominal { def: t, args }) if args.is_empty() => *t,
+                _ => *def,
+            },
             assoc: assoc
                 .iter()
                 .map(|(n, t)| (n.clone(), (|e| subst_ty(map, e))(t)))

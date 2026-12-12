@@ -423,6 +423,8 @@ pub struct Generics {
 pub enum GenericArg {
     Ty(Ty),
     Const(Const),
+    /// A trait passed for a `<trait Tr>` parameter.
+    Trait(DefId),
 }
 
 /// The type a `Type.MEMBER` read has, kept on the read's own node.
@@ -1089,12 +1091,39 @@ pub fn infer_file(
             }
         }
     }
+    // So is every method of an `impl <trait Tr>`: like a function taking a
+    // trait parameter (below), what it does with a value of a generic type
+    // depends on the trait each instantiation passes.
+    for id in ast.ids() {
+        let NodeKind::ImplBlock { generics, .. } = &ast.node(id).kind else {
+            continue;
+        };
+        if !generics
+            .iter()
+            .any(|&g| matches!(ast.node(g).kind, NodeKind::GenericTraitParam { .. }))
+        {
+            continue;
+        }
+        let mut stack = ast.children(id);
+        while let Some(n) = stack.pop() {
+            if in_per_copy.insert(n) {
+                stack.extend(ast.children(n));
+            }
+        }
+    }
     for func in fns {
         let mut cx = fresh!();
         let nested = in_per_copy.contains(&func)
             || matches!(ast.node(func).kind, NodeKind::FuncExpr { body: Some(b), .. }
                 if in_per_copy.contains(&b));
-        cx.per_copy = u32::from(nested);
+        // A function taking a `<trait Tr>` parameter is typed the same way
+        // throughout: what its values can do depends on the trait each call
+        // passes, so everything it does with a value of a generic type is
+        // checked per instantiation.
+        let trait_generic = matches!(&ast.node(func).kind, NodeKind::FuncExpr { generics, .. }
+            if generics.iter().any(|&g|
+                matches!(ast.node(g).kind, NodeKind::GenericTraitParam { .. })));
+        cx.per_copy = u32::from(nested || trait_generic);
         cx.infer_func(func);
         cx.finish();
     }
@@ -1705,7 +1734,9 @@ impl Inferer<'_> {
             .filter(|&&g| {
                 matches!(
                     self.ast.node(g).kind,
-                    NodeKind::GenericTypeParam { .. } | NodeKind::GenericConstParam { .. }
+                    NodeKind::GenericTypeParam { .. }
+                        | NodeKind::GenericConstParam { .. }
+                        | NodeKind::GenericTraitParam { .. }
                 )
             })
             .filter_map(|&g| self.def_of(g))
@@ -1999,6 +2030,7 @@ impl Inferer<'_> {
                         GenericArg::Const(k) => {
                             GenericArg::Const(self.cx.finalize_const(k, &mut || {}))
                         }
+                        GenericArg::Trait(t) => GenericArg::Trait(*t),
                     })
                     .collect();
                 self.ast.set_meta(node, Instantiation(args));
@@ -2068,7 +2100,12 @@ impl Inferer<'_> {
             | Ty::Spread(inner) => self.mentions_type_param(inner),
             Ty::Tuple(elems) => elems.iter().any(|e| self.mentions_type_param(e)),
             Ty::Struct(fields) => fields.iter().any(|(_, t)| self.mentions_type_param(t)),
-            Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| self.mentions_type_param(t)),
+            // A trait object of a `<trait Tr>` parameter's trait: its methods
+            // are the passed trait's, known per copy.
+            Ty::Dyn { def, assoc } => {
+                self.defs.get(*def).kind == DefKind::TraitParam
+                    || assoc.iter().any(|(_, t)| self.mentions_type_param(t))
+            }
             Ty::Func { params, ret, .. } => {
                 params.iter().any(|p| self.mentions_type_param(p)) || self.mentions_type_param(ret)
             }
@@ -2121,6 +2158,13 @@ impl Inferer<'_> {
                     .map(|(n, t)| (n.clone(), self.defer_type_params(t)))
                     .collect(),
             ),
+            Ty::Dyn { def, .. } if self.defs.get(*def).kind == DefKind::TraitParam => {
+                Ty::Deferred {
+                    base: Box::new(ty.clone()),
+                    member: None,
+                    path: Vec::new(),
+                }
+            }
             Ty::Dyn { def, assoc } => Ty::Dyn {
                 def: *def,
                 assoc: assoc
@@ -3695,9 +3739,18 @@ impl Inferer<'_> {
                 stamp,
             } => {
                 let head = self.cx.shallow(self_ty);
-                if !matches!(head, Ty::Deferred { .. }) {
+                // A bound on a `<trait Tr>` parameter says nothing until a
+                // call passes the trait: each instantiation checks it.
+                let on_trait_param = self.defs.get(*trait_def).kind == DefKind::TraitParam
+                    && !matches!(head, Ty::Var(_));
+                if !matches!(head, Ty::Deferred { .. }) && !on_trait_param {
                     return None;
                 }
+                let head = if on_trait_param {
+                    self.cx.resolve(self_ty)
+                } else {
+                    head
+                };
                 let args: Vec<Ty> = args.iter().map(|a| self.cx.resolve(a)).collect();
                 if stamp.is_some() {
                     self.ast.set_meta(
@@ -4721,12 +4774,21 @@ impl Inferer<'_> {
             let Some(self_ty) = map.tys.get(&p).cloned() else {
                 continue;
             };
-            for t in self.param_bound_traits(p) {
+            for declared in self.param_bound_traits(p) {
                 let args: Vec<Ty> = self
-                    .bound_args(p, t)
+                    .bound_args(p, declared)
                     .iter()
                     .map(|a| self.subst_type_params(a, map))
                     .collect();
+                // `T: Tr` with `Tr` a `trait` parameter: the trait passed for
+                // it. One the call did not pass was already reported.
+                let t = match self.defs.get(declared).kind {
+                    DefKind::TraitParam => match map.traits.get(&declared) {
+                        Some(&t) => t,
+                        None => continue,
+                    },
+                    _ => declared,
+                };
                 self.cx.register(Obligation::Trait {
                     self_ty: self_ty.clone(),
                     trait_def: t,
@@ -7304,9 +7366,7 @@ impl Inferer<'_> {
                 }
             }
         }
-        let inst = self
-            .instantiate_parts(callee, &sig, method, targs, self_subst)
-            .0;
+        let (mut inst, map) = self.instantiate_parts(callee, &sig, method, targs, self_subst);
         // Everything up to and including the `self` parameter below stays in the
         // **representation's** terms when rebinding. That is not a detail: the
         // representation may itself be generic — `str` inherits from
@@ -7319,9 +7379,26 @@ impl Inferer<'_> {
         };
         // Bind the `self` parameter to the receiver, and record what the call
         // site has to do to the receiver expression to produce it.
+        let mut params = params;
+        let mut ret = ret;
         if let Some(self_param) = params.first() {
             let p = self_param.clone();
             self.unify_self_param(&p, recv);
+            // A `dyn Tr` over an impl's `<trait Tr>` parameter names the trait
+            // only once the receiver solved `Tr`: substitute again.
+            if self.mentions_trait_param(&sig) {
+                inst = self.subst_type_params(&sig, &map);
+                self.types.insert(callee, inst.clone());
+                if let Ty::Func {
+                    params: p2,
+                    ret: r2,
+                    ..
+                } = self.cx.shallow(&inst)
+                {
+                    params = p2;
+                    ret = r2;
+                }
+            }
             let adjust = self.recv_adjust(&p, recv);
             // `self_ty` is what the receiver expression must *become*, and for an
             // inherited method that is the representation: lowering casts through
@@ -7462,7 +7539,11 @@ impl Inferer<'_> {
                 .get(i)
                 .copied()
                 .filter(|&a| !matches!(self.ast.node(a).kind, NodeKind::TypeHole));
-            if self.defs.get(p).kind == DefKind::ConstParam {
+            if self.defs.get(p).kind == DefKind::TraitParam {
+                if let Some(t) = self.trait_arg(p, arg, at) {
+                    map.traits.insert(p, t);
+                }
+            } else if self.defs.get(p).kind == DefKind::ConstParam {
                 let k = match arg {
                     Some(a) => self.const_arg(p, a),
                     None => self.cx.fresh_const(),
@@ -7507,9 +7588,10 @@ impl Inferer<'_> {
         if !order.is_empty() {
             let args = order
                 .iter()
-                .map(|d| match map.consts.get(d) {
-                    Some(k) => GenericArg::Const(k.clone()),
-                    None => GenericArg::Ty(map.tys.get(d).cloned().unwrap_or(Ty::Error)),
+                .map(|d| match (map.consts.get(d), map.traits.get(d)) {
+                    (Some(k), _) => GenericArg::Const(k.clone()),
+                    (_, Some(t)) => GenericArg::Trait(*t),
+                    _ => GenericArg::Ty(map.tys.get(d).cloned().unwrap_or(Ty::Error)),
                 })
                 .collect();
             self.ast.set_meta(at, Instantiation(args));
@@ -7542,6 +7624,52 @@ impl Inferer<'_> {
         self.register_bounds(at, &params, &map);
         let inst = self.subst_type_params(sig, &map);
         (inst, map)
+    }
+
+    /// A type's argument in a `<trait Tr>` slot, `Show` in `Pair.<Show>`: the
+    /// trait (or a `trait` parameter in scope) as a nominal with no arguments.
+    fn trait_type_arg(&mut self, file: FileId, param: DefId, arg: NodeId) -> Ty {
+        let def = self
+            .type_head_def_in(file, arg)
+            .map(|d| self.defs.resolve_alias(d))
+            .filter(|&d| matches!(self.defs.get(d).kind, DefKind::Trait | DefKind::TraitParam));
+        match def {
+            Some(def) => Ty::Nominal {
+                def,
+                args: Vec::new(),
+            },
+            None => {
+                let msg = format!(
+                    "the `trait` generic parameter `{}` takes a trait",
+                    self.defs.get(param).name
+                );
+                self.report_in(file, arg, msg);
+                Ty::Error
+            }
+        }
+    }
+
+    /// Read the explicit `.<...>` argument in a `<trait Tr>` parameter's slot:
+    /// a trait, or a `trait` parameter of the function around the call. It
+    /// is never inferred.
+    fn trait_arg(&mut self, param: DefId, arg: Option<NodeId>, at: NodeId) -> Option<DefId> {
+        let name = self.defs.get(param).name.clone();
+        let Some(arg) = arg else {
+            let msg = format!(
+                "the `trait` generic parameter `{name}` must be passed explicitly: `.<SomeTrait, ...>`"
+            );
+            self.report(at, msg);
+            return None;
+        };
+        let def = self
+            .type_head_def_in(self.file, arg)
+            .map(|d| self.defs.resolve_alias(d))
+            .filter(|&d| matches!(self.defs.get(d).kind, DefKind::Trait | DefKind::TraitParam));
+        if def.is_none() {
+            let msg = format!("the `trait` generic parameter `{name}` takes a trait");
+            self.report(arg, msg);
+        }
+        def
     }
 
     /// Read one explicit `.<...>` argument in a `const` parameter's slot, and
@@ -7652,8 +7780,14 @@ impl Inferer<'_> {
     ) {
         match ty {
             Ty::Nominal { def, args } => {
+                // A `<trait Tr>` parameter of an impl stands in its target's
+                // arguments (`Pair.<Tr>`) as a nominal, and is solved like a
+                // type parameter: to the trait's own nominal.
                 if args.is_empty()
-                    && self.defs.get(*def).kind == DefKind::TypeParam
+                    && matches!(
+                        self.defs.get(*def).kind,
+                        DefKind::TypeParam | DefKind::TraitParam
+                    )
                     && !self.defs.get(*def).opaque
                 {
                     if !out.contains(def) {
@@ -7694,8 +7828,24 @@ impl Inferer<'_> {
                 }
                 self.collect_generic_params(ret, out, consts);
             }
+            Ty::Dyn { def, assoc } => {
+                if self.defs.get(*def).kind == DefKind::TraitParam && !out.contains(def) {
+                    out.push(*def);
+                }
+                for (_, t) in assoc {
+                    self.collect_generic_params(t, out, consts);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Whether `ty` has a `dyn Tr` over a `<trait Tr>` parameter in it.
+    fn mentions_trait_param(&self, ty: &Ty) -> bool {
+        let (mut out, mut consts) = (Vec::new(), Vec::new());
+        self.collect_generic_params(ty, &mut out, &mut consts);
+        out.iter()
+            .any(|&d| self.defs.get(d).kind == DefKind::TraitParam)
     }
 
     fn subst_type_params(&self, ty: &Ty, map: &Subst) -> Ty {
@@ -7748,6 +7898,22 @@ impl Inferer<'_> {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.subst_type_params(inner, map))),
+            // `dyn Tr` with `Tr` a `trait` parameter: the trait passed for it.
+            Ty::Dyn { def, assoc } => Ty::Dyn {
+                def: map
+                    .traits
+                    .get(def)
+                    .copied()
+                    .or_else(|| match map.tys.get(def).map(|t| self.cx.resolve(t)) {
+                        Some(Ty::Nominal { def: t, args }) if args.is_empty() => Some(t),
+                        _ => None,
+                    })
+                    .unwrap_or(*def),
+                assoc: assoc
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.subst_type_params(t, map)))
+                    .collect(),
+            },
             Ty::Deferred { base, member, path } => Ty::Deferred {
                 base: Box::new(self.subst_type_params(base, map)),
                 member: *member,
@@ -7923,6 +8089,14 @@ impl Inferer<'_> {
             // here unifies with whatever the slot wants, so `let p: *mut T :=
             // mem` would type-check silently and reach code generation as
             // nothing at all.
+            DefKind::TraitParam => {
+                let msg = format!(
+                    "`{}` is a `trait` generic parameter — a trait, not a value",
+                    self.defs.get(def).name
+                );
+                self.report(node, msg);
+                Ty::Error
+            }
             kind @ (DefKind::Namespace | DefKind::Trait) => {
                 let name = self.written_path_in(self.file, node, def);
                 self.report(node, format!("`{name}` is a {}, not a value", kind.label()));
@@ -9732,13 +9906,41 @@ impl Inferer<'_> {
                 }
             }
             DefKind::Struct | DefKind::Enum | DefKind::Trait => {
-                let mut args: Vec<Ty> = generic_args
+                let params = self.type_param_defs(def);
+                let positional: Vec<NodeId> = generic_args
                     .iter()
-                    .filter(|&&a| {
+                    .copied()
+                    .filter(|&a| {
                         !matches!(self.asts[&file].node(a).kind, NodeKind::AssocBinding { .. })
                     })
-                    .map(|&a| self.ty_from_node_in(file, a))
                     .collect();
+                if positional.len() > params.len() && kind != DefKind::Trait {
+                    let msg = format!(
+                        "`{}` takes {} generic argument(s) but {} were supplied",
+                        self.defs.canonical_string(def),
+                        params.len(),
+                        positional.len()
+                    );
+                    self.report_in(file, positional[params.len()], msg);
+                }
+                let mut args: Vec<Ty> = Vec::new();
+                // A trait's own arguments past its parameters are its
+                // associated types', read below.
+                let taken = if kind == DefKind::Trait {
+                    positional.len()
+                } else {
+                    params.len()
+                };
+                for (i, &a) in positional.iter().enumerate().take(taken) {
+                    // A `<trait Tr>` slot takes a trait, which stands in the
+                    // type's arguments as the trait's own nominal.
+                    match params.get(i) {
+                        Some(&p) if self.defs.get(p).kind == DefKind::TraitParam => {
+                            args.push(self.trait_type_arg(file, p, a));
+                        }
+                        _ => args.push(self.ty_from_node_in(file, a)),
+                    }
+                }
                 // Record `<Assoc = T>` constraints alongside.
                 for &a in generic_args {
                     self.record_generic_arg_in(file, a);
@@ -9746,10 +9948,22 @@ impl Inferer<'_> {
                 // A generic type named without (all of) its arguments — `Box` for
                 // `Box.<T>` — gets a fresh variable per missing parameter, so the
                 // use site infers them. Naming none of them is the common case:
-                // `Box { item: 4 }`.
-                let declared = self.type_param_defs(def).len();
-                while args.len() < declared {
-                    args.push(self.cx.fresh());
+                // `Box { item: 4 }`. A trait is never inferred.
+                for &p in params.iter().skip(args.len()) {
+                    if self.defs.get(p).kind == DefKind::TraitParam && kind == DefKind::Trait {
+                        args.push(Ty::Error);
+                    } else if self.defs.get(p).kind == DefKind::TraitParam {
+                        let msg = format!(
+                            "the `trait` generic parameter `{}` of `{}` must be passed explicitly: `{}.<SomeTrait, ...>`",
+                            self.defs.get(p).name,
+                            self.defs.get(def).name,
+                            self.defs.get(def).name,
+                        );
+                        self.report_in(file, node, msg);
+                        args.push(Ty::Error);
+                    } else {
+                        args.push(self.cx.fresh());
+                    }
                 }
                 Ty::Nominal { def, args }
             }
@@ -9780,6 +9994,14 @@ impl Inferer<'_> {
             DefKind::ConstParam => {
                 let msg = format!(
                     "`{}` is a `const` generic parameter — a value, not a type",
+                    self.defs.get(def).name
+                );
+                self.report_in(file, node, msg);
+                Ty::Error
+            }
+            DefKind::TraitParam => {
+                let msg = format!(
+                    "`{}` is a `trait` generic parameter — a trait, not a type; write `dyn {0}` for a trait object or use it as a bound",
                     self.defs.get(def).name
                 );
                 self.report_in(file, node, msg);
@@ -10855,7 +11077,22 @@ impl Inferer<'_> {
         // coercion needs. Monomorphization substitutes the real type here and
         // builds the vtable from it, so by the time a vtable is wanted the
         // question has an ordinary answer.
-        if !self.param_has_bound(&concrete, trait_def)
+        // A pointee known only per copy, or a `<trait Tr>` parameter's object:
+        // whether the impl exists is a question each instantiation answers.
+        if matches!(concrete, Ty::Deferred { .. })
+            || self.defs.get(trait_def).kind == DefKind::TraitParam
+        {
+            let mut bounds = self
+                .ast
+                .meta::<crate::ir::DeferredBounds>(node)
+                .unwrap_or_default();
+            bounds.0.push(crate::ir::DeferredBound {
+                self_ty: self.cx.resolve(&concrete),
+                trait_def,
+                args: Vec::new(),
+            });
+            self.ast.set_meta(node, bounds);
+        } else if !self.param_has_bound(&concrete, trait_def)
             && !matches!(self.select(&concrete, trait_def, &[]), Select::Ok(_))
         {
             return false;
@@ -11083,6 +11320,9 @@ struct OpenedSelf {
 struct Subst {
     tys: HashMap<DefId, Ty>,
     consts: HashMap<DefId, Const>,
+    /// What each `<trait Tr>` parameter stands for: a trait, or another
+    /// function's trait parameter passed on.
+    traits: HashMap<DefId, DefId>,
 }
 
 impl Subst {
@@ -11091,6 +11331,7 @@ impl Subst {
         Subst {
             tys,
             consts: HashMap::new(),
+            traits: HashMap::new(),
         }
     }
 }

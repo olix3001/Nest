@@ -435,6 +435,9 @@ impl<'a> ConstEval<'a> {
                 crate::sema::infer::GenericArg::Ty(t) => {
                     ty_frame.tys.insert(*p, self.substituted(t));
                 }
+                crate::sema::infer::GenericArg::Trait(t) => {
+                    ty_frame.traits.insert(*p, *t);
+                }
             }
         }
         Some((frame, ty_frame))
@@ -824,6 +827,9 @@ impl<'a> ConstEval<'a> {
                     // calls passes `T` along, and each link has to resolve it
                     // against where it came from rather than pass the name on.
                     ty_frame.tys.insert(*p, self.substituted(t));
+                }
+                crate::sema::infer::GenericArg::Trait(t) => {
+                    ty_frame.traits.insert(*p, *t);
                 }
             }
         }
@@ -1426,7 +1432,9 @@ impl<'a> ConstEval<'a> {
         let crate::sema::infer::Instantiation(args) = self.meta.get(at)?;
         let ty = match args.first()? {
             crate::sema::infer::GenericArg::Ty(t) => t.clone(),
-            crate::sema::infer::GenericArg::Const(_) => return None,
+            crate::sema::infer::GenericArg::Const(_) | crate::sema::infer::GenericArg::Trait(_) => {
+                return None;
+            }
         };
         // Inside a generic `#const` body the argument is the enclosing
         // function's own parameter — `size_of.<T>()` in `func <T> ()`. What the

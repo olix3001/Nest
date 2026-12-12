@@ -915,7 +915,9 @@ impl<'a> Decls<'a> {
             .filter(|&&g| {
                 matches!(
                     ast.node(g).kind,
-                    NodeKind::GenericTypeParam { .. } | NodeKind::GenericConstParam { .. }
+                    NodeKind::GenericTypeParam { .. }
+                        | NodeKind::GenericConstParam { .. }
+                        | NodeKind::GenericTraitParam { .. }
                 )
             })
             .filter_map(|&g| self.def_of(file, g))

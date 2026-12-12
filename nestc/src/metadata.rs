@@ -512,6 +512,9 @@ impl Walker<'_> {
         if def.kind == DefKind::ConstParam {
             out.insert("const".into(), true.into());
         }
+        if def.kind == DefKind::TraitParam {
+            out.insert("trait".into(), true.into());
+        }
         let bounds = self.bounds(g);
         if !bounds.is_empty() {
             out.insert("bounds".into(), Value::Array(bounds));
@@ -867,6 +870,8 @@ impl <T: Default> Show for T {
 
 @public apply :: #inline func <A, F: Func(A) -> i32> (f: F, a: A) -> i32 { return f(a) }
 
+@public call :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+
 { Default } :: import <core/default>
 ";
         let session = crate::sema::analyze_source("main", src, &[]);
@@ -919,6 +924,10 @@ impl <T: Default> Show for T {
             bound.ends_with("Func.<Args = (A), Output = i32>"),
             "{bound}"
         );
+
+        let call = named("call");
+        assert_eq!(call["generics"][0], json!({ "name": "Tr", "trait": true }));
+        assert_eq!(call["generics"][1]["bounds"][0], "Tr");
 
         assert_eq!(named("things")["doc"], "Things.");
 

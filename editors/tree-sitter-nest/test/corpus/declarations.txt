@@ -396,3 +396,68 @@ twice :: func (s: *impl Shape, xs: []impl Shape) -> (*impl Shape, impl Func(i32)
                     (identifier))
                   (expression_statement
                     (identifier)))))))))))
+
+================================================================================
+Trait and const generic parameters
+================================================================================
+
+call :: func <trait Tr, T: Tr, const N: usize> (x: *T) -> *dyn Tr { return x }
+Pair :: struct <trait Tr> { a: *dyn Tr }
+impl <trait Tr> Pair.<Tr> { }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (declaration
+    (const_binding
+      (identifier)
+      (func_expression
+        (generic_parameters
+          (generic_parameter
+            (type_identifier))
+          (generic_parameter
+            (type_identifier)
+            (bounds
+              (type_path
+                (type_identifier))))
+          (generic_parameter
+            (identifier)
+            (type_path
+              (type_identifier))))
+        (parameters
+          (parameter
+            (identifier)
+            (pointer_type
+              (type_path
+                (type_identifier)))))
+        (pointer_type
+          (dyn_type
+            (type_path
+              (type_identifier))))
+        (block
+          (return_statement
+            (identifier))))))
+  (declaration
+    (const_binding
+      (identifier)
+      (struct_type
+        (generic_parameters
+          (generic_parameter
+            (type_identifier)))
+        (field_list
+          (field_declaration
+            (field_identifier)
+            (pointer_type
+              (dyn_type
+                (type_path
+                  (type_identifier)))))))))
+  (impl_block
+    (generic_parameters
+      (generic_parameter
+        (type_identifier)))
+    (type_path
+      (type_identifier)
+      (generic_arguments
+        (type_path
+          (type_identifier))))
+    (item_body)))
