@@ -347,6 +347,19 @@ zeros :: func <const N: usize> () -> [N]u8 { ... }      // value param used in a
   Aggregates are **not** const parameters: a struct or an array as a generic
   argument would put structural equality of arbitrary values into type identity,
   which is a much larger promise than comparing two primitives.
+- `trait Tr` — a **trait** parameter: the call site passes a trait for it,
+  always explicitly (`f.<Show, i32>(x)`; it is never inferred). `Tr` may be
+  used as a bound (`<trait Tr, T: Tr>`, combined as `T: Tr + Clone`), in
+  `dyn Tr`, and passed on as another function's trait argument
+  (`g.<Tr, T>(x)`). It is neither a type nor a value: `x: Tr` and `let t :=
+  Tr` are errors. A function with a trait parameter is checked per
+  instantiation throughout: what its body does with a value whose type
+  involves a generic parameter (a method, a field, an operator, a bound of a
+  generic it is passed to, a conversion to `*dyn Tr`) is checked in each
+  instantiation, with the passed trait substituted, and an error there names
+  the instantiation. A method name that several traits of the concrete type
+  declare is the passed trait's. Each trait passed makes a distinct
+  instantiation. A trait parameter is accepted on functions only.
 - Generic parameters are compile-time values; the language **monomorphizes**
   (each instantiation generates specialized code), which enables the LLVM backend
   and reflection over `T`. Runtime polymorphism is opt-in via `dyn Trait` (see

@@ -1642,6 +1642,48 @@ fn comptime_member_loops_reach_through_each_member() {
     );
 }
 
+/// `<trait Tr>` parameters: one function per trait passed, a method called
+/// through the bound resolved in that trait, `dyn Tr` and passing it on.
+#[test]
+fn trait_generic_parameters_are_instantiated_per_trait() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // pick: A 1 + B 20; call: 4 + 1 and P 3 * 10; fwd: 10 + 1; dyn: 7 + 1
+    // and P 2 * 10. 21 + 35 + 11 + 28 = 95.
+    links_and_runs(
+        "A :: trait { get :: func (self: *Self) -> i32 }
+         B :: trait { get :: func (self: *Self) -> i32 }
+         impl A for i32 { get :: func (self: *Self) -> i32 { return 1 } }
+         impl B for i32 { get :: func (self: *Self) -> i32 { return 20 } }
+         Show :: trait { show :: func (self: *Self) -> i32 }
+         impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+         P :: struct { x: i32 }
+         impl Show for P { show :: func (self: *Self) -> i32 { return self.x * 10 } }
+         pick :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.get() }
+         call :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+         fwd :: func <trait Tr, T: Tr> (x: *T) -> i32 { return call.<Tr, T>(x) }
+         make :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+         pass :: func <trait Tr> (d: *dyn Tr) -> *dyn Tr { return d }
+         use_dyn :: func (d: *dyn Show) -> i32 { return d.show() }
+         main :: func () -> i32 {
+          let z: i32 := 0
+          let four: i32 := 4
+          let ten: i32 := 10
+          let seven: i32 := 7
+          let p := P { x: 3 }
+          let q := P { x: 2 }
+          let a := pick.<A, i32>(&z) + pick.<B, i32>(&z)
+          let b := call.<Show, i32>(&four) + call.<Show, P>(&p)
+          let c := fwd.<Show, i32>(&ten)
+          let d := use_dyn(make.<Show, i32>(&seven)) + use_dyn(pass.<Show>(make.<Show, P>(&q)))
+          return a + b + c + d
+         }
+",
+        95,
+    );
+}
+
 /// Inside a type dependent `comptime` body a value of a generic parameter's
 /// type is checked per instantiation: operators, literals, fields and methods
 /// on a plain `T` work in the copies that keep them, a function may return

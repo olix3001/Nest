@@ -622,6 +622,8 @@ pub enum NodeKind {
     },
     /// `const name: ty` — a compile-time value parameter.
     GenericConstParam { name: Symbol, ty: NodeId },
+    /// `trait name` — a trait parameter: a call site passes a trait for it.
+    GenericTraitParam { name: Symbol },
     /// `T + U + ...` — a `+`-separated list of trait bounds; ids are type nodes.
     Bounds { bounds: Vec<NodeId> },
     /// `name: ty [':=' default]` — a function parameter (`ty` optional for
@@ -725,6 +727,7 @@ impl NodeKind {
             | Path { .. }
             | TypeHole
             | Import { .. }
+            | GenericTraitParam { .. }
             | WildcardPat
             | GlobPat
             | BindingPat { .. }

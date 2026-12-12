@@ -198,6 +198,7 @@ pub fn summary(ast: &Ast, id: NodeId) -> String {
         ImplType { .. } => "ImplType".into(),
         GenericTypeParam { name, .. } => format!("GenericTypeParam {name}"),
         GenericConstParam { name, .. } => format!("GenericConstParam const {name}"),
+        GenericTraitParam { name } => format!("GenericTraitParam trait {name}"),
         Bounds { .. } => "Bounds +".into(),
         Param { name, ty, default } => {
             // Children print in `ty, default` order; the tag says which are there

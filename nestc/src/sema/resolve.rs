@@ -410,7 +410,7 @@ impl Resolver<'_> {
                     captures: None,
                 });
                 self.push_scope();
-                self.bind_generics(&generics);
+                self.bind_generics_of_func(&generics);
                 self.resolve_generics(&generics);
                 for p in &params {
                     if self.self_ty.is_empty() && self.is_bare_self(*p) {
@@ -668,7 +668,7 @@ impl Resolver<'_> {
                 // Only a trait has a vtable; `dyn i32` is not a trait object.
                 if let Some(Resolution::Def(d)) = self.ast.meta::<Resolution>(inner) {
                     let d = self.defs.resolve_alias(d);
-                    if self.defs.get(d).kind != DefKind::Trait {
+                    if !matches!(self.defs.get(d).kind, DefKind::Trait | DefKind::TraitParam) {
                         let msg = format!(
                             "`{}` is not a trait, so `dyn` does not apply to it",
                             self.defs.canonical_string(d)
@@ -1351,7 +1351,7 @@ impl Resolver<'_> {
             return None;
         };
         let t = self.defs.resolve_alias(t);
-        (self.defs.get(t).kind == DefKind::Trait).then_some(t)
+        matches!(self.defs.get(t).kind, DefKind::Trait | DefKind::TraitParam).then_some(t)
     }
 
     fn public_member(&self, base: DefId, name: &Symbol) -> Option<DefId> {
@@ -1374,12 +1374,28 @@ impl Resolver<'_> {
 
     fn bind_generics(&mut self, generics: &[NodeId]) {
         for &g in generics {
+            let kind = self.ast.node(g).kind.clone();
+            if let NodeKind::GenericTraitParam { name } = kind {
+                let msg = format!(
+                    "`trait {name}` parameters are supported on functions only, not on a type declaration or an `impl` yet"
+                );
+                self.report(g, msg);
+            }
+        }
+        self.bind_generics_of_func(generics);
+    }
+
+    /// [`Resolver::bind_generics`] for a function, which may take `<trait Tr>`
+    /// parameters.
+    fn bind_generics_of_func(&mut self, generics: &[NodeId]) {
+        for &g in generics {
             // A `<const N: T>` parameter is a compile-time *value*, not a
             // type, so it gets its own kind: `N` may be used where a value is
             // expected and as the length in `[N]T`, but never as a type.
             let (name, kind) = match &self.ast.node(g).kind {
                 NodeKind::GenericTypeParam { name, .. } => (name.clone(), DefKind::TypeParam),
                 NodeKind::GenericConstParam { name, .. } => (name.clone(), DefKind::ConstParam),
+                NodeKind::GenericTraitParam { name } => (name.clone(), DefKind::TraitParam),
                 _ => continue,
             };
             self.introduce(name, kind, g);
@@ -1589,7 +1605,11 @@ impl Resolver<'_> {
         let kind = self.defs.get(def).kind;
         if !matches!(
             kind,
-            DefKind::Local | DefKind::Param | DefKind::TypeParam | DefKind::ConstParam
+            DefKind::Local
+                | DefKind::Param
+                | DefKind::TypeParam
+                | DefKind::ConstParam
+                | DefKind::TraitParam
         ) {
             return true;
         }
@@ -1598,7 +1618,7 @@ impl Resolver<'_> {
         };
         if self.item_floors.last().is_some_and(|&floor| frame < floor) {
             let msg = match kind {
-                DefKind::TypeParam | DefKind::ConstParam => format!(
+                DefKind::TypeParam | DefKind::ConstParam | DefKind::TraitParam => format!(
                     "`{name}` is a generic parameter of the function around this local \
                      item, and a local item cannot use it"
                 ),

@@ -1126,6 +1126,80 @@ run :: func () {
 }
 
 #[test]
+fn trait_generic_parameters_are_passed_explicitly_and_checked_per_instantiation() {
+    // `<trait Tr>` takes a trait at each call; a bound on it, the methods it
+    // promises, `dyn Tr` and passing it on are checked in each instantiation.
+    let src = "Show :: trait { show :: func (self: *Self) -> i32 }
+Twice :: trait { twice :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+impl Twice for i32 { twice :: func (self: *Self) -> i32 { return self.* * 2 } }
+call :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+fwd :: func <trait Tr, T: Tr> (x: *T) -> i32 { return call.<Tr, T>(x) }
+make :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+pass :: func <trait Tr> (d: *dyn Tr) -> *dyn Tr { return d }
+main :: func () -> i32 {
+  let n: i32 := 3
+  let _ := pass.<Twice>(make.<Twice, i32>(&n))
+  return call.<Show, i32>(&n) + fwd.<Show, i32>(&n)
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+#[test]
+fn a_bound_on_a_trait_parameter_is_checked_per_instantiation() {
+    let src = "Show :: trait { show :: func (self: Self) -> i32 }
+Twice :: trait { twice :: func (self: Self) -> i32 }
+impl Show for i32 { show :: func (self: Self) -> i32 { return self + 1 } }
+id :: func <trait Tr, T: Tr> (x: T) -> T { return x }
+g :: func <trait Tr, T> (x: T) -> T { return id.<Tr, T>(x) }
+";
+    // At a call that passes the trait, as any bound.
+    let s = analyze1(&format!(
+        "{src}run :: func () {{ let _ := id.<Twice, i32>(1) }}\n"
+    ));
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`i32` does not implement `Twice`"), "{d}");
+    // Through a generic caller, in the instantiation that passes it.
+    let s = analyze1(&format!(
+        "{src}run :: func () {{ let _ := g.<Show, i32>(1)\n let _ := g.<Twice, i32>(1) }}\n"
+    ));
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(
+        d.contains("`i32` does not implement `Twice`, which this call needs"),
+        "{d}"
+    );
+    assert!(d.contains("in `g.<Twice, i32>`"), "{d}");
+    assert!(!d.contains("g.<Show, i32>"), "{d}");
+}
+
+#[test]
+fn a_trait_parameter_is_neither_a_type_nor_a_value() {
+    let src = "Show :: trait { show :: func (self: Self) -> i32 }
+f :: func <trait Tr> (x: Tr) -> i32 { return 0 }
+g :: func <trait Tr> () -> i32 { let t := Tr; return 0 }
+S :: struct <trait Tr> { x: i32 }
+h :: func <trait Tr, T: Tr> (x: T) -> T { return x }
+run :: func () {
+  let _ := h.<i32, i32>(1)
+  let _ := h(1)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    for want in [
+        "`Tr` is a `trait` generic parameter — a trait, not a type",
+        "`Tr` is a `trait` generic parameter — a trait, not a value",
+        "the `trait` generic parameter `Tr` takes a trait",
+        "the `trait` generic parameter `Tr` must be passed explicitly",
+        "`trait Tr` parameters are supported on functions only",
+    ] {
+        assert!(d.contains(want), "{want}: {d}");
+    }
+}
+
+#[test]
 fn generic_code_outside_comptime_bodies_is_typed_as_before() {
     // Per-copy typing is confined to type dependent `comptime` bodies: a
     // generic function without one, and the code around one, has no type

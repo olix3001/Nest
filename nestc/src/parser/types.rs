@@ -352,7 +352,7 @@ impl Parser {
         params
     }
 
-    /// `const ident ':' type` (value param) or `ident [ ':' bounds ]` (type param).
+    /// `const ident ':' type` (value param), `trait ident` (trait param) or `ident [ ':' bounds ]` (type param).
     fn parse_generic_param(&mut self) -> NodeId {
         let start = self.cur_span();
         if self.eat(&TokenKind::ConstKw) {
@@ -361,6 +361,10 @@ impl Parser {
             let ty = self.parse_type();
             let span = start.to(self.node_span(ty));
             return self.alloc(span, NodeKind::GenericConstParam { name, ty });
+        }
+        if self.eat(&TokenKind::TraitKw) {
+            let name = self.expect_ident();
+            return self.alloc(start, NodeKind::GenericTraitParam { name });
         }
         let mut name = self.expect_ident();
         // `Self.Item: Ord` — a bound on the trait's associated type, which

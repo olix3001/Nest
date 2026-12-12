@@ -229,7 +229,11 @@ pub fn hover(s: &Session, file: FileId, found: Found) -> String {
 fn container(d: &Def) -> Option<String> {
     if matches!(
         d.kind,
-        DefKind::Local | DefKind::Param | DefKind::TypeParam | DefKind::ConstParam
+        DefKind::Local
+            | DefKind::Param
+            | DefKind::TypeParam
+            | DefKind::ConstParam
+            | DefKind::TraitParam
     ) {
         return None;
     }

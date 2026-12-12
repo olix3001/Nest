@@ -102,6 +102,10 @@ pub enum DefKind {
     /// constant, not a type (§5). It names a value in the body and a length in
     /// a type such as `[N]T`.
     ConstParam,
+    /// A generic **trait** parameter (`<trait Tr>`): a trait a call site
+    /// passes, usable as a bound (`T: Tr`) and in `dyn Tr`, never as a type
+    /// or a value (§5).
+    TraitParam,
     /// A block-local `let` / `const` / `::` binding, or a pattern binding.
     Local,
     /// A name introduced by an `import` binding (see [`Def::alias`]).
@@ -143,6 +147,7 @@ impl DefKind {
             DefKind::Param => "param",
             DefKind::TypeParam => "typeparam",
             DefKind::ConstParam => "constparam",
+            DefKind::TraitParam => "traitparam",
             DefKind::Local => "local",
             DefKind::Import => "import",
             DefKind::Primitive => "primitive",

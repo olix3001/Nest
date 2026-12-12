@@ -146,6 +146,31 @@ Positional and `name = type` arguments mix freely: `Map.<K, Value = V>`.
 A call is held to its callee's bounds where it's written: passing a type
 that doesn't implement one is an error at the call site.
 
+### Trait parameters
+
+A `trait Tr` parameter takes a **trait**, so one function can work with
+whichever trait its caller names. Use it as a bound or in `dyn Tr`:
+
+```nest
+call   :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+fwd    :: func <trait Tr, T: Tr> (x: *T) -> i32 { return call.<Tr, T>(x) }
+erase  :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+
+let n := call.<Show, i32>(&five)
+```
+
+- The trait is always passed explicitly (`.<Show, i32>`); it is never
+  inferred.
+- `Tr` is not a type or a value: `x: Tr` is an error, `dyn Tr` is the trait
+  object type.
+- Because the trait isn't known until a call passes one, what the body does
+  with a value of a type bounded by `Tr` is checked for each call's trait
+  and types: `x.show()` must exist for the type and trait the caller
+  passed, and a method several traits declare is the one of the passed
+  trait. An error there names the instantiation, e.g. ``in `g.<Twice, i32>` ``.
+- Calling through a `*dyn Tr` whose trait is a parameter isn't supported
+  yet; a `*dyn Tr` can be returned and passed on.
+
 ### `.<...>` and inference
 
 Type arguments are usually inferred and the turbofish omitted. When
