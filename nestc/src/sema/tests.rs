@@ -12376,3 +12376,31 @@ main :: func () -> i32 { return cast.<i32>(sum(P { a: 1, b: true })) }
     let s = analyze1(src);
     assert!(!s.has_errors(), "{:#?}", s.diagnostics);
 }
+
+/// A trait passed for an impl's `<trait Tr>` picks, per copy, which of the
+/// receiver's same-named methods a `T: Tr` call means.
+#[test]
+fn a_type_trait_argument_breaks_a_method_name_tie_per_copy() {
+    let src = "Show :: trait { show :: func (self: *Self) -> i32 }
+Mine :: trait { show :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+impl Mine for i32 { show :: func (self: *Self) -> i32 { return self.* * 2 } }
+P :: struct { x: i32 }
+impl Show for P { show :: func (self: *Self) -> i32 { return self.x * 10 } }
+impl Mine for P { show :: func (self: *Self) -> i32 { return self.x } }
+Held :: struct <trait Tr, T: Tr> { item: T, d: *dyn Tr }
+impl <trait Tr, T: Tr> Held.<Tr, T> {
+    get :: func (self: *Self) -> i32 { return self.item.show() + self.d.show() }
+}
+@public main :: func () -> i32 {
+    let n: i32 := 3
+    let p := P { x: 2 }
+    let h := Held.<Mine, P> { item: p, d: &n }
+    return h.get()
+}
+";
+    let session = analyze_clean(src);
+    let mut residue = Vec::new();
+    crate::ir::check::residue::check(&session.defs, &session.ir_meta, &session.linked, &mut residue);
+    assert!(residue.is_empty(), "{residue:#?}");
+}

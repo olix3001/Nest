@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 31;
+pub const FORMAT: u32 = 32;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1125,6 +1125,101 @@ main :: func () -> i32 {
         assert!(has("xof.<bool>", &["0"]), "{names:#?}");
         assert!(has("width.<[3]u8>", &["3", "1000"]), "{names:#?}");
         assert!(has("width.<bool>", &["0"]), "{names:#?}");
+    }
+
+    /// `<trait Tr>` parameters on a library's functions, structs, enums and
+    /// impls, instantiated here with a trait of the library's and one of the
+    /// program's: the generic code is typed per copy where it is used, and
+    /// each trait passed makes its own symbols.
+    #[test]
+    fn trait_generic_parameters_from_a_library_are_instantiated_here() {
+        let tg = library(
+            "tg",
+            r#"@public Show :: trait { show :: func (self: *Self) -> i32 }
+impl Show for i32 { show :: func (self: *Self) -> i32 { return self.* + 1 } }
+@public call :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show() }
+@public make :: func <trait Tr, T: Tr> (x: *T) -> *dyn Tr { return x }
+@public Pair :: struct <trait Tr> { @public a: *dyn Tr, @public b: *dyn Tr }
+impl <trait Tr> Pair.<Tr> {
+    @public first :: func (self: *Self) -> *dyn Tr { return self.a }
+    @public both :: func (self: *Self) -> i32 { return self.a.show() + self.b.show() }
+}
+impl <trait Tr> Show for Pair.<Tr> {
+    show :: func (self: *Self) -> i32 { return 1000 }
+}
+@public Held :: struct <trait Tr, T: Tr> { @public item: T, @public d: *dyn Tr }
+impl <trait Tr, T: Tr> Held.<Tr, T> {
+    @public get :: func (self: *Self) -> i32 { return self.item.show() + self.d.show() }
+}
+@public Maybe :: enum <trait Tr> { None, Some(*dyn Tr) }
+@public peek :: func <trait Tr> (m: Maybe.<Tr>) -> i32 {
+    return m.match { .Some(d) => d.show(), .None => 0 }
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"tg :: import <tg>
+{ Show, Pair, Held, Maybe } :: import <tg>
+
+Mine :: trait { show :: func (self: *Self) -> i32 }
+impl Mine for i32 { show :: func (self: *Self) -> i32 { return self.* * 2 } }
+P :: struct { x: i32 }
+impl Show for P { show :: func (self: *Self) -> i32 { return self.x * 10 } }
+impl Mine for P { show :: func (self: *Self) -> i32 { return self.x } }
+
+main :: func () -> i32 {
+    let n: i32 := 3
+    let p := P { x: 2 }
+    let a := tg.call.<Show, i32>(&n) + tg.call.<Mine, P>(&p)
+    let d: *dyn Mine := tg.make.<Mine, i32>(&n)
+    let s := Pair.<Show> { a: &n, b: &p }
+    let t := Pair.<Mine> { a: &n, b: &p }
+    let u: *dyn Show := s.first()
+    let h := Held.<Mine, P> { item: p, d: &n }
+    let m: Maybe.<Mine> := .Some(d)
+    let e: Maybe.<Show> := .None
+    return a + d.show() + s.both() + t.both() + u.show() + s.show() + h.get() + tg.peek.<Mine>(m) + tg.peek.<Show>(e)
+}
+"#,
+            &[core(), &tg],
+        );
+        clean(&session, file);
+        let names: Vec<String> = session
+            .linked
+            .funcs()
+            .filter_map(|f| {
+                let inst = session.ir_meta.get::<crate::ir::mono::Instance>(f.id)?;
+                Some(format!("{} {}", inst.name, inst.symbol))
+            })
+            .collect();
+        let has = |part: &str| names.iter().any(|n| n.contains(part));
+        for part in [
+            "tg.call.<Show, i32>",
+            "tg.call.<Mine, P>",
+            "tg.make.<Mine, i32>",
+            "tg.Pair.<tg.Show>.first",
+            "tg.Pair.<tg.Show>.both",
+            "tg.Pair.<Mine>.both",
+            "tg.Pair.<tg.Show>.<as tg.Show>.show",
+            "tg.Held.<Mine, P>.get",
+            "tg.peek.<Mine>",
+            "tg.peek.<Show>",
+        ] {
+            assert!(has(part), "no `{part}` in {names:#?}");
+        }
+        // The symbols name the library's trait by its package, as the
+        // library's own instantiations of the same arguments do.
+        for (name, symbol) in [
+            ("tg.call.<Show, i32>", "_NC2tg4callIT2tg4ShowEi32E"),
+            ("tg.peek.<Show>", "_NC2tg4peekIT2tg4ShowEE"),
+            ("tg.Pair.<tg.Show>.first", "_NC2tg4PairIN2tg4ShowIEE5first"),
+        ] {
+            assert!(
+                names.contains(&format!("{name} {symbol}")),
+                "no `{name} {symbol}` in {names:#?}"
+            );
+        }
     }
 
     fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {

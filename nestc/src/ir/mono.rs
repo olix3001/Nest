@@ -406,6 +406,23 @@ struct Mono<'a> {
 }
 
 impl Mono<'_> {
+    /// The traits `args` pass for `<trait Tr>` parameters: a function's as
+    /// [`GenericArg::Trait`], a type's (as an impl method's instantiation
+    /// carries them) as the trait's own nominal type.
+    fn traits_passed(&self, args: &[GenericArg]) -> Vec<DefId> {
+        args.iter()
+            .filter_map(|a| match a {
+                GenericArg::Trait(t) => Some(*t),
+                GenericArg::Ty(Ty::Nominal { def, args })
+                    if args.is_empty() && self.defs.get(*def).kind == DefKind::Trait =>
+                {
+                    Some(*def)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// What `def` is generic over, or an empty list when it is concrete or
     /// inference never reached it.
     fn generics_of(&self, linked: &Linked, def: DefId) -> Vec<DefId> {
@@ -697,7 +714,7 @@ impl Mono<'_> {
         // `T` is concrete (see [`Ty::Deferred`]). A step this instantiation's
         // type does not have is reported where it is taken, if its branch
         // survives (see `Fixer`); its type is an error until then.
-        self.passed_traits = subst.traits.values().copied().collect();
+        self.passed_traits = self.traits_passed(args);
         let mut roots = Vec::new();
         super::Visitor::visit_function(
             &mut MemberBases {
@@ -760,15 +777,7 @@ impl Mono<'_> {
             .filter(|i| !i.args.is_empty())
             .map(|i| i.name.to_string());
         self.passed_traits = instance
-            .map(|i| {
-                i.args
-                    .iter()
-                    .filter_map(|a| match a {
-                        GenericArg::Trait(t) => Some(*t),
-                        _ => None,
-                    })
-                    .collect()
-            })
+            .map(|i| self.traits_passed(&i.args))
             .unwrap_or_default();
         // The decider looks methods and impls up through `self` while it
         // reports into these, so they are lent to it apart.

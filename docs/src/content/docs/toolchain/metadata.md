@@ -127,6 +127,7 @@ not just the variants' positions, meaning the program wrote some.
 [
   { "name": "T" },
   { "name": "N", "const": true },
+  { "name": "Tr", "trait": true },
   { "name": "F", "bounds": ["core.ops.Func.<Args = (*mut std.di.Scope), Output = T>"] }
 ]
 ```
