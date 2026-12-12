@@ -782,7 +782,7 @@ impl Cx<'_> {
             // learns no new case for a type no slot can hold.
             Ty::Opaque => LirTy::Void,
             // Substituted by monomorphization before anything is lowered.
-            Ty::MemberOf { .. } => LirTy::Void,
+            Ty::Deferred { .. } => LirTy::Void,
             // A literal's type survives only until inference is done with it
             // (§6.5); one here is a fold that did not happen, and the widest
             // machine type is the honest answer.

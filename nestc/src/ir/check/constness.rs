@@ -309,6 +309,9 @@ impl Cx<'_> {
             ExprKind::Ref { place, .. } => self
                 .non_const(place)
                 .or(Some((e.id, "taking an address is not constant".into()))),
+            // A compile-time pointer — a `comptime match` arm's `.Ptr(inner)` —
+            // points into the comptime heap, which is readable while compiling.
+            ExprKind::Deref { base } if matches!(base.kind, ExprKind::ConstParam(_)) => None,
             ExprKind::Deref { base } => self.non_const(base).or(Some((
                 e.id,
                 "reading through a pointer is not constant".into(),

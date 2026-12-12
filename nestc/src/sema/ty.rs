@@ -332,7 +332,7 @@ impl Const {
 }
 
 /// One step from a member selected per copy to a type reached from it (see
-/// [`Ty::MemberOf`]).
+/// [`Ty::Deferred`]).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MemberStep {
     /// The field `name` (or tuple position) of the value.
@@ -479,24 +479,29 @@ pub enum Ty {
     /// `*opaque`. `std/c` calls it `c.void`, which is the name a C programmer
     /// looks for.
     Opaque,
-    /// The type of `v.[m]` in a `comptime for m in type_info.<T>().members`
-    /// unrolled per instantiation (§6.14): the member of `base` that the loop
-    /// variable `param` selects.
+    /// A type known only per instantiation: what a value has inside a type
+    /// dependent `comptime` body (a `comptime if`/`match`/`for` decided per
+    /// instantiation, §6.14) when its type involves a generic parameter.
     ///
-    /// The body is typed once, before any copy exists, so the member's type is
-    /// not known there: it is opaque, the way a type parameter is, except that
-    /// nothing bounds it. What the body does with it — an operator, a trait
-    /// method, a bound of a generic it is passed to, a cast — is assumed to
-    /// hold and checked in each copy, once monomorphization has substituted
-    /// the concrete member type (see `ir::mono`). Nothing past that point sees
-    /// one.
+    /// Such a body is typed once, before any copy exists, and checked in each
+    /// copy that keeps it, so nothing is assumed about the type while typing:
+    /// not its bounds, not its operators, not its fields. What the body does
+    /// with it — an operator, a method, a field, a bound of a generic it is
+    /// passed to, a conversion, a literal — is recorded and checked in each
+    /// copy once monomorphization has substituted the concrete type (see
+    /// `ir::mono`). Nothing past that point sees one.
     ///
-    /// `path` is what the body reached from the member, each step known only
-    /// per copy too: `v.[m].x` is the field `x` of it, `v.[m].len()` what its
-    /// method `len` returns. Empty for the member itself.
-    MemberOf {
+    /// `member` is `None` for a value whose type is `base` itself, a generic
+    /// parameter (`v: T` read inside the body). It is the loop variable for
+    /// `v.[m]` in a `comptime for m in type_info.<T>().members`: the member of
+    /// `base` that the variable selects.
+    ///
+    /// `path` is what the body reached from the value, each step known only
+    /// per copy too: `v.x` is the field `x` of it, `v.len()` what its method
+    /// `len` returns. Empty for the value itself.
+    Deferred {
         base: Box<Ty>,
-        param: DefId,
+        member: Option<DefId>,
         path: Vec<MemberStep>,
     },
     /// A type that could not be determined; a diagnostic was already reported.
@@ -578,7 +583,7 @@ impl Ty {
             | Ty::Slice { inner, .. }
             | Ty::Array { inner, .. }
             | Ty::Spread(inner) => inner.mentions_error(),
-            Ty::MemberOf { base, .. } => base.mentions_error(),
+            Ty::Deferred { base, .. } => base.mentions_error(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_error),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (Ty::mentions_error)(t)),
             Ty::Struct(fields) => fields.iter().any(|(_, t)| t.mentions_error()),
@@ -605,7 +610,7 @@ impl Ty {
             Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Spread(inner) => {
                 inner.mentions_var()
             }
-            Ty::MemberOf { base, .. } => base.mentions_var(),
+            Ty::Deferred { base, .. } => base.mentions_var(),
             Ty::Array { len, inner, .. } => len.mentions_var() || inner.mentions_var(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_var),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (Ty::mentions_var)(t)),
@@ -627,7 +632,7 @@ impl Ty {
                 inner.mentions_const_param()
             }
             // The member a loop variable selects is substituted with it.
-            Ty::MemberOf { .. } => true,
+            Ty::Deferred { .. } => true,
             Ty::Array { len, inner, .. } => len.is_param() || inner.mentions_const_param(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_const_param),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| t.mentions_const_param()),
@@ -717,12 +722,15 @@ impl Ty {
             Ty::Void => "void".into(),
             Ty::Never => "never".into(),
             Ty::Opaque => "opaque".into(),
-            Ty::MemberOf { base, param, path } => {
-                let mut out = format!(
-                    "<member `{}` of {}>",
-                    defs.get(*param).name,
-                    base.display_with(defs, pinned)
-                );
+            Ty::Deferred { base, member, path } => {
+                let mut out = match member {
+                    Some(m) => format!(
+                        "<member `{}` of {}>",
+                        defs.get(*m).name,
+                        base.display_with(defs, pinned)
+                    ),
+                    None => base.display_with(defs, pinned),
+                };
                 for step in path {
                     match step {
                         MemberStep::Field(name) | MemberStep::Assoc { name, .. } => {
@@ -1159,9 +1167,9 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.name_literals(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.name_literals(&inner))),
-            Ty::MemberOf { base, param, path } => Ty::MemberOf {
+            Ty::Deferred { base, member, path } => Ty::Deferred {
                 base: Box::new(self.name_literals(&base)),
-                param,
+                member,
                 path,
             },
             Ty::Dyn { def, assoc } => Ty::Dyn {
@@ -1427,9 +1435,9 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.resolve(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.resolve(&inner))),
-            Ty::MemberOf { base, param, path } => Ty::MemberOf {
+            Ty::Deferred { base, member, path } => Ty::Deferred {
                 base: Box::new(self.resolve(&base)),
-                param,
+                member,
                 path,
             },
             Ty::Dyn { def, assoc } => Ty::Dyn {
@@ -1673,14 +1681,14 @@ impl InferCtxt {
             }
             (Ty::Spread(x), Ty::Spread(y)) => self.unify(x, y),
             (
-                Ty::MemberOf {
+                Ty::Deferred {
                     base: x,
-                    param: p,
+                    member: p,
                     path: xs,
                 },
-                Ty::MemberOf {
+                Ty::Deferred {
                     base: y,
-                    param: q,
+                    member: q,
                     path: ys,
                 },
             ) if p == q && xs == ys => self.unify(x, y),
@@ -1749,8 +1757,8 @@ impl InferCtxt {
             TyVarKind::Int => match ty {
                 Ty::Int { .. } => {}
                 // A member selected per copy may be a number: each copy checks
-                // that it is one (see `Ty::MemberOf`).
-                Ty::MemberOf { .. } => {}
+                // that it is one (see `Ty::Deferred`).
+                Ty::Deferred { .. } => {}
                 // A `distinct` type over an integer is one, for the purpose of
                 // what a literal may become (§2.4). Without this a `distinct`
                 // numeric would be unusable: every literal assigned to one would
@@ -1768,7 +1776,7 @@ impl InferCtxt {
                 _ => return Err((Ty::Var(v), ty.clone())),
             },
             TyVarKind::Float => match ty {
-                Ty::Float(_) | Ty::MemberOf { .. } => {}
+                Ty::Float(_) | Ty::Deferred { .. } => {}
                 Ty::Nominal { def, .. }
                     if matches!(self.numeric_distincts.get(def), Some(Ty::Float(_))) => {}
                 Ty::Var(w) if self.kind(*w) == TyVarKind::Float => {}
@@ -1806,7 +1814,7 @@ impl InferCtxt {
             | Ty::Slice { inner, .. }
             | Ty::Array { inner, .. }
             | Ty::Spread(inner) => self.occurs(v, &inner),
-            Ty::MemberOf { base, .. } => self.occurs(v, &base),
+            Ty::Deferred { base, .. } => self.occurs(v, &base),
             Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(v, e)),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (|e| self.occurs(v, e))(t)),
             Ty::Struct(fields) => fields.iter().any(|(_, t)| self.occurs(v, t)),
@@ -1894,9 +1902,9 @@ impl InferCtxt {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.finalize(&inner, on_ambiguous))),
-            Ty::MemberOf { base, param, path } => Ty::MemberOf {
+            Ty::Deferred { base, member, path } => Ty::Deferred {
                 base: Box::new(self.finalize(&base, on_ambiguous)),
-                param,
+                member,
                 path,
             },
             Ty::Struct(fields) => Ty::Struct(

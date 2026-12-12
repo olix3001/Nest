@@ -135,7 +135,9 @@ comptime for m in type_info.<Config>().members {
 Chooses the first arm that matches, while compiling. An arm is a literal, a
 variant without a payload (`.fast`), `_`, a name (bound to the value as a
 constant), or several of those joined with `|`. A value that no arm matches is a
-compile error. The arms that are not chosen are never checked.
+compile error. The arms that are not chosen are never checked. When the value
+depends on types, an arm may also bind a variant's payload (see
+[Values of a generic type](#values-of-a-generic-type-inside-a-comptime-body)).
 
 ```nest
 Mode :: enum { fast, small }
@@ -204,11 +206,74 @@ plural :: func <const N: usize> () -> str {
 `describe.<u32>()` contains only the first branch and `describe.<[4]u64>()` only
 the second. This works for generic functions from other packages too.
 
-Because the choice waits until types are known, every branch is type-checked
-once, for any `T`: each branch has to make sense for every type, the way both
-branches of an ordinary `if` do. The function also has to return on every path,
-as with an ordinary `if`. A `comptime match` like this does not need a `_` arm,
+## Values of a generic type inside a `comptime` body
+
+The body of a `comptime if`, `comptime match` or `comptime for` that asks about
+types is checked separately for every instantiation, and only in the
+instantiations that keep it. Inside it, a value whose type is a generic
+parameter (`v: T`, and `p: *T` or `s: []T` through it) has no known type while
+the function is written: everything done with it is checked once the type is
+known, in each copy that keeps the body. So a branch may use what only its
+types have:
+
+```nest
+{ type_info, type_id } :: import <core/reflect>
+
+bump :: func <T> (v: T) -> T {
+  comptime match type_info.<T>().kind {
+    .Int => { return v + 1 },
+    .Float => { return v * 2.0 },
+    _ => { return v },
+  }
+}
+
+text_len :: func <T> (v: T) -> usize {
+  comptime if type_id.<T>() == type_id.<str>() {
+    return v.len()
+  } else {
+    return 0
+  }
+}
+```
+
+`bump.<i32>` keeps only `v + 1`, and `bump.<f64>` only `v * 2.0`; neither is
+checked for the other's type. `text_len.<str>` calls `str`'s `len`, and
+`text_len.<bool>` returns `0`.
+
+In the copies that keep the body, a value of `T` works the way a value of the
+concrete type would: operators, literals (`return 0` from a `-> T`), its
+fields (`v.x`, written through a `*mut T` too), its methods, its type's own or
+a trait's, passing it to other functions and using it where another type is
+wanted. Nothing is assumed from `T`'s bounds there: `v.show()` is checked in
+each copy, whatever `T` promises. What does not fit is reported for the
+instantiation it does not fit, pointing at the line in the body.
+
+A function may return only from inside such a body: when every branch or arm
+returns, nothing has to follow it. A `comptime match` does not need a `_` arm,
 but using it with a value that no arm matches is an error.
+
+Only the body is checked per instantiation. The condition, and the code around
+the form, are checked once for any `T`, as in any generic function: a value
+that leaves the body is a `T` again there.
+
+In a `comptime match` that asks about types, an arm may bind a variant's
+payload by name. The names are constants in that arm, like the variable of a
+`comptime for`: an array length, a generic argument or the value of another
+`comptime` form.
+
+```nest
+{ type_info } :: import <core/reflect>
+
+describe :: func <T> () -> usize {
+  comptime match type_info.<T>().kind {
+    .Array(n, elem) => {
+      comptime if elem.size == 1 { return n } else { return n * elem.size }
+    },
+    .Ptr(_) => { return 8 },
+    _ => { return 0 },
+  }
+}
+```
 
 ## Looping by type
 
@@ -243,8 +308,9 @@ count_bytes :: func <T> () -> usize {
 `2`; `count_bytes.<u32>()` contains four. This works for generic functions from
 other packages too.
 
-The body is type-checked once, for every value of the loop variable, the way a
-generic function is checked once for every `T`. So the variable has to be an
+The body is typed once, for every value of the loop variable, before the copies
+exist (values of a generic type in it are checked per copy, see above). So the
+variable has to be an
 integer, `bool`, `char` or a member or variant description, the sequence's type has to be known where the loop is
 written (write an array literal's type: `[2]usize { A, B }`), and a local `::`
 constant or function inside the body cannot use the variable.
@@ -302,8 +368,8 @@ In each copy, `v.[m]` works the way the member itself would:
 `m` itself is a constant in each copy, so `m.name`, `m.offset` and `m.size` can
 be used in a `comptime if`, in a `comptime match` and at run time.
 
-The body is still checked only once, before the member types are known, so some
-things have to wait: what does not fit a member is reported for the type the
+The body is typed only once, before the member types are known, so some things
+have to wait: what does not fit a member is reported for the type the
 function is used with, pointing at the line in the loop. A copy whose member is
 a `bool` cannot add `1` to it, a `str` member cannot be cast to a number, and a
 member without the trait a method or a generic needs is an error there. Use

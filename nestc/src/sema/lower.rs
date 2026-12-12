@@ -950,6 +950,33 @@ impl Lowerer<'_> {
                 let ty = self.meta.ty_or_error(b.id);
                 self.expr(node, ty, ExprKind::Block(b))
             }
+            // A number literal typed as a value known only per copy (`return 0`
+            // from a `-> T` in a type dependent `comptime` body) stays untyped
+            // under the conversion each copy checks it can make (see
+            // `ir::mono`).
+            NodeKind::Lit(lit @ (Lit::Int(_) | Lit::Float(_)))
+                if matches!(ty, Ty::Deferred { .. }) =>
+            {
+                let untyped = match lit {
+                    Lit::Int(_) => Ty::ComptimeInt,
+                    _ => Ty::ComptimeFloat,
+                };
+                let value = Expr {
+                    id: self.id(node),
+                    kind: ExprKind::Lit(lit),
+                };
+                self.meta.set_ty(value.id, untyped);
+                let cast = self.expr(
+                    node,
+                    ty,
+                    ExprKind::Intrinsic {
+                        name: Symbol::new("cast"),
+                        args: vec![value],
+                    },
+                );
+                self.meta.set(cast.id, ImplicitCast);
+                cast
+            }
             NodeKind::Lit(lit) => self.expr(node, ty, ExprKind::Lit(lit)),
             NodeKind::Path { .. } => self.lower_name(node, ty),
             NodeKind::Closure { .. } => self.lower_closure(node, ty),
@@ -1150,7 +1177,7 @@ impl Lowerer<'_> {
                         def: None,
                     },
                 );
-                if let (Some(param), Ty::MemberOf { .. }) =
+                if let (Some(param), Ty::Deferred { .. }) =
                     (self.resolved_def(index), self.meta.ty_or_error(e.id))
                 {
                     let param = self.defs.resolve_alias(param);

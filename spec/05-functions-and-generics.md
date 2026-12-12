@@ -321,6 +321,10 @@ zeros :: func <const N: usize> () -> [N]u8 { ... }      // value param used in a
   so there is no `T: type` form.
 - `T: SomeTrait` — constrains `T` to implementors of `SomeTrait`, enabling that
   trait's methods in the body. Multiple bounds: `T: TraitA + TraitB`.
+  A generic body is type-checked once, for every `T` its bounds admit. The
+  exception is the body of a `comptime` form decided per instantiation, which
+  is checked in each instantiation that keeps it, with no bounds assumed
+  (§6.14).
 - `const N: Ty` — a **compile-time value** parameter: a constant of the concrete
   type `Ty`, usable in the body and in types such as `[N]u8`. The `const` keyword
   is what distinguishes a value parameter from a type parameter, so

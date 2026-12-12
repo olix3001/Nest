@@ -931,7 +931,7 @@ main :: func () -> i32 { return cast.<i32>(run()) }
             let opaque = self
                 .0
                 .ty(e.id)
-                .is_some_and(|t| matches!(t, crate::sema::ty::Ty::MemberOf { .. }));
+                .is_some_and(|t| matches!(t, crate::sema::ty::Ty::Deferred { .. }));
             if unnamed || opaque {
                 self.1 += 1;
             }
@@ -997,7 +997,7 @@ run :: func () {
         "{d}"
     );
     assert!(
-        d.contains("does not implement `Weigh`, which this call needs of the member"),
+        d.contains("does not implement `Weigh`, which this call needs"),
         "{d}"
     );
     assert!(d.contains("str` has no method `weight`"), "{d}");
@@ -1005,7 +1005,7 @@ run :: func () {
     // literal passed to a method becomes its parameter's type there.
     assert!(d.contains("`W` has no field `y`"), "{d}");
     assert!(
-        d.contains("argument 1 of `by` is a `W`, which a number literal cannot be"),
+        d.contains("an integer literal cannot be a `W` in this copy"),
         "{d}"
     );
     assert!(
@@ -1015,6 +1015,114 @@ run :: func () {
     assert!(d.contains("`cast` converts numbers"), "{d}");
     // The `i32` member is fine everywhere: nothing names it.
     assert!(!d.contains("found `i32`"), "{d}");
+}
+
+#[test]
+fn a_type_dependent_comptime_body_is_checked_in_each_copy() {
+    // Inside a `comptime if`/`match` decided per instantiation a value of a
+    // generic parameter's type is opaque: nothing is assumed of it while
+    // typing (not even its bounds), and each copy that keeps the body is
+    // checked with the concrete type, naming the instantiation.
+    let src = "{ size_of } :: import <core/mem>
+{ type_info } :: import <core/reflect>
+P :: struct { x: i32 }
+Show :: trait { show :: func (self: Self) -> i32 }
+twice :: func <U: Show> (u: U) -> i32 { return u.show() * 2 }
+f :: func <T> (v: T) -> i32 {
+  comptime if size_of.<T>() == 4 {
+    let a := v + 1
+    let c := twice(v)
+    let d: i32 := v
+    let e := v.nope()
+    return v.x
+  }
+  return 1
+}
+g :: func <T> () -> T {
+  comptime if size_of.<T>() == 4 { return 1.5 } else { return 0 }
+}
+h :: func <T> (v: T) -> i32 {
+  comptime match type_info.<T>().kind {
+    .Int => { return 1 },
+    .Float => { return 2 },
+  }
+}
+run :: func () {
+  let _ := f(P { x: 1 })
+  let _ := f(true)
+  let _ := g.<i32>()
+  let _ := g.<f64>()
+  let _ := h(cast.<i32>(1))
+  let _ := h(true)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`P` has no method `nope`"), "{d}");
+    assert!(d.contains("`P` has no `+`: it does not implement `core.ops.Add`"), "{d}");
+    assert!(d.contains("`P` does not implement `Show`, which this call needs"), "{d}");
+    assert!(d.contains("expected `i32`, found `P` in this copy"), "{d}");
+    assert!(d.contains("in `f.<P>`"), "{d}");
+    assert!(d.contains("a float literal cannot be a `i32` in this copy"), "{d}");
+    assert!(d.contains("in `g.<i32>`"), "{d}");
+    assert!(d.contains("no arm of this `comptime match` matches `.Bool`"), "{d}");
+    assert!(d.contains("in `h.<bool>`"), "{d}");
+    // `f.<bool>` keeps no body (a `bool` is one byte), so nothing in it is
+    // checked: no `bool` has a field `x`, and that is not an error.
+    assert!(!d.contains("f.<bool>"), "{d}");
+    assert!(!d.contains("g.<f64>"), "{d}");
+    assert!(!d.contains("h.<i32>"), "{d}");
+}
+
+#[test]
+fn generic_code_around_a_comptime_body_is_typed_generically() {
+    // Only the body is checked per copy: what flows out of it is a `T` again,
+    // and the code around it needs its bounds as generic code always does.
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (v: T, w: T) -> T {
+  let y := comptime if size_of.<T>() == 4 { v } else { w }
+  return y + v
+}
+g :: func <T> (v: T) -> T {
+  comptime if size_of.<T>() == 4 { return v }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`T` does not implement `core.ops.Add.<T>`"), "{d}");
+    assert!(d.contains("expected `T`, found `comptime_int`"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_arm_binds_its_payload_as_constants() {
+    // A variant's payload, bound by name in an arm decided per instantiation,
+    // is a compile-time constant there: an array length, a generic argument.
+    let src = "{ type_info } :: import <core/reflect>
+get :: func <const K: usize> () -> usize { return K }
+f :: func <T> (v: T) -> usize {
+  comptime match type_info.<T>().kind {
+    .Array(n, elem) => {
+      let buf: [n]u8 := .{ 0; n }
+      return buf.len() + get.<n>()
+    },
+    _ => { return 0 },
+  }
+}
+g :: func <T> (v: T) -> usize {
+  comptime match type_info.<T>().kind { .Array(mut n, _) => { return 0 }, _ => { return 1 } }
+}
+run :: func () {
+  let a: [3]i32 := .{ 1, 2, 3 }
+  let _ := f(a)
+  let _ := f(true)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // Only the second function is wrong: a constant is not `mut`.
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("a `comptime match` arm is a literal, a variant"), "{d}");
 }
 
 #[test]

@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 29;
+pub const FORMAT: u32 = 30;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1043,6 +1043,88 @@ main :: func () -> i32 {
             ],
             "{seen:#?}"
         );
+    }
+
+    /// A type dependent `comptime` body in a library generic travels typed
+    /// once, its values of `T` opaque, and each instantiation here checks the
+    /// copies that keep it: a field, an operator, a payload constant.
+    #[test]
+    fn a_library_comptime_body_is_checked_per_copy_here() {
+        let per = library(
+            "per",
+            r#"{ type_info } :: import <core/reflect>
+
+@public bump :: func <T> (v: T) -> T {
+    comptime match type_info.<T>().kind {
+        .Int => { return v + 1 },
+        _ => { return v },
+    }
+}
+
+@public xof :: func <T> (v: T) -> i32 {
+    comptime match type_info.<T>().kind {
+        .Struct => { return v.x },
+        _ => { return 0 },
+    }
+}
+
+@public width :: func <T> (v: T) -> usize {
+    comptime match type_info.<T>().kind {
+        .Array(n, _) => { return n + 1000 },
+        _ => { return 0 },
+    }
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"p :: import <per>
+
+P :: struct { x: i32 }
+
+main :: func () -> i32 {
+    let a: [3]u8 := .{ 1, 2, 3 }
+    let w := cast.<i32>(p.width(a) + p.width(true))
+    return p.bump(cast.<i32>(1)) + p.xof(P { x: 5 }) + p.xof(true) + w
+}
+"#,
+            &[core(), &per],
+        );
+        clean(&session, file);
+        struct Seen<'a>(&'a mut Vec<String>);
+        impl crate::ir::Visitor for Seen<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                match &e.kind {
+                    crate::ir::ExprKind::Field { name, .. } => self.0.push(name.to_string()),
+                    crate::ir::ExprKind::Binary { .. } => self.0.push("binary".into()),
+                    crate::ir::ExprKind::Lit(crate::parser::ast::Lit::Int(n)) => {
+                        self.0.push(n.to_string())
+                    }
+                    _ => {}
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            crate::ir::Visitor::visit_function(&mut Seen(&mut parts), f);
+            seen.push((inst.name.to_string(), parts));
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, parts: &[&str]| {
+            seen.iter().any(|(n, l)| {
+                n.ends_with(name) && l.iter().map(String::as_str).eq(parts.iter().copied())
+            })
+        };
+        assert!(has("bump.<i32>", &["binary", "1"]), "{names:#?}");
+        assert!(has("xof.<P>", &["x"]), "{names:#?}");
+        assert!(has("xof.<bool>", &["0"]), "{names:#?}");
+        assert!(has("width.<[3]u8>", &["3", "1000"]), "{names:#?}");
+        assert!(has("width.<bool>", &["0"]), "{names:#?}");
     }
 
     fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {

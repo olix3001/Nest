@@ -180,23 +180,25 @@ pub struct ComptimeLoop {
 /// Marks the [`ExprKind::Field`] a `v.[m]` lowers to when `m` is the variable
 /// of a [`ComptimeLoop`] over the members of a generic parameter (§6.14). Which
 /// member it reads is known only per copy, so the field has no name yet — its
-/// type is a [`Ty::MemberOf`] — and each copy of the loop body rewrites it to
+/// type is a [`Ty::Deferred`] — and each copy of the loop body rewrites it to
 /// the concrete member, a named field or a tuple position (see [`mono`]).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MemberPick {
     pub param: DefId,
 }
 
-/// Marks an [`ExprKind::Field`] whose base is reached from a `v.[m]` whose
-/// member is known only per copy (its type a [`Ty::MemberOf`]): `v.[m].x`.
+/// Marks an [`ExprKind::Field`] whose base has a type known only per copy (a
+/// [`Ty::Deferred`]): `v.x` on a `v: T` inside a type dependent `comptime`
+/// body, or `v.[m].x` in a loop over the members of a generic parameter.
 /// Each copy resolves it on the concrete type — through any pointers, to a
 /// named field or a tuple position — or reports that the type has no such
 /// field (see [`mono`]).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MemberField;
 
-/// Marks an [`ExprKind::Call`] of a method on a `v.[m]` whose member is known
-/// only per copy: `v.[m].len()`. The callee is a placeholder and `args[0]` the
+/// Marks an [`ExprKind::Call`] of a method on a value whose type is known only
+/// per copy (a [`Ty::Deferred`]): `v.len()` on a `v: T` inside a type dependent
+/// `comptime` body, or `v.[m].len()`. The callee is a placeholder and `args[0]` the
 /// receiver as written; each copy looks `name` up on the concrete type, the
 /// way a method call on it would — an inherent method first, then a trait's —
 /// and adjusts the receiver and the arguments to it (see [`mono`]).
@@ -205,10 +207,10 @@ pub struct MemberCall {
     pub name: Symbol,
 }
 
-/// Bounds inference assumed for a [`Ty::MemberOf`] — the type of a `v.[m]`
-/// whose member is known only per copy — and that each copy checks once the
-/// member's type is substituted: `f(v.[m])` for `f :: func <U: Show>` needs
-/// the member to implement `Show`. Stamped by inference on the node the bound
+/// Bounds inference recorded for a [`Ty::Deferred`] — the type of a value known
+/// only per copy, a `v: T` in a type dependent `comptime` body or a `v.[m]` —
+/// and that each copy checks once the concrete type is substituted: `f(v)` for
+/// `f :: func <U: Show>` needs it to implement `Show`. Stamped by inference on the node the bound
 /// came from, and carried by lowering to the IR node built for it.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct DeferredBounds(pub Vec<DeferredBound>);
@@ -222,9 +224,9 @@ pub struct DeferredBound {
     pub args: Vec<Ty>,
 }
 
-/// A conversion inference assumed between the type of a `v.[m]` and another
-/// type (§6.14): `t = t + v.[m]` with `t: i64` holds when the member is an
-/// `i64`, or an integer that widens to one. Stamped by inference on the
+/// A conversion inference recorded between a type known only per copy (a
+/// [`Ty::Deferred`]) and another type (§6.14): `t = t + v.[m]` with `t: i64`
+/// holds when the member is an `i64`, or an integer that widens to one. Stamped by inference on the
 /// converted node, which lowering wraps in an implicit `$cast`; each copy
 /// checks it once the member's type is substituted (see [`mono`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

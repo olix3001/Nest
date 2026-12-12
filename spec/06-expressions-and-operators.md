@@ -879,9 +879,10 @@ configuration — except when the condition needs types, which is decided later
 
 `comptime match value { arms }` chooses the first arm whose pattern matches. An
 arm pattern is a literal, a payload-less variant (`.fast`), `_`, a name — bound
-to the value as a constant — or an `|` of those; arms have no guards. A value no
-arm matches is a compile error. As with `comptime if`, the arms not chosen are
-never checked.
+to the value as a constant — or an `|` of those; arms have no guards. When the
+value needs types (below), a variant pattern may also bind its payload by name
+(`.Array(n, elem)`, `_` for a part not wanted). A value no arm matches is a
+compile error. As with `comptime if`, the arms not chosen are never checked.
 
 Both forms are expressions: the value of the chosen branch is the value of the
 form, and its type is that branch's type.
@@ -920,14 +921,21 @@ name :: func <const N: usize> () -> str {
 }
 ```
 
-Each instantiation compiles only the branch it chooses. Because the choice is
-made after type checking, every branch of such a form is type-checked once,
-against the generic parameters themselves (so each branch must be valid for any
-`T`), and the function must return on every path as it would around a run-time
-`if`. A `comptime match` decided this way need not be exhaustive; an
-instantiation whose value no arm matches is a compile error. A run-time value
-anywhere in the condition is an error, and so is a call to a function that is
-not `#const`.
+Each instantiation compiles only the branch it chooses, and its body is checked
+for that instantiation alone (see *Type-dependent bodies* below); a branch an
+instantiation does not choose is never checked for it. A `comptime match`
+decided this way need not be exhaustive; an instantiation whose value no arm
+matches is a compile error. So a form whose every branch (or arm) diverges
+diverges: a function may return from its arms alone. A run-time value anywhere
+in the condition is an error, and so is a call to a function that is not
+`#const`.
+
+In such a `comptime match`, a name in an arm — the whole pattern, or a part of a
+variant's payload — is a compile-time constant of the arm, bound in each
+instantiation to the value it matched, as a `comptime for` variable is (below):
+it may appear in a `comptime` form, an array length or a generic argument.
+`.Ptr(inner)` binds `inner` to a `*TypeInfo` (§12), which a nested `comptime`
+form may read through (`inner.size`, `inner.kind`).
 
 A `comptime for` sequence may read the same things: a range bounded by a
 `const` generic parameter, `size_of.<T>()`, `type_info.<T>().size`, a member's
@@ -954,7 +962,7 @@ zeroed_bytes :: func <T> () -> usize {
 }
 ```
 
-Its body is type-checked once, with the loop variable a `const` generic
+Its body is typed once, with the loop variable a `const` generic
 parameter of the sequence's element type (so it must be valid for every value),
 and each copy then has the variable bound to its value: it may appear in a
 `comptime` form, an array length or a generic argument (`f.<i>()`), and a
@@ -964,6 +972,58 @@ sequence's elements must be integers, `bool`s, `char`s, or `Member`s or
 array literal names its type: `[2]usize { A, B }`). A local `::` item in such a
 body cannot use the variable, as with any `const` generic parameter. `break`
 and `continue` refer to an enclosing run-time loop, as above.
+
+### Type-dependent bodies
+
+A `comptime if`, `comptime match` or `comptime for` whose condition, value or
+sequence needs types is **type-dependent**. Its body — the branches, the arms,
+the loop body — is typed once, where it is written, and checked in each
+instantiation that keeps it, against the concrete types of that instantiation;
+a part an instantiation removes is not checked for it.
+
+Inside such a body, a value whose type is a generic type parameter `T` (a
+parameter or local of type `T`, or an element reached through a `*T` or `[]T`)
+has an **opaque type**: a type of its own, distinct from every other type,
+about which nothing is assumed while typing — not even `T`'s bounds. What the
+body does with it is checked in each copy, against the type `T` stands for
+there:
+
+- an arithmetic, bitwise or comparison operator applies to it (§6.13). A copy
+  whose type is a number, `bool`, `char` or pointer (or a `distinct` of one)
+  uses the built-in operator, one whose type is any other the operator's trait
+  (`Add`, `Eq`, `Ord`, …), which it must implement;
+- a number literal may take its type — returned from a `-> T`, an operand
+  beside it, an argument — and the type must then be a number of the literal's
+  kind (an integer literal any number, a float literal a floating-point one);
+- `cast.<U>(v)` requires the type to be a number, `bool`, `char` or pointer;
+- a field access `v.x` (or `v.0`) reads the field of that name, through any
+  pointers, as `.name` does (§6.3); it has an opaque type of its own until
+  then, to which these rules apply in turn, and it may be assigned to where the
+  value could be;
+- a method call `v.name(…)` is looked up on the type as a method call on it
+  would be: an inherent method first, then the method `name` of the one trait
+  that declares it and that the type implements (several is an error — call it
+  as `Trait.name(v)`), then for a `distinct` type the methods of the type it is
+  distinct from. The receiver is borrowed or dereferenced to what the method's
+  `self` takes, and each argument must have its parameter's type or widen to it
+  (§3.1); an untyped number literal takes the parameter's type. The result has
+  an opaque type of its own. The method may not be generic beyond its receiver,
+  and the call may not give generic or named arguments;
+- an associated type of the type's impl of a trait (other than an operator's
+  `Output`) is an opaque type of its own, and the type must implement the
+  trait;
+- passed to a generic function, it instantiates the parameter it is passed for
+  with the concrete type, which must satisfy that parameter's bounds;
+- where another type `U` is expected — an operand beside a `U`, an assignment,
+  an argument, a `return` — or a `U` is given where the opaque type is
+  expected, the concrete type must be `U` or an integer type that widens to it
+  (§3.1). Two different opaque types meeting as operands are checked the same
+  way, the right one against the left.
+
+A check that fails is a compile error reported at the expression, naming the
+instantiation it fails for. Outside the body, generic code is typed as always:
+the condition is checked once, and a value leaving the body (the value of a
+branch) has its generic type again.
 
 ### Members of a generic parameter
 
@@ -984,47 +1044,11 @@ equal :: func <T> (a: T, b: T) -> bool {
 }
 ```
 
-The body is type-checked once, before the members are known. There, `v.[m]`
-has an **opaque member type** — a type of its own, distinct from every other
-type and from the member type of another loop variable — and what the body
-does with it is assumed to hold and checked in each copy, against the concrete
-member type, once the instantiation is known:
-
-- an arithmetic, bitwise or comparison operator applies to it (§6.13). A copy
-  whose member is a number, `bool`, `char` or pointer (or a `distinct` of one)
-  uses the built-in operator, one whose member is any other type the
-  operator's trait (`Add`, `Eq`, `Ord`, …), which it must implement;
-- a literal may take the member type; the member must then be a number;
-- `cast.<U>(v.[m])` requires the member to be a number, `bool`, `char` or
-  pointer;
-- a field access `v.[m].x` (or `v.[m].0`) reads the field of that name of
-  the member, through any pointers, as `.name` does (§6.3); it has an opaque
-  type of its own until then, to which these rules apply in turn, and it may
-  be assigned to where the member could be;
-- a method call `v.[m].name(…)` is looked up on the member type as a method
-  call on it would be: an inherent method first, then the method `name` of the
-  one trait that declares it and that the member type implements (several is
-  an error — call it as `Trait.name(v.[m])`). The receiver is borrowed or
-  dereferenced to what the method's `self` takes, and each argument must have
-  its parameter's type or widen to it (§3.1); an untyped number literal takes
-  the parameter's type, which must then be a number of the literal's kind. The
-  result has an opaque type of its own. The method may not be generic beyond
-  its receiver, and the call may not give generic or named arguments;
-- an associated type of the member's impl of a trait (other than an
-  operator's `Output`) is an opaque type of its own, and the member must
-  implement the trait;
-- passed to a generic function, it instantiates the parameter it is passed for
-  with the member type; the member must satisfy that parameter's bounds;
-- where another type `U` is expected — an operand beside a `U`, an assignment,
-  an argument — or a `U` is given where the member type is expected, the
-  member type must be `U` or an integer type that widens to it (§3.1). Two
-  different opaque types meeting as operands (`a.[m] * b.[n]`, members of two
-  loops) are checked the same way, the right one against the left.
-
-A check that fails is a compile error reported at the expression, for the
-instantiation and member it fails for; a copy removed by a `comptime if` or
-`comptime match` is not checked. Indexing a member (`v.[m][i]`) is an error
-even in a copy where it would be valid.
+The body is typed once, before the members are known. There, `v.[m]` has an
+**opaque type** of its own — distinct from every other type and from the member
+type of another loop variable — to which the rules of *Type-dependent bodies*
+above apply; in each copy it is the concrete member type. Indexing a member
+(`v.[m][i]`) is an error even in a copy where it would be valid.
 
 ### Typed member access: `v.[m]`
 

@@ -188,6 +188,7 @@ pub fn run(
         lang: HashMap::new(),
         per_copy: HashSet::new(),
         current: None,
+        fix: false,
     };
     mono.lang = mono
         .defs
@@ -392,6 +393,11 @@ struct Mono<'a> {
     /// The instantiation being rewritten, which a diagnostic about one of its
     /// operators names.
     current: Option<String>,
+    /// Whether the instantiation [`Mono::instantiate`] just made reaches
+    /// through a value known only per copy (a field or a method of a `v: T`
+    /// in a type dependent `comptime` body), which [`Fixer`] resolves once
+    /// its `comptime` forms are decided.
+    fix: bool,
 }
 
 impl Mono<'_> {
@@ -675,6 +681,34 @@ impl Mono<'_> {
             }
         }
 
+        // What a type dependent `comptime` body reached from a value of a
+        // generic parameter's type — `v.x`, `v.len()` on a `v: T` — now that
+        // `T` is concrete (see [`Ty::Deferred`]). A step this instantiation's
+        // type does not have is reported where it is taken, if its branch
+        // survives (see `Fixer`); its type is an error until then.
+        let mut roots = Vec::new();
+        super::Visitor::visit_function(
+            &mut MemberBases {
+                meta: self.meta,
+                param: None,
+                out: &mut roots,
+            },
+            original,
+        );
+        if !roots.is_empty() {
+            let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
+            for (base, path) in roots {
+                if path.is_empty() {
+                    continue;
+                }
+                let concrete = subst_ty(&subst, &base);
+                let reached = walk_steps(linked, &layouts, &*self, concrete.clone(), &path)
+                    .unwrap_or(Ty::Error);
+                subst.members.push((None, concrete, path, reached));
+            }
+            self.fix = true;
+        }
+
         let mut func = original.clone();
         func.def = def;
         let own = self
@@ -689,6 +723,7 @@ impl Mono<'_> {
             picked: Vec::new(),
         };
         cloner.visit_function(&mut func);
+        self.per_copy.extend(cloner.picked);
         let qual = self.trait_qualifier(linked, original.def, args);
         self.stamp(func.id, original.def, args.to_vec(), own, qual.as_ref());
         func
@@ -716,6 +751,7 @@ impl Mono<'_> {
         // reports into these, so they are lent to it apart.
         let mut out = std::mem::take(&mut self.out);
         let mut per_copy = std::mem::take(&mut self.per_copy);
+        let fixes = std::mem::take(&mut self.fix);
         {
             let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
             let mut decider = Decider {
@@ -728,7 +764,7 @@ impl Mono<'_> {
                 per_copy: &mut per_copy,
                 lookup: &*self,
                 current: self.current.clone(),
-                fixes: false,
+                fixes,
             };
             decider.visit_function(func);
             // Only now, with every `comptime if`/`match` decided, so a copy's
@@ -1542,7 +1578,7 @@ impl Mono<'_> {
         // and this copy's does not.
         if self.per_copy.contains(&at) {
             let message = format!(
-                "`{}` does not implement `{}`, which this call on the member needs",
+                "`{}` does not implement `{}`, which this call needs",
                 self_ty.display(self.defs),
                 self.defs.canonical_string(trait_def),
             );
@@ -1913,14 +1949,14 @@ impl Mono<'_> {
             return;
         };
         let from = self.meta.ty_or_error(args[0].id);
-        if self.per_copy.contains(&expr.id) {
+        if self.per_copy.contains(&expr.id) && !self.meta.has::<ImplicitCast>(expr.id) {
             let to = self.meta.ty_or_error(expr.id);
             if !self.is_primitive(linked, &from) || !self.is_primitive(linked, &to) {
                 self.operand_error(
                     expr.id,
                     format!(
                         "`cast` converts numbers, `bool`s, `char`s and pointers, and this \
-                         member is a `{}`",
+                         value is a `{}` here",
                         from.display(self.defs)
                     ),
                 );
@@ -1935,16 +1971,23 @@ impl Mono<'_> {
             return;
         }
         let to = self.meta.ty_or_error(expr.id);
-        let linked_ok = match &to {
-            Ty::Int { .. } | Ty::Float(_) | Ty::Error | Ty::Nominal { .. } => true,
-            Ty::MemberOf { .. } => true,
-            _ => false,
+        // An integer literal may become any number, a float literal only a
+        // floating-point one: what inference checks of a known type, checked
+        // here of one known only per copy.
+        let fits = match &to {
+            Ty::Deferred { .. } | Ty::Error | Ty::Never => true,
+            _ if matches!(from, Ty::ComptimeInt) => self.is_numeric(linked, &to, false),
+            _ => self.is_numeric(linked, &to, false) && !self.is_numeric(linked, &to, true),
         };
-        if !linked_ok {
+        if !fits {
+            let what = match from {
+                Ty::ComptimeInt => "an integer literal",
+                _ => "a float literal",
+            };
             self.operand_error(
                 expr.id,
                 format!(
-                    "a number literal cannot be a `{}`, the type of this member",
+                    "{what} cannot be a `{}` in this copy",
                     to.display(self.defs)
                 ),
             );
@@ -1981,7 +2024,7 @@ impl Mono<'_> {
             self.operand_error(
                 at,
                 format!(
-                    "`{}` does not implement `{}`, which this call needs of the member",
+                    "`{}` does not implement `{}`, which this call needs",
                     b.self_ty.display(self.defs),
                     self.defs.canonical_string(b.trait_def)
                 ),
@@ -2014,12 +2057,22 @@ impl Mono<'_> {
             && matches!((c.from.int_parts(), c.to.int_parts()),
                 (Some(f), Some(t)) if crate::sema::ty::int_widens(f, t));
         if same || widens {
+            // No conversion at all: the value as it is, which a `cast` of
+            // an aggregate to itself would not be to the backend.
+            if same
+                && let ExprKind::Intrinsic { name, args } = &mut expr.kind
+                && name.as_str() == "cast"
+                && args.len() == 1
+                && self.meta.has::<ImplicitCast>(expr.id)
+            {
+                *expr = args.remove(0);
+            }
             return;
         }
         self.operand_error(
             expr.id,
             format!(
-                "expected `{}`, found `{}` in this copy of the `comptime for`",
+                "expected `{}`, found `{}` in this copy",
                 c.to.display(self.defs),
                 c.from.display(self.defs)
             ),
@@ -2197,10 +2250,11 @@ fn display_name(
 pub(crate) struct Subst {
     pub(crate) tys: HashMap<DefId, Ty>,
     pub(crate) consts: HashMap<DefId, Const>,
-    /// What each `v.[m]` type means in one copy of a `comptime for` over
-    /// members: the loop variable, the concrete type whose member it selects,
-    /// and that member's type (see [`Ty::MemberOf`]).
-    pub(crate) members: Vec<(DefId, Ty, Vec<MemberStep>, Ty)>,
+    /// What each type known only per copy means here (see [`Ty::Deferred`]):
+    /// the loop variable (`None` for a value of a generic parameter's own
+    /// type), the concrete type it selects a member of (or is), the steps the
+    /// body took from there, and the concrete type they reach.
+    pub(crate) members: Vec<(Option<DefId>, Ty, Vec<MemberStep>, Ty)>,
 }
 
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
@@ -2240,17 +2294,22 @@ pub(crate) fn subst_ty(subst: &Subst, ty: &Ty) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| subst_ty(subst, e)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(subst_ty(subst, inner))),
-        Ty::MemberOf { base, param, path } => {
-            let base = subst_ty(subst, base);
+        Ty::Deferred { base, member, path } => {
+            let substituted = subst_ty(subst, base);
+            // A value of a generic parameter's type is that type, once this
+            // substitution says what it is.
+            if member.is_none() && path.is_empty() && substituted != **base {
+                return substituted;
+            }
             match subst
                 .members
                 .iter()
-                .find(|(p, b, s, _)| p == param && *b == base && s == path)
+                .find(|(p, b, s, _)| p == member && *b == substituted && s == path)
             {
-                Some((_, _, _, member)) => member.clone(),
-                None => Ty::MemberOf {
-                    base: Box::new(base),
-                    param: *param,
+                Some((_, _, _, found)) => found.clone(),
+                None => Ty::Deferred {
+                    base: Box::new(substituted),
+                    member: *member,
                     path: path.clone(),
                 },
             }
@@ -2414,13 +2473,10 @@ struct Decider<'a, 'b> {
 
 /// What a copy of a `comptime for` over members asks about the concrete type
 /// of a step from its member: a method of it, an associated type of it (see
-/// [`Ty::MemberOf`]).
+/// [`Ty::Deferred`]).
 trait PerCopy {
     fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String>;
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty>;
-    /// Whether `ty` is a number (an integer when `int_only`), or a `distinct`
-    /// over one.
-    fn numeric(&self, linked: &Linked, ty: &Ty, int_only: bool) -> bool;
 }
 
 /// A method a copy found on its member's concrete type (see [`PerCopy`]).
@@ -2437,6 +2493,9 @@ struct FoundMethod {
     /// The intrinsic it is, for an `#intrinsic` method (`[]T.len`): there
     /// is no function to call, and the call lowers to the intrinsic.
     intrinsic: Option<Symbol>,
+    /// The representation it was found on, for a method a `distinct` type
+    /// inherits (§2.4): the receiver is reinterpreted as that first.
+    repr: Option<Ty>,
 }
 
 impl PerCopy for Mono<'_> {
@@ -2494,6 +2553,7 @@ impl PerCopy for Mono<'_> {
                 },
                 sig: subst_ty(&bindings, &declared),
                 intrinsic,
+                repr: None,
             });
         }
         let mut found: Vec<(DefId, DefId)> = Vec::new();
@@ -2515,7 +2575,24 @@ impl PerCopy for Mono<'_> {
             }
         }
         let (t, decl) = match found.as_slice() {
-            [] => return Err(format!("`{shown}` has no method `{name}`")),
+            // A `distinct` type inherits the methods of the type it is
+            // distinct from (§2.4), last, as a method call finds them.
+            [] => {
+                let distinct = matches!(&ty, Ty::Nominal { def, .. }
+                    if matches!(linked.ty(*def).map(|t| &t.kind),
+                        Some(super::TypeDefKind::Distinct { .. })));
+                let repr = member_types(linked, self.meta, &ty)
+                    .first()
+                    .map(|(_, r)| r.clone());
+                if let (true, Some(repr)) = (distinct, repr) {
+                    let mut found = self
+                        .method(linked, &repr, name)
+                        .map_err(|_| format!("`{shown}` has no method `{name}`"))?;
+                    found.repr.get_or_insert(repr);
+                    return Ok(found);
+                }
+                return Err(format!("`{shown}` has no method `{name}`"));
+            }
             [one] => *one,
             _ => {
                 return Err(format!(
@@ -2554,15 +2631,12 @@ impl PerCopy for Mono<'_> {
             args: Vec::new(),
             sig: subst_ty(&subst, &declared),
             intrinsic: None,
+            repr: None,
         })
     }
 
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty> {
         self.project(linked, base, trait_def, name)
-    }
-
-    fn numeric(&self, linked: &Linked, ty: &Ty, int_only: bool) -> bool {
-        self.is_numeric(linked, ty, int_only)
     }
 }
 
@@ -2606,36 +2680,38 @@ impl Decider<'_, '_> {
                     ExprKind::Error
                 }
             },
-            ExprKind::Match {
-                mut scrutinee,
-                arms,
-            } => match self.eval.eval(&scrutinee) {
+            ExprKind::Match { scrutinee, arms } => match self.eval.eval(&scrutinee) {
                 Ok(value) => match arms
                     .into_iter()
                     .find(|a| self.eval.matches(&a.pattern, &value))
                 {
                     Some(arm) => {
-                        // A name pattern binds the value. It is the scrutinee
-                        // itself, a constant expression — written as its
-                        // literal where it has one.
-                        let mut stmts = Vec::new();
-                        if matches!(arm.pattern.kind, PatternKind::Binding { .. }) {
-                            if let Some(lit) = value_lit(&value) {
-                                scrutinee.kind = ExprKind::Lit(lit);
+                        // What the arm binds — the scrutinee, or a variant's
+                        // payload — is a `const` parameter of the arm, and in
+                        // this copy the value it matched: substituted wherever
+                        // it is read and in every type that mentions it.
+                        let mut binds = Vec::new();
+                        self.constants(&arm.pattern, &value, &mut binds);
+                        let mut body = arm.body;
+                        if !binds.is_empty() {
+                            let mut subst = Subst::default();
+                            for (def, v, ty) in binds {
+                                subst.consts.insert(def, Const::known(ty, v));
                             }
-                            stmts.push(super::Stmt {
-                                id: self.fresh(arm.id, None),
-                                kind: super::StmtKind::Let {
-                                    pattern: arm.pattern,
-                                    init: *scrutinee,
-                                },
-                            });
+                            let mut cloner = Cloner {
+                                meta: self.meta,
+                                subst: &subst,
+                                assoc: HashMap::new(),
+                                picked: Vec::new(),
+                            };
+                            cloner.visit_expr(&mut body);
+                            self.per_copy.extend(cloner.picked);
                         }
-                        let ty = self.meta.ty(arm.body.id);
+                        let ty = self.meta.ty(body.id);
                         ExprKind::Block(Block {
                             id: self.fresh(arm.id, ty),
-                            stmts,
-                            tail: Some(Box::new(arm.body)),
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(body)),
                         })
                     }
                     None => {
@@ -2702,7 +2778,7 @@ impl Decider<'_, '_> {
         let mut bases = Vec::new();
         MemberBases {
             meta: self.meta,
-            param,
+            param: Some(param),
             out: &mut bases,
         }
         .visit_block_ref(&then);
@@ -2715,11 +2791,13 @@ impl Decider<'_, '_> {
                 // A step the member's type does not have is reported where it
                 // is taken (see `Fixer`); its type is an error until then.
                 match self.member_path(base, &name, path) {
-                    Some(t) => subst.members.push((param, base.clone(), path.clone(), t)),
+                    Some(t) => subst
+                        .members
+                        .push((Some(param), base.clone(), path.clone(), t)),
                     None if !path.is_empty() => {
                         subst
                             .members
-                            .push((param, base.clone(), path.clone(), Ty::Error))
+                            .push((Some(param), base.clone(), path.clone(), Ty::Error))
                     }
                     None => {}
                 }
@@ -2755,62 +2833,44 @@ impl Decider<'_, '_> {
         });
     }
 
+    /// The names `pattern` binds, each with the part of `value` it matched
+    /// and its type: a name, a variant's payload, the alternative of an `|`
+    /// that matched.
+    fn constants(
+        &mut self,
+        pattern: &Pattern,
+        value: &ConstValue,
+        out: &mut Vec<(DefId, ConstValue, Ty)>,
+    ) {
+        match (&pattern.kind, value) {
+            (PatternKind::Binding { def, .. }, _) => {
+                out.push((*def, value.clone(), self.meta.ty_or_error(pattern.id)));
+            }
+            (PatternKind::Variant { sub, .. }, ConstValue::Variant { payload, .. }) => {
+                for (p, v) in sub.iter().zip(payload) {
+                    self.constants(p, v, out);
+                }
+            }
+            (PatternKind::Or(alts), _) => {
+                if let Some(p) = alts.iter().find(|p| self.eval.matches(p, value)) {
+                    self.constants(p, value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The member of `base` named `name`: its name as a field, its def, and
     /// its type. `None` when `base` is not a struct or tuple with one.
     fn member_of(&self, base: &Ty, name: &str) -> Option<(Symbol, Option<DefId>, Ty)> {
-        if let Ty::Tuple(elems) = base {
-            let i: usize = name.parse().ok()?;
-            return Some((Symbol::new(name), None, elems.get(i)?.clone()));
-        }
-        if let Ty::Struct(fields) = base {
-            return fields
-                .iter()
-                .find(|(n, _)| n.as_str() == name)
-                .map(|(n, t)| (n.clone(), None, t.clone()));
-        }
-        let Ty::Nominal { def, .. } = base else {
-            return None;
-        };
-        let Some(super::TypeDefKind::Struct { members }) = self.linked.ty(*def).map(|t| &t.kind)
-        else {
-            return None;
-        };
-        let types = self.layouts.member_types(base)?;
-        members
-            .iter()
-            .zip(types)
-            .find(|(m, _)| m.name.as_str() == name)
-            .map(|(m, (_, t))| (m.name.clone(), m.def, t))
+        member_of(self.linked, self.layouts, base, name)
     }
 
     /// The type the body reached from the member `name` of `base` through
     /// `path`, in one copy: `None` when the member or a step is not there.
     fn member_path(&self, base: &Ty, name: &str, path: &[MemberStep]) -> Option<Ty> {
-        let (_, _, mut ty) = self.member_of(base, name)?;
-        for step in path {
-            ty = match step {
-                MemberStep::Field(field) => self.member_of(&strip_ptrs(&ty), field.as_str())?.2,
-                MemberStep::Method(method) => match self.lookup.method(self.linked, &ty, method) {
-                    Ok(found) => match found.sig {
-                        Ty::Func { ret, .. } => *ret,
-                        _ => return None,
-                    },
-                    Err(_) => return None,
-                },
-                // The receiver is the signature's first parameter.
-                MemberStep::Param { method, index } => {
-                    match self.lookup.method(self.linked, &ty, method).ok()?.sig {
-                        Ty::Func { params, .. } => params.get(index + 1)?.clone(),
-                        _ => return None,
-                    }
-                }
-                MemberStep::Assoc { trait_def, name } => {
-                    self.lookup
-                        .assoc(self.linked, &strip_ptrs(&ty), *trait_def, name)?
-                }
-            };
-        }
-        Some(ty)
+        let (_, _, ty) = self.member_of(base, name)?;
+        walk_steps(self.linked, self.layouts, self.lookup, ty, path)
     }
 
     /// Name the member every `v.[m]` of the loop over `param` reads in one copy
@@ -2848,6 +2908,9 @@ impl Decider<'_, '_> {
         let mut d = Diagnostic::error(message);
         if let Some(span) = self.meta.span(at) {
             d = d.with_primary(span, "decided here");
+        }
+        if let Some(name) = &self.current {
+            d = d.with_note(format!("in `{name}`"));
         }
         self.out.push(d);
     }
@@ -2999,6 +3062,16 @@ impl Fixer<'_, '_, '_> {
         // The receiver, to what `self` takes: borrowed, or read through
         // pointers.
         let mut recv = args.remove(0);
+        // A method a `distinct` type inherits takes the representation,
+        // the same bits reinterpreted (as `sema::lower` does it).
+        if let Some(repr) = found.repr.clone() {
+            recv = self.deref_all(recv);
+            recv = self.wrap(recv, repr, |value| ExprKind::Intrinsic {
+                name: Symbol::new("cast"),
+                args: vec![*value],
+            });
+            self.decider.meta.set(recv.id, ImplicitCast);
+        }
         let want = params[0].clone();
         for _ in 0..8 {
             let got = self.ty(recv.id);
@@ -3034,25 +3107,8 @@ impl Fixer<'_, '_, '_> {
         // integer widens to one, anything else has to be one.
         for (i, (arg, want)) in args.iter_mut().zip(params.iter()).enumerate().skip(1) {
             let got = self.ty(arg.id);
-            // Inference typed an untyped number as the parameter, whatever
-            // that turned out to be: it has to be a number of the literal's
-            // kind.
-            let (linked, lookup) = (self.decider.linked, self.decider.lookup);
-            let fits = match &arg.kind {
-                ExprKind::Lit(Lit::Int(_)) => Some(lookup.numeric(linked, want, true)),
-                ExprKind::Lit(Lit::Float(_)) => {
-                    Some(lookup.numeric(linked, want, false) && !lookup.numeric(linked, want, true))
-                }
-                _ => None,
-            };
-            if fits == Some(false) && !want.mentions_error() {
-                let message = format!(
-                    "argument {i} of `{name}` is a `{}`, which a number literal cannot be",
-                    want.display(self.decider.defs)
-                );
-                self.decider.copy_error(arg.id, message);
-                continue;
-            }
+            // An untyped number inference typed as the parameter is a checked
+            // conversion already (see `Mono::check_literal`), of that type.
             if same_or_weaker(&got, want) || got.mentions_error() {
                 continue;
             }
@@ -3085,8 +3141,7 @@ impl Fixer<'_, '_, '_> {
                 continue;
             }
             let message = format!(
-                "argument {i} of `{name}` is a `{}`, found `{}` in this copy of the \
-                 `comptime for`",
+                "argument {i} of `{name}` is a `{}`, found `{}` in this copy",
                 want.display(self.decider.defs),
                 got.display(self.decider.defs)
             );
@@ -3119,7 +3174,7 @@ impl Fixer<'_, '_, '_> {
                 *dispatch = Dispatch::Generic {
                     trait_def,
                     method: found.target,
-                    self_ty: strip_ptrs(&recv_ty),
+                    self_ty: found.repr.clone().unwrap_or_else(|| strip_ptrs(&recv_ty)),
                     trait_args: Vec::new(),
                 };
             }
@@ -3215,18 +3270,18 @@ impl VisitorMut for Picker<'_, '_, '_> {
 
 /// Collects the concrete types whose member a `v.[m]` of the loop over
 /// `param` reads, each with the steps the body took from the member (see
-/// [`Ty::MemberOf`]).
+/// [`Ty::Deferred`]).
 struct MemberBases<'a, 'o> {
     meta: &'a Meta,
-    param: DefId,
+    param: Option<DefId>,
     out: &'o mut Vec<(Ty, Vec<MemberStep>)>,
 }
 
 impl MemberBases<'_, '_> {
     fn ty(&mut self, ty: &Ty) {
         match ty {
-            Ty::MemberOf { base, param, path } => {
-                if *param == self.param {
+            Ty::Deferred { base, member, path } => {
+                if *member == self.param {
                     // The member itself is resolved first: every step starts
                     // from it.
                     for n in 0..=path.len() {
@@ -3367,16 +3422,6 @@ fn sequence(v: ConstValue) -> Result<Vec<ConstValue>, String> {
     // A scalar is written into each copy as its literal, anything else (a
     // member's description) carried as its value.
     Ok(items)
-}
-
-/// The literal a scalar compile-time value is written as.
-fn value_lit(v: &ConstValue) -> Option<Lit> {
-    Some(match v {
-        ConstValue::Int(n) => Lit::Int(n.clone()),
-        ConstValue::Bool(b) => Lit::Bool(*b),
-        ConstValue::Char(c) => Lit::Char(*c),
-        _ => return None,
-    })
 }
 
 // ===< Cloning one body into one instantiation >===
@@ -3575,10 +3620,11 @@ impl VisitorMut for Cloner<'_> {
                     },
                 ..
             } => {
-                if mentions_member(self_ty) && !self.subst.members.is_empty() {
+                let substituted = subst_ty(self.subst, self_ty);
+                if mentions_member(self_ty) && !mentions_member(&substituted) {
                     self.picked.push(expr.id);
                 }
-                *self_ty = subst_ty(self.subst, self_ty);
+                *self_ty = substituted;
                 for a in trait_args.iter_mut() {
                     *a = subst_ty(self.subst, a);
                 }
@@ -3587,11 +3633,12 @@ impl VisitorMut for Cloner<'_> {
             // its member has (see `Mono::check_literal`).
             ExprKind::Intrinsic { name, args }
                 if name.as_str() == "cast"
-                    && !self.subst.members.is_empty()
                     && args
                         .first()
                         .and_then(|a| self.meta.ty(a.id))
-                        .is_some_and(|t| mentions_member(&t)) =>
+                        .is_some_and(|t| {
+                            mentions_member(&t) && !mentions_member(&subst_ty(self.subst, &t))
+                        }) =>
             {
                 self.picked.push(expr.id);
             }
@@ -3607,10 +3654,10 @@ impl VisitorMut for Cloner<'_> {
     }
 }
 
-/// Whether `ty` is, or holds, the type of a `v.[m]` (see [`Ty::MemberOf`]).
+/// Whether `ty` is, or holds, the type of a `v.[m]` (see [`Ty::Deferred`]).
 fn mentions_member(ty: &Ty) -> bool {
     match ty {
-        Ty::MemberOf { .. } => true,
+        Ty::Deferred { .. } => true,
         Ty::Nominal { args, .. } | Ty::Tuple(args) => args.iter().any(mentions_member),
         Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => {
             mentions_member(inner)
@@ -3883,7 +3930,7 @@ fn push_ty(s: &mut String, defs: &DefTable, ty: &Ty) {
         // not share a symbol.
         Ty::Opaque => s.push('O'),
         // Substituted by the copy that names a member; never in a symbol.
-        Ty::MemberOf { base, .. } => {
+        Ty::Deferred { base, .. } => {
             s.push('M');
             push_ty(s, defs, base);
         }
@@ -4082,4 +4129,72 @@ fn push_const(s: &mut String, defs: &DefTable, k: &Const) {
         }
         _ => s.push('Z'),
     }
+}
+
+/// The member of `base` named `name`: its name as a field, its def, and its
+/// type. `None` when `base` is not a struct or tuple with one.
+fn member_of(
+    linked: &Linked,
+    layouts: &super::layout::Layouts<'_>,
+    base: &Ty,
+    name: &str,
+) -> Option<(Symbol, Option<DefId>, Ty)> {
+    if let Ty::Tuple(elems) = base {
+        let i: usize = name.parse().ok()?;
+        return Some((Symbol::new(name), None, elems.get(i)?.clone()));
+    }
+    if let Ty::Struct(fields) = base {
+        return fields
+            .iter()
+            .find(|(n, _)| n.as_str() == name)
+            .map(|(n, t)| (n.clone(), None, t.clone()));
+    }
+    let Ty::Nominal { def, .. } = base else {
+        return None;
+    };
+    let Some(super::TypeDefKind::Struct { members }) = linked.ty(*def).map(|t| &t.kind) else {
+        return None;
+    };
+    let types = layouts.member_types(base)?;
+    members
+        .iter()
+        .zip(types)
+        .find(|(m, _)| m.name.as_str() == name)
+        .map(|(m, (_, t))| (m.name.clone(), m.def, t))
+}
+
+/// The type a body reached from a value of the concrete type `ty` through
+/// `path`, in one copy (see [`Ty::Deferred`]): `None` when a step is not there.
+fn walk_steps(
+    linked: &Linked,
+    layouts: &super::layout::Layouts<'_>,
+    lookup: &dyn PerCopy,
+    mut ty: Ty,
+    path: &[MemberStep],
+) -> Option<Ty> {
+    for step in path {
+        ty = match step {
+            MemberStep::Field(field) => {
+                member_of(linked, layouts, &strip_ptrs(&ty), field.as_str())?.2
+            }
+            MemberStep::Method(method) => match lookup.method(linked, &ty, method) {
+                Ok(found) => match found.sig {
+                    Ty::Func { ret, .. } => *ret,
+                    _ => return None,
+                },
+                Err(_) => return None,
+            },
+            // The receiver is the signature's first parameter.
+            MemberStep::Param { method, index } => {
+                match lookup.method(linked, &ty, method).ok()?.sig {
+                    Ty::Func { params, .. } => params.get(index + 1)?.clone(),
+                    _ => return None,
+                }
+            }
+            MemberStep::Assoc { trait_def, name } => {
+                lookup.assoc(linked, &strip_ptrs(&ty), *trait_def, name)?
+            }
+        };
+    }
+    Some(ty)
 }

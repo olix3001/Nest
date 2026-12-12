@@ -63,7 +63,7 @@
 //! and carried as its value otherwise (a member's description). Over the
 //! members of a generic parameter, `v.[m]` stays an index node marked
 //! [`MemberSelect`]: inference gives it an opaque type
-//! ([`Ty::MemberOf`](crate::sema::ty::Ty::MemberOf)) and each copy reads the
+//! ([`Ty::Deferred`](crate::sema::ty::Ty::Deferred)) and each copy reads the
 //! concrete member (see `ir::mono`).
 
 use num_bigint::BigInt;
@@ -291,7 +291,46 @@ impl Resolver<'_> {
             }
         }
         for &part in parts {
-            self.resolve_node(part);
+            let kind = self.ast.node(part).kind.clone();
+            match kind {
+                // What an arm binds — the scrutinee, or a variant's payload —
+                // is a compile-time constant of each copy that keeps the arm,
+                // a `const` parameter of its own like a `comptime for`
+                // variable: usable as an array length, a generic argument, or
+                // in another `comptime` form.
+                NodeKind::MatchArm { pattern, body, .. } => {
+                    self.push_scope();
+                    self.bind_constants(pattern);
+                    self.resolve_node(body);
+                    self.pop_scope();
+                }
+                _ => self.resolve_node(part),
+            }
+        }
+    }
+
+    /// Bind the names an arm of a `comptime match` decided per instantiation
+    /// introduces, each a `const` parameter (see [`Resolver::defer`]).
+    fn bind_constants(&mut self, pattern: NodeId) {
+        let kind = self.ast.node(pattern).kind.clone();
+        match kind {
+            NodeKind::BindingPat { name, .. } => {
+                self.introduce(name, DefKind::ConstParam, pattern)
+            }
+            NodeKind::VariantPat {
+                args: crate::parser::ast::VariantPatArgs::Tuple(elems),
+                ..
+            } => {
+                for e in elems {
+                    self.bind_constants(e);
+                }
+            }
+            NodeKind::OrPat { alternatives } => {
+                for a in alternatives {
+                    self.bind_constants(a);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -492,7 +531,8 @@ impl Resolver<'_> {
                     if !self.plain_arm(pattern, true) {
                         self.report(
                             pattern,
-                            "a `comptime match` arm is a literal, a variant, `_`, a name or an `|` of those",
+                            "a `comptime match` arm is a literal, a variant (its payload bound by \
+                             name), `_`, a name or an `|` of those",
                         );
                     }
                 }
@@ -593,6 +633,19 @@ impl Resolver<'_> {
                 args: crate::parser::ast::VariantPatArgs::None,
                 ..
             } => true,
+            // A variant's payload, bound by name: compile-time constants of
+            // each copy, like the scrutinee a name arm binds.
+            NodeKind::VariantPat {
+                args: crate::parser::ast::VariantPatArgs::Tuple(elems),
+                ..
+            } => {
+                top && elems.iter().all(|&e| {
+                    matches!(
+                        self.ast.node(e).kind,
+                        NodeKind::BindingPat { mutable: false, .. } | NodeKind::WildcardPat
+                    )
+                })
+            }
             NodeKind::OrPat { alternatives } => {
                 alternatives.iter().all(|&a| self.plain_arm(a, false))
             }
@@ -651,7 +704,7 @@ impl Resolver<'_> {
             // The variable of a `comptime for` over the members of a generic
             // parameter: which member it selects is known per copy, so the
             // node stays, resolved, and is typed with the member opaque (see
-            // `Ty::MemberOf`).
+            // `Ty::Deferred`).
             Err(e) if e == GENERIC => {
                 return self.resolve_node(base);
             }

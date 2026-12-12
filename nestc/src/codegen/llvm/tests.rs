@@ -1642,6 +1642,174 @@ fn comptime_member_loops_reach_through_each_member() {
     );
 }
 
+/// Inside a type dependent `comptime` body a value of a generic parameter's
+/// type is checked per instantiation: operators, literals, fields and methods
+/// on a plain `T` work in the copies that keep them, a function may return
+/// only from its arms, and an arm a copy drops is never checked.
+#[test]
+fn comptime_bodies_are_checked_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // bump: 41 + 1 = 42, 1.5 * 2 = 3; len_of: 5 + 0; xof: 5 + 7;
+    // zero: 0 + 1.5 * 2 = 3. Total 65.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         P :: struct { x: i32, y: i32 }
+         bump :: func <T> (v: T) -> T {
+          comptime match type_info.<T>().kind {
+            .Int => { return v + 1 },
+            .Float => { return v * 2.0 },
+            _ => { return v },
+          }
+         }
+         len_of :: func <T> (v: T) -> usize {
+          comptime if type_id.<T>() == type_id.<str>() {
+            return v.len()
+          } else {
+            return 0
+          }
+         }
+         xof :: func <T> (v: T) -> i32 {
+          comptime if type_id.<T>() == type_id.<P>() {
+            return v.x
+          }
+          return 7
+         }
+         zero :: func <T> () -> T {
+          comptime match type_info.<T>().kind {
+            .Int => { return 0 },
+            _ => { return 1.5 },
+          }
+         }
+         main :: func () -> i32 {
+          let a := bump(cast.<i32>(41))
+          let b := bump(1.5)
+          let c := len_of(\"hello\")
+          let d := len_of(3)
+          let e := xof(P { x: 5, y: 6 }) + xof(true)
+          let z := zero.<i32>() + cast.<i32>(zero.<f64>() * 2.0)
+          return a + cast.<i32>(b) + cast.<i32>(c + d) + e + z
+         }
+",
+        65,
+    );
+    // Nested forms (a member loop and a `comptime if` inside a kind match),
+    // a value handed to a bounded generic and to a function taking `i64`,
+    // fields written through a `*mut T`, and a method through it.
+    // sum(p): 1 + 2 + 20 = 23; sum(5): 5; sum(true): 0; ptr: x 101,
+    // y 1010. 23 + 5 + 101 + 1010 - 1100 = 39.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         P :: struct { x: i32, y: i32 }
+         Show :: trait { show :: func (self: Self) -> i32 }
+         impl Show for P { show :: func (self: Self) -> i32 { return self.x * 10 } }
+         twice :: func <U: Show> (u: U) -> i32 { return u.show() * 2 }
+         takes :: func (n: i64) -> i64 { return n }
+         sum :: func <T> (v: T) -> i64 {
+          comptime match type_info.<T>().kind {
+            .Struct => {
+              let mut t: i64 := 0
+              comptime for m in type_info.<T>().members {
+                comptime if size_of.<T>() == 8 { t = t + cast.<i64>(v.[m]) }
+              }
+              return t + cast.<i64>(twice(v))
+            },
+            .Int => { return takes(v) },
+            _ => { return 0 },
+          }
+         }
+         ptr :: func <T> (p: *mut T) {
+          comptime if type_id.<T>() == type_id.<P>() {
+            p.x = p.x + 100
+            p.y = p.show()
+          }
+         }
+         main :: func () -> i32 {
+          let mut p := P { x: 1, y: 2 }
+          let a := sum(p)
+          let b := sum(cast.<i64>(5)) + sum(true)
+          ptr(&mut p)
+          let mut n: i64 := 3
+          ptr(&mut n)
+          return cast.<i32>(a + b) + p.x + p.y - 1100
+         }
+",
+        39,
+    );
+    // A closure, an array of `T`, local copies and an `else if` chain inside
+    // the body: f(true) 1; f(P) 6 + 3 + 4; f(9) 10. Total 24.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         P :: struct { x: i32 }
+         f :: func <T> (v: T) -> i32 {
+          let mut r: i32 := 0
+          comptime if size_of.<T>() == 1 {
+            r = 1
+          } else if type_id.<T>() == type_id.<P>() {
+            let g := func (p: T) -> i32 { return p.x * 2 }
+            r = g(v)
+            let arr: [2]T := .{ v, v }
+            r = r + arr[1].x
+            let mut w := v
+            w.x = w.x + 1
+            r = r + w.x
+          } else {
+            let mut u := v
+            u = u + 1
+            r = cast.<i32>(u)
+          }
+          return r
+         }
+         main :: func () -> i32 {
+          return f(true) + f(P { x: 3 }) + f(cast.<i64>(9))
+         }
+",
+        24,
+    );
+}
+
+/// What an arm of a type dependent `comptime match` binds of a variant's
+/// payload is a compile-time constant of each copy: an array length, a
+/// generic argument, the scrutinee of a nested `comptime` form.
+#[test]
+fn comptime_match_payloads_are_constants() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // [3]i32: 3 + 3 + 100; [2]bool: 2; *i64: 8; *u8: 1; bool: 0. Total 117.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         get :: func <const K: usize> () -> usize { return K }
+         info :: func <T> (v: T) -> usize {
+          comptime match type_info.<T>().kind {
+            .Array(n, elem) => {
+              let buf: [n]u8 := .{ 0; n }
+              comptime match elem.kind {
+                .Int => { return buf.len() + get.<n>() + 100 },
+                _ => { return buf.len() },
+              }
+            },
+            .Ptr(inner) => {
+              comptime if inner.size == 8 { return 8 } else { return 1 }
+            },
+            _ => { return 0 },
+          }
+         }
+         main :: func () -> i32 {
+          let a: [3]i32 := .{ 1, 2, 3 }
+          let b: [2]bool := .{ true, false }
+          let x: i64 := 1
+          let y: u8 := 1
+          return cast.<i32>(info(a) + info(b) + info(&x) + info(&y) + info(true))
+         }
+",
+        117,
+    );
+}
+
 /// **However many codegen units, one object.**
 ///
 /// A unit is a unit of work (§11) — four of them is how four cores compile a
