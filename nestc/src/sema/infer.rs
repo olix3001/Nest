@@ -372,6 +372,14 @@ pub struct ArgOrder {
     pub args: Vec<Option<NodeId>>,
 }
 
+/// The fields a record variant pattern (`.V { k, n: p }`) names, in the
+/// variant's **declaration** order rather than the order written: one entry
+/// per payload field up to the last one named, `None` for a field the pattern
+/// leaves out. Lowering builds the positional sub-patterns from it, so every
+/// later stage matches a payload by position alone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PayloadOrder(pub Vec<Option<NodeId>>);
+
 /// The generic parameters one declaration is generic over, in the **fixed
 /// order** every instantiation of it is written in.
 ///
@@ -3138,6 +3146,9 @@ impl Inferer<'_> {
         args: &[NodeId],
         targs: &[NodeId],
     ) -> Option<Ty> {
+        if self.call_wants_generic_lookup(recv, name, args, targs) {
+            return None;
+        }
         let ty = self.member_step(recv, super::ty::MemberStep::Method(name.clone()))?;
         if !targs.is_empty() {
             self.report(
@@ -3170,6 +3181,41 @@ impl Inferer<'_> {
         self.ast
             .set_meta(callee, crate::ir::MemberCall { name: name.clone() });
         Some(ty)
+    }
+
+    /// Whether a method call on a value of a named generic type over a
+    /// parameter (a `Vec.<T>`, not an opaque `T` or `v.[m]`) inside a type
+    /// dependent `comptime` body is resolved generically, as outside one,
+    /// rather than in each copy: when the method is found generically and the
+    /// call needs what a per-copy lookup cannot do yet — a method generic
+    /// beyond its receiver, generic arguments, an argument passed by name, or
+    /// a defaulted parameter left out. A method only some instantiations have
+    /// (`impl W.<bool> { flag }`) is not found generically, and stays per
+    /// copy.
+    fn call_wants_generic_lookup(
+        &mut self,
+        recv: &Ty,
+        name: &Symbol,
+        args: &[NodeId],
+        targs: &[NodeId],
+    ) -> bool {
+        if self.per_copy == 0 {
+            return false;
+        }
+        let resolved = self.cx.resolve(recv);
+        if !matches!(self.autoderef(&resolved), Ty::Nominal { .. }) {
+            return false;
+        }
+        let Some(method) = self.impl_method_def(&resolved, name.as_str()) else {
+            return false;
+        };
+        if !targs.is_empty() || args.iter().any(|&a| self.arg_name(a).is_some()) {
+            return true;
+        }
+        if !self.func_generic_param_defs(method).is_empty() {
+            return true;
+        }
+        matches!(self.func_def_ty(method), Ty::Func { params, .. } if params.len() > args.len() + 1)
     }
 
     /// Type an assignment's place, routing `a[i]` through `IndexMut` instead of
@@ -8934,8 +8980,25 @@ impl Inferer<'_> {
                 }
                 VariantPatArgs::Record { fields, .. } => {
                     let payload = self.variant_payload(ty, name.as_str());
-                    for f in fields {
+                    for &f in &fields {
                         self.bind_record_field(f, payload.as_deref());
+                    }
+                    // Which payload position each named field is, for
+                    // lowering: the pattern may name them in any order.
+                    if let Some(payload) = &payload {
+                        let mut order: Vec<Option<NodeId>> = vec![None; payload.len()];
+                        for &f in &fields {
+                            if let NodeKind::FieldPat { name, .. } = &self.ast.node(f).kind
+                                && let Some(i) =
+                                    payload.iter().position(|(n, _)| n.as_ref() == Some(name))
+                            {
+                                order[i] = Some(f);
+                            }
+                        }
+                        while order.last().is_some_and(Option::is_none) {
+                            order.pop();
+                        }
+                        self.ast.set_meta(pat, PayloadOrder(order));
                     }
                 }
             },

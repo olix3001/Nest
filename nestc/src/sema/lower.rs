@@ -50,8 +50,8 @@ use super::decl::{DeclTable, Decls};
 use super::def::{DefId, DefKind, DefTable, LangItems};
 use super::infer::{
     ArgOrder, Coercion, DistinctRecv, DynCoerce, FuncCall, FuncCallDeref, FuncCallMethod, Generics,
-    Instantiation, MethodDispatch, MethodRes, Promoted, RangeReported, RecvAdjust, SliceCoerce,
-    Upcast,
+    Instantiation, MethodDispatch, MethodRes, PayloadOrder, Promoted, RangeReported, RecvAdjust,
+    SliceCoerce, Upcast,
 };
 use super::infer::{OpResolution, StaticTraitSelf};
 use super::ty::Ty;
@@ -2310,7 +2310,7 @@ impl Lowerer<'_> {
             NodeKind::LitPat(lit) => PatternKind::Lit(lit),
             NodeKind::VariantPat { name, args } => PatternKind::Variant {
                 name,
-                sub: self.lower_variant_pat_args(&args),
+                sub: self.lower_variant_pat_args(node, &args),
             },
             NodeKind::TuplePat { elems } => {
                 PatternKind::Tuple(elems.iter().map(|&e| self.lower_pattern(e)).collect())
@@ -2408,30 +2408,54 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_variant_pat_args(&mut self, args: &VariantPatArgs) -> Vec<Pattern> {
+    fn lower_variant_pat_args(&mut self, node: NodeId, args: &VariantPatArgs) -> Vec<Pattern> {
         match args {
             VariantPatArgs::None => vec![],
             VariantPatArgs::Tuple(ids) => ids.iter().map(|&p| self.lower_pattern(p)).collect(),
+            // A record payload is matched by position below: the fields the
+            // pattern names go where the variant declares them, whatever order
+            // they are written in, and a field it leaves out matches anything.
+            VariantPatArgs::Record { .. }
+                if let Some(order) = self.ast.meta::<PayloadOrder>(node) =>
+            {
+                let order = order.0.clone();
+                order
+                    .into_iter()
+                    .map(|f| match f {
+                        Some(f) => self.lower_record_pat_field(f),
+                        None => Pattern {
+                            id: self.derived(self.id(node)),
+                            kind: PatternKind::Wildcard,
+                        },
+                    })
+                    .collect()
+            }
             VariantPatArgs::Record { fields, .. } => fields
                 .iter()
-                .map(|&f| match self.ast.node(f).kind.clone() {
-                    NodeKind::FieldPat {
-                        pattern: Some(p), ..
-                    } => self.lower_pattern(p),
-                    NodeKind::FieldPat {
-                        name,
-                        pattern: None,
-                        ..
-                    } => {
-                        let kind = match self.def_of(f) {
-                            Some(def) => PatternKind::Binding { def, name },
-                            None => PatternKind::Wildcard,
-                        };
-                        self.pat(f, kind)
-                    }
-                    _ => self.pat(f, PatternKind::Wildcard),
-                })
+                .map(|&f| self.lower_record_pat_field(f))
                 .collect(),
+        }
+    }
+
+    /// One field of a record variant pattern: its own pattern, or the name it
+    /// binds when written shorthand.
+    fn lower_record_pat_field(&mut self, f: NodeId) -> Pattern {
+        match self.ast.node(f).kind.clone() {
+            NodeKind::FieldPat {
+                pattern: Some(p), ..
+            } => self.lower_pattern(p),
+            NodeKind::FieldPat {
+                name,
+                pattern: None,
+                ..
+            } => {
+                let kind = match self.def_of(f) {
+                    Some(def) => PatternKind::Binding { def, name },
+                    None => PatternKind::Wildcard,
+                };
+                self.pat(f, kind)
+            }
+            _ => self.pat(f, PatternKind::Wildcard),
         }
     }
 

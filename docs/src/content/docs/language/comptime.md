@@ -269,7 +269,10 @@ score :: func <T> (w: W.<T>) -> i32 {
 ```
 
 A method that a `distinct` type inherits and that returns `Self` gives back
-the `distinct` type there, as it does anywhere else.
+the `distinct` type there, as it does anywhere else. A call that passes
+arguments by name, leaves out a parameter with a default, gives generic
+arguments, or calls a method with type parameters of its own is checked once
+for any `T` instead, as it would be outside the body.
 
 A function may return only from inside such a body: when every branch or arm
 returns, nothing has to follow it. A `comptime match` does not need a `_` arm,

@@ -1866,6 +1866,111 @@ fn comptime_bodies_check_generic_values_per_instantiation() {
     );
 }
 
+/// A method generic beyond its receiver, and named and defaulted arguments,
+/// on a value of a named generic type over `T` inside a type dependent body
+/// (resolved generically, as outside one); a method only one instantiation
+/// has still resolves per copy beside them. And a record payload binds by
+/// field name, in a deferred arm and a runtime one alike.
+#[test]
+fn comptime_bodies_call_generic_methods_on_generic_values() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // f(W.<bool>{n: 2}): 2 + 8 (pick, size of i64) + (2 + 10) (add) + (2 +
+    // 5) (add, by name) + 100 (flag) = 129; f(W.<i32>{n: 3}): 3 + 8 + 13 + 8
+    // + (3 + 1) (tw.<i32>) = 36. Total 165.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         W :: struct <T> { a: T, n: i32 }
+         impl <T> W.<T> {
+          pick :: func <U> (self: Self, u: U) -> i32 { return cast.<i32>(size_of.<U>()) }
+          add :: func (self: Self, k: i32 := 10, m: i32 := 0) -> i32 { return self.n + k + m }
+          tw :: func <U> (self: Self, u: U) -> W.<U> { return W.<U> { a: u, n: self.n + 1 } }
+         }
+         impl W.<bool> { flag :: func (self: Self) -> i32 { return 100 } }
+         f :: func <T> (w: W.<T>) -> i32 {
+          let mut r: i32 := w.n
+          comptime if type_id.<T>() == type_id.<bool>() {
+            r = r + w.pick(cast.<i64>(7)) + w.add() + w.add(m: 5, k: 0)
+            r = r + w.flag()
+          } else {
+            r = r + w.pick.<i64>(7) + w.add() + w.add(5)
+            r = r + w.tw(1).n
+          }
+          return r
+         }
+         main :: func () -> i32 {
+          return f(W.<bool> { a: true, n: 2 }) + f(W.<i32> { a: 6, n: 3 })
+         }
+",
+        165,
+    );
+    // A record payload bound out of the variant's declaration order, by
+    // name, and with a renamed and a skipped field. one(true): 4 * 10 + 3
+    // + 4 = 47; one(i64): 0; the runtime `match`: 43. Total 90.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         S :: enum { Small { n: usize, k: usize }, Big }
+         shape :: #const func (size: usize) -> S {
+          if size == 1 { return .Small { n: 3, k: 4 } }
+          return .Big
+         }
+         one :: func <T> (v: T) -> usize {
+          let x := comptime match shape(size_of.<T>()) {
+            .Small { k, n } => k * 10 + n,
+            .Big => 0,
+          }
+          let y := comptime match shape(size_of.<T>()) {
+            .Small { k: a, n: _ } => {
+              let buf: [a]u8 := .{ 0; a }
+              buf.len()
+            },
+            .Big => 0,
+          }
+          return x + y
+         }
+         main :: func () -> i32 {
+          let s: S := .Small { n: 3, k: 4 }
+          let z := s.match { .Small { k, n } => k * 10 + n, .Big => 0 }
+          return cast.<i32>(one(true) + one(cast.<i64>(1)) + z)
+         }
+",
+        90,
+    );
+    // The same through a trait implemented for a type of another package
+    // (`Option`), whose methods its namespace does not hold, beside a trait
+    // method only `Option.<bool>` has. g(.some(10)) on i32: 1 + 1 + 3 + 2 +
+    // 10 = 17; g(.none) on bool: 50. Total 67.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         Tr :: trait {
+          gm :: func <U> (self: Self, u: U) -> i32
+          dm :: func (self: Self, k: i32 := 3) -> i32
+         }
+         impl <T> Tr for Option.<T> {
+          gm :: func <U> (self: Self, u: U) -> i32 { return 1 }
+          dm :: func (self: Self, k: i32 := 3) -> i32 { return k }
+         }
+         Only :: trait { only :: func (self: Self) -> i32 }
+         impl Only for Option.<bool> { only :: func (self: Self) -> i32 { return 50 } }
+         g :: func <T> (o: Option.<T>, p: *Option.<T>) -> i32 {
+          comptime if type_id.<T>() == type_id.<i32>() {
+            return o.gm(true) + p.gm.<u8>(1) + o.dm() + o.dm(k: 2) + o.unwrap()
+          } else {
+            return o.only()
+          }
+         }
+         main :: func () -> i32 {
+          let a: Option.<i32> := .some(10)
+          let b: Option.<bool> := .none
+          return g(a, &a) + g(b, &b)
+         }
+",
+        67,
+    );
+}
+
 /// What an arm of a type dependent `comptime match` binds of a variant's
 /// payload is a compile-time constant of each copy: an array length, a
 /// generic argument, the scrutinee of a nested `comptime` form.

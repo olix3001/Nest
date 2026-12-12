@@ -1029,7 +1029,10 @@ generic type built over `T` — a `W.<T>`, an `Option.<T>` — keeps its type fo
 patterns and conversions, but its fields and methods are looked up in each
 copy, on the concrete type, by the rules above: a method only one
 instantiation has (an `impl W.<bool>`) may be called where that copy keeps the
-body, and the field or method result is opaque until then.
+body, and the field or method result is opaque until then. A method call that
+passes a generic argument or an argument by name, leaves a defaulted parameter
+out, or calls a method generic beyond its receiver is resolved generically
+instead, as outside the body, when the method is found for every `T`.
 
 A check that fails is a compile error reported at the expression, naming the
 instantiation it fails for. Outside the body, generic code is typed as always,

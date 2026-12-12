@@ -23,7 +23,7 @@ use crate::sema::def::Directive;
 use crate::sema::infer::{
     ArgOrder, ClosureSig, Coercion, ConstSlotReported, DistinctRecv, DynCoerce, FuncCall,
     FuncCallMethod, Generics, IndexWrite, Instantiation, MethodRes, OpResolution, OpaqueTy,
-    RangeReported, SliceCoerce, StaticTraitSelf, TyPathReported, Upcast, VariantTag,
+    PayloadOrder, RangeReported, SliceCoerce, StaticTraitSelf, TyPathReported, Upcast, VariantTag,
 };
 use crate::sema::ty::Ty;
 use crate::sema::{
@@ -107,6 +107,7 @@ persisted! {
     Upcast(Upcast),
     DistinctRecv(DistinctRecv),
     ArgOrder(ArgOrder),
+    PayloadOrder(PayloadOrder),
     IndexWrite(IndexWrite),
     RangeReported(RangeReported),
     ConstSlotReported(ConstSlotReported),
