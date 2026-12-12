@@ -304,7 +304,7 @@ future option.
   std 37/37 + 1/1, twig 23/23 pass on Windows).
 - **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
   - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
-    `<const N: usize>`), functions first; structs/enums with 4e. Usable in
+    `<const N: usize>`), functions, then structs/enums/impls (4d.4b.2). Usable in
     bounds (`<trait Tr, T: Tr>`) and `dyn Tr`; a bound on a parameter
     trait is assumed generically and checked per instantiation
     (`DeferredBounds`-style); mono substitutes it; mangling, `.nlib`,
@@ -342,7 +342,15 @@ future option.
   - **Agent split (user-approved, 2026-12-12):** 4d.4a per-copy checking
     (done; gaps listed under 4d.4a) → 4d.4b
     `<trait Tr>` params end to end (parse, resolve, infer, mono, mangling,
-    `.nlib`, editors) → 4d.4c `str ==` `#const` + `ti :: type_info.<T>()`
+    `.nlib`, editors; split 4d.4b.1 functions, 4d.4b.2 trait params on
+    structs/enums/impls (user, 2026-12-12: now, not with 4e), 4d.4b.3
+    `.nlib` + editors + docs grammar copy
+    `docs/src/nest/nest.tmLanguage.json`) → **4d.4a gaps (user,
+    2026-12-12: after 4d.4b fully done)**: named/default/generic args
+    on per-copy-only methods and opaque receivers, `v[i]`/`v.[m][i]` on
+    opaque values, mono re-check of leaving values vs generic form,
+    unknown field names in record variant patterns, plus `v.[m] + 1.5`
+    literal kind check and `Kind: Eq` → 4d.4c `str ==` `#const` + `ti :: type_info.<T>()`
     local constant → 4d.4d `implements`/`has_member`/`member` on
     `TypeInfo` + `trait_info.<Tr>()`. (4c may be merged into 4d.)
   - **LSP later (user, 2026-12-12):** first make everything work and
@@ -351,6 +359,21 @@ future option.
     It matters to the user, so don't design it out.
   - `ti :: type_info.<T>()` usable as a local constant (also in generics).
   - Needs `str ==` `#const`.
+- **4d.4b.1 done** (be72e95, branch `step-4d4`): `<trait Tr>` on functions.
+  `DefKind::TraitParam`, `GenericArg::Trait` in `Instantiation`, passed
+  explicitly (`f.<Show, i32>(x)`, never inferred); a fn with a trait param
+  is typed wholly per copy (`cx.per_copy`); `Subst.traits`/`subst_trait`
+  (also in `Ty::Dyn`, `DeferredBounds`, nested instantiations);
+  `Mono.passed_traits` breaks method-name ties; mangling `T<path>E`;
+  unprovable bounds → `DeferredBound`, `DynCast` bound checked per copy.
+  Errors: trait param as type/value, non-trait arg, missing trait arg, on
+  types/impls ("functions only"). Gaps: method calls on `*dyn Tr` with a
+  param trait fail (dyn receivers not per-copy); per-copy calls go by
+  method name, not trait membership; dyn-coercion bound error says "this
+  call needs"; no `Tr.method(x)`, assoc types/consts via trait param;
+  `parser/fmt.rs` unchecked. `.nlib` notes: persist `DefKind::TraitParam`
+  (`metadata.rs` ~512, next to `ConstParam`), `GenericArg::Trait`, bounds
+  naming trait-param defs; FORMAT 31 → bump.
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
