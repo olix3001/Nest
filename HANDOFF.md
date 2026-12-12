@@ -232,6 +232,22 @@ future option.
   non-scalar substitution (`Cloner::const_lit`), a deferred `v.[m]` node with
   opaque `Ty::MemberOf`, and ops/methods re-solved per copy in mono (like
   `Dispatch::Generic` in `rewrite`).
+- **4d.3 done** (05d514a): `comptime for m in type_info.<T>().members` /
+  `.variants` over a generic `T`. `v.[m]` is an index node marked
+  `MemberSelect`, inferred as opaque `Ty::MemberOf{base, param}`, lowered to
+  a nameless `Field` marked `ir::MemberPick`. Obligations on it are assumed
+  (operators `Output = Self`; bounds saved as `ir::DeferredBounds`; meetings
+  with known types get a cast + `ir::DeferredCoerce`); methods resolve to the
+  unique trait declaring the name. Mono `unroll` substitutes member types
+  (`Subst.members`), names fields (`Picker`), carries `m` as a `ConstValue`
+  on its `ConstParam`; `Rewriter` checks per copy (operators → trait calls on
+  non-primitives, bounds, coercions, casts, `per_copy`), errors name the
+  instantiation. Fixed: generic `<T: Add/Eq>` operators on user types
+  crashed codegen. FORMAT 28. Gaps: `v.[m].x`, inherent methods,
+  non-operator assoc types, `v.[m] + w.[n]`, `!v.[m]`, no `typeof`, `str ==`
+  not `#const`, `Kind` has no `Eq`. Notes for 4e: `ConstParam` with a
+  `ConstValue` in meta already flows to LIR; struct-const mangling/dedup
+  (`push_const`, instantiation key) still open.
 - **4f (user, 2026-12-11):** `#const func` may return custom structs holding
   comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
   `Member`), frozen into rodata, so const-generated tables can be `::`
