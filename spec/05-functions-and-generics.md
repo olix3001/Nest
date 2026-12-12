@@ -359,7 +359,22 @@ zeros :: func <const N: usize> () -> [N]u8 { ... }      // value param used in a
   instantiation, with the passed trait substituted, and an error there names
   the instantiation. A method name that several traits of the concrete type
   declare is the passed trait's. Each trait passed makes a distinct
-  instantiation. A trait parameter is accepted on functions only.
+  instantiation. A method called on a `*dyn Tr` whose trait is a parameter
+  is the passed trait's, dispatched through the vtable.
+
+  A `struct`, an `enum` and an `impl` may take trait parameters too, mixed
+  with type parameters (`Registry :: struct <trait Tr, T: Tr> { ... }`). A
+  use of such a type passes a trait in each trait parameter's position,
+  explicitly (`Registry.<Show, i32>`); a missing one, or a non-trait in that
+  position, is an error. The trait argument is part of the type's identity:
+  two uses are the same type exactly when they pass the same traits (and
+  types), so `Registry.<Show>` and `Registry.<Debug>` are distinct types,
+  with distinct methods and symbols, and are named that way in diagnostics
+  and reflection. An `impl <trait Tr> Registry.<Tr>` (or `impl <trait Tr>
+  Show for Registry.<Tr>`) applies to every such type, binding `Tr` to the
+  trait the type was given; its methods are checked per instantiation, as a
+  function with a trait parameter is. A `trait` declaration may not take a
+  trait parameter.
 - Generic parameters are compile-time values; the language **monomorphizes**
   (each instantiation generates specialized code), which enables the LLVM backend
   and reflection over `T`. Runtime polymorphism is opt-in via `dyn Trait` (see

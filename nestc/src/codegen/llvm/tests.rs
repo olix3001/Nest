@@ -1684,6 +1684,53 @@ fn trait_generic_parameters_are_instantiated_per_trait() {
     );
 }
 
+/// `<trait Tr>` parameters on types: a struct holding `*dyn Tr` per trait,
+/// generic and concrete inherent impls calling through the trait objects, a
+/// trait impl on the generic struct, a struct mixing trait and type
+/// parameters, an enum with a trait parameter, and calls through a `*dyn Tr`
+/// whose trait is a parameter.
+#[test]
+fn trait_generic_parameters_on_types_are_instantiated_per_trait() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    let src = format!(
+        "{{ type_info }} :: import <core/reflect>
+{}
+impl <trait Tr> Pair.<Tr> {{
+  each :: func (self: *Self) -> i32 {{
+    let all: [2]*dyn Tr := .{{ self.a, self.b }}
+    let mut n: i32 := call_one.<Tr>(all[0])
+    let mut i: usize := 1
+    while i < 2 {{
+      n = n + all[i].show()
+      i = i + 1
+    }}
+    return n
+  }}
+}}
+call_one :: func <trait Tr> (d: *dyn Tr) -> i32 {{ return d.show() }}
+via :: func <trait Tr> (d: *dyn Tr) -> i32 {{ return d.twice() }}
+main :: func () -> i32 {{
+  let n: i32 := 3
+  let p := P {{ x: 2 }}
+  let s := Pair.<Show> {{ a: &n, b: &p }}
+  let t := Pair.<Twice> {{ a: &n, b: &n }}
+  let h := Held.<Show, i32> {{ item: 1, d: &p }}
+  let dn: *dyn Show := &n
+  let m: Maybe.<Show> := .Some(dn)
+  let k := m.match {{ .Some(d) => d.show(), .None => 0 }}
+  // sum 4 + 20; first 4; twice 6; trait impl 1000; held 20; enum 4; each 24;
+  // via 6; the name `Pair.<Twice>` is 12 bytes.
+  let name: i32 := cast(type_info.<Pair.<Twice>>().name.len())
+  return s.sum() + use_show(s.first()) + use_twice(t.first()) + s.show() + use_show(h.get()) + k + s.each() + via.<Twice>(t.first()) - 1000 + name - 12
+}}
+",
+        crate::sema::tests::TRAIT_GENERIC_STRUCT
+    );
+    links_and_runs(&src, 88);
+}
+
 /// Inside a type dependent `comptime` body a value of a generic parameter's
 /// type is checked per instantiation: operators, literals, fields and methods
 /// on a plain `T` work in the copies that keep them, a function may return

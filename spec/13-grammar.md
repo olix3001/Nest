@@ -167,7 +167,7 @@ generics      = '<' generic_param { ',' generic_param } '>'
 generic_param = identifier [ ':' constraint ]     // type param; bare `T` is unconstrained
               | 'Self' [ '.' identifier ] ':' constraint  // on a trait's method only (§3.4)
               | 'const' identifier ':' type        // compile-time value param
-              | 'trait' identifier                 // trait param (§5.4); functions only
+              | 'trait' identifier                 // trait param (§5.4); not on a trait
 constraint    = type { '+' type }                 // trait bounds; a bare param is already a type
 
 params    = param { ',' param }

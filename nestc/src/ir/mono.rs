@@ -2289,7 +2289,21 @@ pub(crate) struct Subst {
 /// The trait `def` stands for under `subst`: what a `<trait Tr>` parameter
 /// was bound to, or `def` itself.
 pub(crate) fn subst_trait(subst: &Subst, def: DefId) -> DefId {
-    subst.traits.get(&def).copied().unwrap_or(def)
+    subst
+        .traits
+        .get(&def)
+        .copied()
+        .or_else(|| trait_of_arg(subst.tys.get(&def)?))
+        .unwrap_or(def)
+}
+
+/// The trait a type's `<trait Tr>` argument names: it stands in the type's
+/// arguments (and in a substitution's types) as the trait's own nominal.
+pub(crate) fn trait_of_arg(ty: &Ty) -> Option<DefId> {
+    match ty {
+        Ty::Nominal { def, args } if args.is_empty() => Some(*def),
+        _ => None,
+    }
 }
 
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
@@ -2540,12 +2554,42 @@ impl PerCopy for Mono<'_> {
     fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String> {
         let ty = strip_ptrs(recv);
         let shown = ty.display(self.defs);
-        let generic = || {
-            format!(
-                "`{shown}.{name}` is generic over more than its receiver, which a method \
-                 on a member cannot be yet"
-            )
-        };
+        // A trait object (of a `<trait Tr>` parameter's trait, substituted):
+        // the trait's own method, called through the vtable.
+        if let Ty::Dyn { def, .. } = &ty {
+            let t = self.defs.resolve_alias(*def);
+            let decl = self
+                .defs
+                .get(t)
+                .ns
+                .members
+                .get(name)
+                .copied()
+                .filter(|&d| self.defs.get(d).kind == DefKind::Func)
+                .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
+            let declared = linked
+                .get(decl)
+                .and_then(|f| self.meta.ty(f.id))
+                .or_else(|| match self.decls.get(&decl) {
+                    Some(crate::sema::decl::Decl::Func(f)) => f.sig.clone(),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
+            if self.own_count(linked, decl) > 0 {
+                return Err(generic_msg(&shown, name));
+            }
+            let mut subst = Subst::default();
+            subst.tys.insert(t, ty.clone());
+            return Ok(FoundMethod {
+                target: decl,
+                trait_def: Some(t),
+                args: Vec::new(),
+                sig: subst_ty(&subst, &declared),
+                intrinsic: None,
+                repr: None,
+            });
+        }
+        let generic = || generic_msg(&shown, name);
         for (i, imp) in self.impls.impls.iter().enumerate() {
             if imp.trait_def.is_some() {
                 continue;
@@ -2706,6 +2750,14 @@ impl PerCopy for Mono<'_> {
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty> {
         self.project(linked, base, trait_def, name)
     }
+}
+
+/// Why a method found per copy cannot be called there: it has generic
+/// parameters of its own.
+fn generic_msg(shown: &str, name: &Symbol) -> String {
+    format!(
+        "`{shown}.{name}` is generic over more than its receiver, which a method          on a member cannot be yet"
+    )
 }
 
 /// `ty` with every pointer it is behind taken off: what a field access or a
@@ -3237,6 +3289,17 @@ impl Fixer<'_, '_, '_> {
         }
         self.decider.meta.set_ty(callee.id, found.sig.clone());
         match found.trait_def {
+            // A call through a trait object: its vtable's slot.
+            Some(trait_def)
+                if matches!(strip_ptrs(&recv_ty), Ty::Dyn { def, .. }
+                    if self.decider.defs.resolve_alias(def) == trait_def) =>
+            {
+                callee.kind = ExprKind::Global(found.target);
+                *dispatch = Dispatch::Virtual {
+                    trait_def,
+                    method: found.target,
+                };
+            }
             Some(trait_def) => {
                 callee.kind = ExprKind::Global(found.target);
                 *dispatch = Dispatch::Generic {

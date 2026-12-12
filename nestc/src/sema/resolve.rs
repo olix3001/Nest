@@ -258,7 +258,7 @@ impl Resolver<'_> {
                 self.ns_stack.push(def);
                 self.self_ty.push(def);
                 self.push_scope();
-                self.bind_generics(&generics);
+                self.bind_generics_of_trait(&generics);
                 for g in &generics {
                     self.resolve_node(*g);
                 }
@@ -410,7 +410,7 @@ impl Resolver<'_> {
                     captures: None,
                 });
                 self.push_scope();
-                self.bind_generics_of_func(&generics);
+                self.bind_generics(&generics);
                 self.resolve_generics(&generics);
                 for p in &params {
                     if self.self_ty.is_empty() && self.is_bare_self(*p) {
@@ -1372,22 +1372,21 @@ impl Resolver<'_> {
         self.scopes.pop();
     }
 
-    fn bind_generics(&mut self, generics: &[NodeId]) {
+    /// [`Resolver::bind_generics`] for a `trait` declaration, which may not
+    /// take `<trait Tr>` parameters.
+    fn bind_generics_of_trait(&mut self, generics: &[NodeId]) {
         for &g in generics {
             let kind = self.ast.node(g).kind.clone();
             if let NodeKind::GenericTraitParam { name } = kind {
-                let msg = format!(
-                    "`trait {name}` parameters are supported on functions only, not on a type declaration or an `impl` yet"
-                );
+                let msg =
+                    format!("`trait {name}` parameters are not supported on a `trait` declaration");
                 self.report(g, msg);
             }
         }
-        self.bind_generics_of_func(generics);
+        self.bind_generics(generics);
     }
 
-    /// [`Resolver::bind_generics`] for a function, which may take `<trait Tr>`
-    /// parameters.
-    fn bind_generics_of_func(&mut self, generics: &[NodeId]) {
+    fn bind_generics(&mut self, generics: &[NodeId]) {
         for &g in generics {
             // A `<const N: T>` parameter is a compile-time *value*, not a
             // type, so it gets its own kind: `N` may be used where a value is

@@ -1138,7 +1138,14 @@ fn subst(ty: &Ty, params: &[crate::sema::def::DefId], args: &[Ty]) -> Ty {
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|t| subst(t, params, args)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(subst(inner, params, args))),
         Ty::Dyn { def, assoc } => Ty::Dyn {
-            def: *def,
+            def: match params
+                .iter()
+                .position(|p| p == def)
+                .and_then(|i| args.get(i))
+            {
+                Some(Ty::Nominal { def: t, args }) if args.is_empty() => *t,
+                _ => *def,
+            },
             assoc: assoc
                 .iter()
                 .map(|(n, t)| (n.clone(), (|t| subst(t, params, args))(t)))
