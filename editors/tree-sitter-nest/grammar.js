@@ -332,6 +332,8 @@ module.exports = grammar({
         optional(seq(':', field('bounds', $.bounds))),
       ),
       seq('const', field('name', $.identifier), ':', field('type', $._type)),
+      // `trait Tr` — a trait parameter (§5): a trait the use site passes.
+      seq('trait', field('name', alias($.identifier, $.type_identifier))),
       // `Self.Item: Ord` on a trait's method (§3.4) — a bound on one of the
       // trait's associated types, not a parameter. `Self: Sized` is the first
       // form above.
