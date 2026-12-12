@@ -5175,3 +5175,38 @@ main :: func () -> i32 {
         assert_eq!(code, 12);
     }
 }
+
+/// `Kind` has `==`: at run time, on payload kinds (compared by the types
+/// they carry), and `#const` in a type-dependent `comptime if`.
+#[test]
+fn reflection_kinds_compare_with_eq() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // ints(P): a and d are not `Int` (d is `Uint`), so 1 (a) -> 16.
+    // 1 + 2 + 4 + 8 + 16 + 32 = 63.
+    links_and_runs(
+        "{ type_info, Kind } :: import <core/reflect>
+         P :: struct { a: i32, b: f64, c: *i32, d: u8 }
+         ints :: func <T> (v: T) -> i32 {
+          let mut t: i32 := 0
+          comptime for m in type_info.<T>().members {
+            comptime if m.kind == Kind.Int { t = t + 16 }
+          }
+          return t
+         }
+         main :: func () -> i32 {
+          let mut r: i32 := 0
+          if type_info.<i32>().kind == Kind.Int { r = r + 1 }
+          if type_info.<i32>().kind != Kind.Float { r = r + 2 }
+          if type_info.<*i32>().kind == type_info.<*i32>().kind { r = r + 4 }
+          if type_info.<*i32>().kind != type_info.<*u8>().kind { r = r + 8 }
+          let x: i32 := 1
+          r = r + ints(P { a: 1, b: 2.0, c: &x, d: 3 })
+          if type_info.<[2]i32>().kind != type_info.<[3]i32>().kind { r = r + 32 }
+          return r
+         }
+",
+        63,
+    );
+}

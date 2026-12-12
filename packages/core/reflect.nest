@@ -87,6 +87,33 @@ impl Eq for TypeId {
   Other,
 }
 
+// Two kinds are equal when they are the same variant over the same types, so
+// `m.kind == Kind.Int` branches like a `match` does. `#const`, so it decides
+// `comptime if` too.
+impl Eq for Kind {
+  eq :: #const func (self: Self, rhs: Self) -> bool {
+    return self.match {
+      .Ptr(a) => rhs.match { .Ptr(b) => a.id == b.id, _ => false },
+      .Slice(a) => rhs.match { .Slice(b) => a.id == b.id, _ => false },
+      .Array(n, a) => rhs.match { .Array(k, b) => n == k && a.id == b.id, _ => false },
+      .Distinct(a) => rhs.match { .Distinct(b) => a.id == b.id, _ => false },
+      .Void => rhs.match { .Void => true, _ => false },
+      .Never => rhs.match { .Never => true, _ => false },
+      .Bool => rhs.match { .Bool => true, _ => false },
+      .Char => rhs.match { .Char => true, _ => false },
+      .Int => rhs.match { .Int => true, _ => false },
+      .Uint => rhs.match { .Uint => true, _ => false },
+      .Float => rhs.match { .Float => true, _ => false },
+      .Tuple => rhs.match { .Tuple => true, _ => false },
+      .Struct => rhs.match { .Struct => true, _ => false },
+      .Enum => rhs.match { .Enum => true, _ => false },
+      .Func => rhs.match { .Func => true, _ => false },
+      .Dyn => rhs.match { .Dyn => true, _ => false },
+      .Other => rhs.match { .Other => true, _ => false },
+    }
+  }
+}
+
 // One `@Name(...)` a program wrote on a declaration, as data.
 //
 // It is **not** a `*dyn Any`, though it could have been: the value is in

@@ -375,7 +375,10 @@ equal :: func <T> (a: T, b: T) -> bool {
 
 `sum_ints(Point { x: 1, y: 2, visible: true })` adds `x` and `y` and skips
 `visible`; `equal` compares two values member by member, with each member's own
-`==`. This works for generic functions from other packages too.
+`==`. This works for generic functions from other packages too. A single
+kind can also be tested with `==`, as in `comptime if m.kind == Kind.Float`;
+kinds that carry a type, like `.Ptr` or `.Array`, are equal when they carry
+the same types.
 
 In each copy, `v.[m]` works the way the member itself would:
 

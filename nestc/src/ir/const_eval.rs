@@ -468,6 +468,14 @@ impl<'a> ConstEval<'a> {
             ExprKind::Global(def) => {
                 let def = self.defs.resolve_alias(*def);
                 let d = self.defs.get(def);
+                // A payload-less variant named by path (`Kind.Int`) is its
+                // own value.
+                if d.kind == DefKind::Variant {
+                    return Ok(ConstValue::Variant {
+                        name: d.name.clone(),
+                        payload: Vec::new(),
+                    });
+                }
                 if d.mutable {
                     return Err(ConstError::new(
                         e.id,
