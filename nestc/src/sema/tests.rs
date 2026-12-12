@@ -5,7 +5,6 @@
 use crate::common::options::Target;
 use crate::parser::ast::{Ast, NodeId, NodeKind};
 
-use super::decl::Decls;
 use super::def::DefKind;
 use super::session::{MemLoader, Session};
 use super::{DefMeta, Resolution, analyze};

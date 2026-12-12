@@ -2200,7 +2200,8 @@ impl Inferer<'_> {
                 self.report(
                     node,
                     format!(
-                        "this value is a `{}` only in each copy of the type dependent                          `comptime` form, and it has no generic type to leave it as",
+                        "this value is a `{}` only in each copy of the type dependent \
+                         `comptime` form, and it has no generic type to leave it as",
                         resolved.display(self.defs)
                     ),
                 );
@@ -3208,7 +3209,8 @@ impl Inferer<'_> {
                     self.report(
                         a,
                         format!(
-                            "`{name}` is looked up on each copy's member, so its generic                              arguments are written out or all left out"
+                            "`{name}` is looked up on each copy's member, so its generic \
+                             arguments are written out or all left out"
                         ),
                     );
                     explicit.push(Ty::Error);
@@ -9854,7 +9856,8 @@ impl Inferer<'_> {
                 self.report_in(
                     file,
                     node,
-                    "an anonymous `struct` has named fields: write the tuple type `(A, B)`                      for a positional one"
+                    "an anonymous `struct` has named fields: write the tuple type `(A, B)` \
+                     for a positional one"
                         .to_string(),
                 );
                 return Ty::Error;

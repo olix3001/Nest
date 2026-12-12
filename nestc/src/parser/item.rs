@@ -256,7 +256,8 @@ impl Parser {
             let span = self.node_span(d);
             self.error(
                 span,
-                "`#when` applies to the declarations of a file or namespace, not to a                  binding inside a function body",
+                "`#when` applies to the declarations of a file or namespace, not to a \
+                 binding inside a function body",
             );
         }
     }

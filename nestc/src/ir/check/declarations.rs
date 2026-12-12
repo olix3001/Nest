@@ -454,7 +454,8 @@ fn c_representable(meta: &Meta, linked: &Linked, defs: &DefTable, out: &mut Vec<
                 diag = diag.with_primary(span, "");
             }
             out.push(diag.with_note(
-                "a C declaration cannot name its layout; use a pointer, an array or a                  `#repr(\"C\")` type instead (§11)",
+                "a C declaration cannot name its layout; use a pointer, an array or a \
+                 `#repr(\"C\")` type instead (§11)",
             ));
         }
     }

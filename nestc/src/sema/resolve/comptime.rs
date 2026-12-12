@@ -328,7 +328,9 @@ impl Resolver<'_> {
                     self.report(
                         pattern,
                         format!(
-                            "`{name}` is a compile-time constant of each copy of this                              `comptime match`, so it cannot be `mut`: copy it into a                              `let mut` in the arm"
+                            "`{name}` is a compile-time constant of each copy of this \
+                             `comptime match`, so it cannot be `mut`: copy it into a \
+                             `let mut` in the arm"
                         ),
                     );
                 }
@@ -363,7 +365,9 @@ impl Resolver<'_> {
                                     self.report(
                                         f,
                                         format!(
-                                            "`{name}` is a compile-time constant of each copy                                              of this `comptime match`, so it cannot be `mut`:                                              copy it into a `let mut` in the arm"
+                                            "`{name}` is a compile-time constant of each copy \
+                                             of this `comptime match`, so it cannot be `mut`: \
+                                             copy it into a `let mut` in the arm"
                                         ),
                                     );
                                 }

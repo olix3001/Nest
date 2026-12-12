@@ -117,7 +117,8 @@ pub fn check(
                     d = d.with_primary(span, "holds an opaque type by value");
                 }
                 out.push(d.with_note(
-                    "an opaque type has no size and no values; hold a pointer to it (`*opaque`)                      instead",
+                    "an opaque type has no size and no values; hold a pointer to it (`*opaque`) \
+                     instead",
                 ));
             }
             // Every other error is already somebody's diagnostic; this one is

@@ -343,7 +343,8 @@ impl Collector<'_> {
                 if matches!(self.ast.node(g).kind, NodeKind::GenericConstParam { .. }) {
                     self.report(
                         g,
-                        "a `const` generic parameter is not supported on a type declaration yet —                          put it on the function or `impl` that uses it",
+                        "a `const` generic parameter is not supported on a type declaration yet — \
+                         put it on the function or `impl` that uses it",
                     );
                 }
             }

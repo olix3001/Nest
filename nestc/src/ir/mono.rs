@@ -2639,7 +2639,8 @@ impl PerCopy for Mono<'_> {
                 .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
             if self.own_count(linked, decl) > 0 {
                 return Err(format!(
-                    "`{shown}.{name}` is generic over more than its receiver, so it cannot                      be called on a trait object"
+                    "`{shown}.{name}` is generic over more than its receiver, so it cannot \
+                     be called on a trait object"
                 ));
             }
             let mut subst = Subst::default();
@@ -3841,7 +3842,8 @@ impl VisitorMut for Picker<'_, '_, '_> {
                 self.decider.error(
                     expr.id,
                     format!(
-                        "`v.[m]` reads the member `{}`, which `{shown}` does not have: `v` is                          a struct or a tuple with the members the loop iterates",
+                        "`v.[m]` reads the member `{}`, which `{shown}` does not have: `v` is \
+                         a struct or a tuple with the members the loop iterates",
                         self.name
                     ),
                 );
