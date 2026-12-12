@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 32;
+pub const FORMAT: u32 = 33;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1125,6 +1125,96 @@ main :: func () -> i32 {
         assert!(has("xof.<bool>", &["0"]), "{names:#?}");
         assert!(has("width.<[3]u8>", &["3", "1000"]), "{names:#?}");
         assert!(has("width.<bool>", &["0"]), "{names:#?}");
+    }
+
+    /// A library generic's call found per copy binds a named argument, fills
+    /// a left-out parameter with the default the library's method travelled
+    /// with, and instantiates a method generic beyond its receiver, here.
+    #[test]
+    fn a_library_per_copy_call_takes_named_default_and_generic_args_here() {
+        let lib = library(
+            "nd",
+            r#"@public(all) V :: struct { k: i64 }
+impl V {
+    @public scale :: func (self: *Self, by: i64, plus: i64 := 70) -> i64 {
+        return self.k * by + plus
+    }
+    @public pick :: func <U> (self: *Self, u: U) -> U { return u }
+}
+
+{ type_info } :: import <core/reflect>
+
+@public sum :: func <T> (v: T) -> i64 {
+    let mut t: i64 := 0
+    comptime for m in type_info.<T>().members {
+        t = t + v.[m].scale(by: 2) + v.[m].pick.<i64>(5)
+    }
+    return t
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"n :: import <nd>
+
+P :: struct { a: n.V, b: n.V }
+
+main :: func () -> i32 {
+    return cast.<i32>(n.sum(P { a: n.V { k: 1 }, b: n.V { k: 2 } }))
+}
+"#,
+            &[core(), &lib],
+        );
+        clean(&session, file);
+        struct Calls<'a>(&'a crate::sema::def::DefTable, &'a mut Vec<String>);
+        impl crate::ir::Visitor for Calls<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Call { callee, args, .. } = &e.kind
+                    && let crate::ir::ExprKind::Global(d) = &callee.kind
+                {
+                    let name = self.0.get(*d).name.to_string();
+                    if name != "add" {
+                        let lits: Vec<String> = args
+                            .iter()
+                            .filter_map(|a| {
+                                // A default is lowered where it was written:
+                                // `70` converted to the parameter's `i64`.
+                                let a = match &a.kind {
+                                    crate::ir::ExprKind::Intrinsic { args, .. }
+                                        if args.len() == 1 =>
+                                    {
+                                        &args[0]
+                                    }
+                                    _ => a,
+                                };
+                                match &a.kind {
+                                    crate::ir::ExprKind::Lit(crate::parser::ast::Lit::Int(n)) => {
+                                        Some(n.to_string())
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                        self.1.push(format!("{name}({})", lits.join(", ")));
+                    }
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("sum") {
+                crate::ir::Visitor::visit_function(&mut Calls(&session.defs, &mut seen), f);
+            }
+        }
+        assert_eq!(
+            seen,
+            ["scale(2, 70)", "pick(5)", "scale(2, 70)", "pick(5)"],
+            "{seen:#?}"
+        );
     }
 
     /// `<trait Tr>` parameters on a library's functions, structs, enums and

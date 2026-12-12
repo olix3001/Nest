@@ -2278,7 +2278,7 @@ impl Inferer<'_> {
                 }
                 self.field_ty(recv, name.as_str())
             }
-            MemberStep::Method(name) => {
+            MemberStep::Method(name, _) => {
                 let (_, ret) = self.generic_method_sig(at, recv, name)?;
                 Some(ret)
             }
@@ -3181,7 +3181,8 @@ impl Inferer<'_> {
     /// it calls — an inherent one, or a trait's — is looked up in each copy on
     /// the member's concrete type, and what it returns is an opaque step from
     /// the member until then. The arguments are typed on their own; each copy
-    /// checks them against the method it found.
+    /// binds them (by position or name, defaults filling the rest) to the
+    /// method it found and checks them, with any generic arguments written.
     fn member_call(
         &mut self,
         callee: NodeId,
@@ -3193,37 +3194,65 @@ impl Inferer<'_> {
         if self.call_wants_generic_lookup(recv, name, args, targs) {
             return None;
         }
-        let ty = self.member_step(recv, super::ty::MemberStep::Method(name.clone()))?;
-        if !targs.is_empty() {
-            self.report(
-                callee,
-                format!(
-                    "`{name}` is looked up on each copy's member, so it cannot take generic \
-                     arguments here"
-                ),
-            );
+        self.member_step(
+            recv,
+            super::ty::MemberStep::Method(name.clone(), Vec::new()),
+        )?;
+        // The method's own generic arguments, as written: each copy checks
+        // them against the method it finds.
+        let mut explicit = Vec::new();
+        for &a in targs {
+            match self.ast.node(a).kind {
+                NodeKind::AssocBinding { .. } => self.record_generic_arg(a),
+                NodeKind::TypeHole => {
+                    self.report(
+                        a,
+                        format!(
+                            "`{name}` is looked up on each copy's member, so its generic                              arguments are written out or all left out"
+                        ),
+                    );
+                    explicit.push(Ty::Error);
+                }
+                _ => explicit.push(self.ty_from_node(a)),
+            }
         }
-        self.reject_named_args(args, "a method on a member is looked up in each copy");
+        let ty = self.member_step(
+            recv,
+            super::ty::MemberStep::Method(name.clone(), explicit.clone()),
+        )?;
+        let mut names = Vec::with_capacity(args.len());
         for (index, &a) in args.iter().enumerate() {
             let aty = self.infer_expr(a);
+            let arg_name = self.arg_name(a);
             // An untyped number stays one until each copy knows the
             // parameter it is passed to: it is typed as that parameter, the
             // way a literal meeting a `v.[m]` in an operator is typed as it.
-            if matches!(
-                self.cx.var_kind(&aty),
-                Some(TyVarKind::Int | TyVarKind::Float)
-            ) && let Some(param) = self.member_step(
-                recv,
-                super::ty::MemberStep::Param {
-                    method: name.clone(),
-                    index,
-                },
-            ) {
+            // (One passed by name is typed as its parameter by the copy.)
+            if arg_name.is_none()
+                && matches!(
+                    self.cx.var_kind(&aty),
+                    Some(TyVarKind::Int | TyVarKind::Float)
+                )
+                && let Some(param) = self.member_step(
+                    recv,
+                    super::ty::MemberStep::Param {
+                        method: name.clone(),
+                        index,
+                    },
+                )
+            {
                 let _ = self.cx.unify(&aty, &param);
             }
+            names.push(arg_name);
         }
-        self.ast
-            .set_meta(callee, crate::ir::MemberCall { name: name.clone() });
+        self.ast.set_meta(
+            callee,
+            crate::ir::MemberCall {
+                name: name.clone(),
+                names,
+                targs: explicit,
+            },
+        );
         Some(ty)
     }
 
@@ -3231,9 +3260,9 @@ impl Inferer<'_> {
     /// parameter (a `Vec.<T>`, not an opaque `T` or `v.[m]`) inside a type
     /// dependent `comptime` body is resolved generically, as outside one,
     /// rather than in each copy: when the method is found generically and the
-    /// call needs what a per-copy lookup cannot do yet — a method generic
-    /// beyond its receiver, generic arguments, an argument passed by name, or
-    /// a defaulted parameter left out. A method only some instantiations have
+    /// call is better typed once — a method generic beyond its receiver,
+    /// generic arguments, an argument passed by name, or a defaulted
+    /// parameter left out. A method only some instantiations have
     /// (`impl W.<bool> { flag }`) is not found generically, and stays per
     /// copy.
     fn call_wants_generic_lookup(
@@ -3830,6 +3859,8 @@ impl Inferer<'_> {
                         *origin,
                         crate::ir::MemberCall {
                             name: method.clone(),
+                            names: Vec::new(),
+                            targs: Vec::new(),
                         },
                     );
                     return Some(Outcome::Solved);

@@ -5292,3 +5292,78 @@ fn indexing_values_known_per_copy() {
         285,
     );
 }
+
+/// Calls found only per copy pass arguments by name, leave defaulted ones
+/// out, and call methods generic beyond their receiver: inherent and trait
+/// methods on `v.[m]` and on a `v: T`, generic arguments written or told from
+/// the arguments.
+#[test]
+fn per_copy_calls_take_named_default_and_generic_args() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // Per member of `k`: scale(by: 2) = 2k + 1, scale(3, plus: 0) = 3k,
+    // pick.<i64>(4) = 4, conv.<i32>() = k + 4, has(7) = k + 8,
+    // twice(true) = 2k + 1, twice.<u16>(1) = 2k + 2: 11k + 20, so 31 + 130.
+    // g(A { k: 3 }): scale(plus: 10, by: 1) = 13, conv.<u8>() = 4. 161 + 17.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         Tr :: trait { twice :: func <U> (self: *Self, u: U) -> i64 }
+         A :: struct { k: i64 }
+         impl A {
+          scale :: func (self: *Self, by: i64, plus: i64 := 1) -> i64 { return self.k * by + plus }
+          pick :: func <U> (self: *Self, u: U) -> U { return u }
+          conv :: func <U> (self: *Self) -> i64 { return self.k + cast.<i64>(size_of.<U>()) }
+          has :: func <U> (self: *Self, u: U) -> i64 { return self.k + cast.<i64>(size_of.<U>()) }
+         }
+         impl Tr for A {
+          twice :: func <U> (self: *Self, u: U) -> i64 {
+            return self.k * 2 + cast.<i64>(size_of.<U>())
+          }
+         }
+         S :: struct { a: A, b: A }
+         f :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            t = t + v.[m].scale(by: 2) + v.[m].scale(3, plus: 0) + v.[m].pick.<i64>(4)
+            t = t + v.[m].conv.<i32>() + v.[m].has(7) + v.[m].twice(true) + v.[m].twice.<u16>(1)
+          }
+          return t
+         }
+         g :: func <T> (v: T) -> i64 {
+          comptime if type_info.<T>().size == 8 {
+            return v.scale(plus: 10, by: 1) + v.conv.<u8>()
+          } else { return 0 }
+         }
+         main :: func () -> i32 {
+          return cast.<i32>(f(S { a: A { k: 1 }, b: A { k: 10 } }) + g(A { k: 3 }))
+         }
+",
+        178,
+    );
+}
+
+/// Named and defaulted arguments on calls through a `<trait Tr>` parameter's
+/// bound and through a `*dyn Tr` of it.
+#[test]
+fn trait_generic_calls_take_named_and_default_args() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // show(by: 2) = 4 * 2 + 1, show(3) = 4 * 3 + 1: 22, twice: 44.
+    links_and_runs(
+        "Show :: trait { show :: func (self: *Self, by: i32, plus: i32 := 1) -> i32 }
+         impl Show for i32 {
+          show :: func (self: *Self, by: i32, plus: i32 := 1) -> i32 { return self.* * by + plus }
+         }
+         call :: func <trait Tr, T: Tr> (x: *T) -> i32 { return x.show(by: 2) + x.show(3) }
+         viad :: func <trait Tr> (d: *dyn Tr) -> i32 { return d.show(by: 2) + d.show(3) }
+         main :: func () -> i32 {
+          let four: i32 := 4
+          return call.<Show, i32>(&four) + viad.<Show>(&four)
+         }
+",
+        44,
+    );
+}

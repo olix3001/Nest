@@ -1008,9 +1008,14 @@ there:
   distinct from, with `Self` in their parameters and result being the
   `distinct` type (§2.4). The receiver is borrowed or dereferenced to what the method's
   `self` takes, and each argument must have its parameter's type or widen to it
-  (§3.1); an untyped number literal takes the parameter's type. The result has
-  an opaque type of its own. The method may not be generic beyond its receiver,
-  and the call may not give generic or named arguments;
+  (§3.1); an untyped number literal takes the parameter's type. Arguments
+  passed by name bind to the found method's parameters of those names, and a
+  defaulted parameter left out takes its default (§5.2). A method generic
+  beyond its receiver takes the generic arguments the call gives
+  (`v.name.<i32>(…)`), which must be one per generic parameter of the method,
+  or else has them inferred from the arguments' types; a method whose result
+  type depends on them must be given them. The result has an opaque type of
+  its own;
 - an associated type of the type's impl of a trait (other than an operator's
   `Output`) is an opaque type of its own, and the type must implement the
   trait;

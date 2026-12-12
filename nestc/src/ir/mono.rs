@@ -731,6 +731,7 @@ impl Mono<'_> {
                     continue;
                 }
                 let concrete = subst_ty(&subst, &base);
+                let path = subst_path(&subst, &path);
                 let reached = walk_steps(linked, &layouts, &*self, concrete.clone(), &path)
                     .unwrap_or(Ty::Error);
                 subst.members.push((None, concrete, path, reached));
@@ -2315,6 +2316,19 @@ pub(crate) fn trait_of_arg(ty: &Ty) -> Option<DefId> {
     }
 }
 
+/// `path` with the generic arguments its method calls wrote substituted.
+fn subst_path(subst: &Subst, path: &[MemberStep]) -> Vec<MemberStep> {
+    path.iter()
+        .map(|step| match step {
+            MemberStep::Method(name, targs) if !targs.is_empty() => MemberStep::Method(
+                name.clone(),
+                targs.iter().map(|t| subst_ty(subst, t)).collect(),
+            ),
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
 ///
 /// A parameter this substitution says nothing about is left alone rather than
@@ -2354,6 +2368,7 @@ pub(crate) fn subst_ty(subst: &Subst, ty: &Ty) -> Ty {
         Ty::Spread(inner) => Ty::Spread(Box::new(subst_ty(subst, inner))),
         Ty::Deferred { base, member, path } => {
             let substituted = subst_ty(subst, base);
+            let path = &subst_path(subst, path);
             // A value of a generic parameter's type is that type, once this
             // substitution says what it is.
             if member.is_none() && path.is_empty() && substituted != **base {
@@ -2537,6 +2552,11 @@ trait PerCopy {
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty>;
     /// `usize`, which a built-in sequence is indexed by.
     fn usize_ty(&self) -> Option<Ty>;
+    /// The `#lang` type `name` (`isize`, which an untyped integer defaults to).
+    fn lang_ty(&self, name: &str) -> Option<Ty>;
+    /// The value parameters of the function `def` (`self` left out): their
+    /// names and defaults, which a call binds its arguments by.
+    fn value_params(&self, def: DefId) -> Option<Vec<crate::sema::decl::Param>>;
 }
 
 /// A method a copy found on its member's concrete type (see [`PerCopy`]).
@@ -2556,6 +2576,11 @@ struct FoundMethod {
     /// The representation it was found on, for a method a `distinct` type
     /// inherits (§2.4): the receiver is reinterpreted as that first.
     repr: Option<Ty>,
+    /// Its own generic parameters (beyond its impl's), as `sig` names them.
+    own: Vec<DefId>,
+    /// The function whose parameters' names and defaults a call binds its
+    /// arguments by: the impl's method for a trait's.
+    params_of: DefId,
 }
 
 impl PerCopy for Mono<'_> {
@@ -2587,7 +2612,9 @@ impl PerCopy for Mono<'_> {
                 })
                 .ok_or_else(|| format!("`{shown}` has no method `{name}`"))?;
             if self.own_count(linked, decl) > 0 {
-                return Err(generic_msg(&shown, name));
+                return Err(format!(
+                    "`{shown}.{name}` is generic over more than its receiver, so it cannot                      be called on a trait object"
+                ));
             }
             let mut subst = Subst::default();
             subst.tys.insert(t, ty.clone());
@@ -2598,9 +2625,10 @@ impl PerCopy for Mono<'_> {
                 sig: subst_ty(&subst, &declared),
                 intrinsic: None,
                 repr: None,
+                own: Vec::new(),
+                params_of: decl,
             });
         }
-        let generic = || generic_msg(&shown, name);
         for (i, imp) in self.impls.impls.iter().enumerate() {
             if imp.trait_def.is_some() {
                 continue;
@@ -2617,9 +2645,8 @@ impl PerCopy for Mono<'_> {
             {
                 continue;
             }
-            if self.own_count(linked, m) > 0 {
-                return Err(generic());
-            }
+            let generics = self.generics_of(linked, m);
+            let own = generics[..self.own_count(linked, m).min(generics.len())].to_vec();
             let intrinsic = self.defs.get(m).intrinsic_tag();
             // An intrinsic has no body, so no function to read the type off:
             // its declaration has it.
@@ -2644,6 +2671,8 @@ impl PerCopy for Mono<'_> {
                 sig: subst_ty(&bindings, &declared),
                 intrinsic,
                 repr: None,
+                own,
+                params_of: m,
             });
         }
         let mut found: Vec<(DefId, DefId)> = Vec::new();
@@ -2724,14 +2753,15 @@ impl PerCopy for Mono<'_> {
         let Some((target, targs)) = self.select(linked, t, decl, &ty, &[], &[]) else {
             return Err(format!("`{shown}` has no method `{name}`"));
         };
-        if self.own_count(linked, target) > 0 {
-            return Err(generic());
-        }
         let Some(declared) = linked.get(target).and_then(|f| self.meta.ty(f.id)) else {
             return Err(format!("`{shown}` has no method `{name}`"));
         };
+        // `select` was given no arguments of the method's own, so what it
+        // returned is the impl's half alone (see [`Generics::own`]).
+        let generics = self.generics_of(linked, target);
+        let own = self.own_count(linked, target).min(generics.len());
         let mut subst = Subst::default();
-        for (p, a) in self.generics_of(linked, target).iter().zip(&targs) {
+        for (p, a) in generics[own..].iter().zip(&targs) {
             match a {
                 GenericArg::Ty(x) => {
                     subst.tys.insert(*p, x.clone());
@@ -2755,6 +2785,8 @@ impl PerCopy for Mono<'_> {
             sig: subst_ty(&subst, &declared),
             intrinsic: None,
             repr: None,
+            own: generics[..own].to_vec(),
+            params_of: target,
         })
     }
 
@@ -2768,14 +2800,45 @@ impl PerCopy for Mono<'_> {
             args: Vec::new(),
         })
     }
+
+    fn lang_ty(&self, name: &str) -> Option<Ty> {
+        self.lang.get(name).map(|&def| Ty::Nominal {
+            def,
+            args: Vec::new(),
+        })
+    }
+
+    fn value_params(&self, def: DefId) -> Option<Vec<crate::sema::decl::Param>> {
+        match self.decls.get(&def)? {
+            crate::sema::decl::Decl::Func(f) => Some(f.params.clone()),
+            _ => None,
+        }
+    }
 }
 
-/// Why a method found per copy cannot be called there: it has generic
-/// parameters of its own.
-fn generic_msg(shown: &str, name: &Symbol) -> String {
-    format!(
-        "`{shown}.{name}` is generic over more than its receiver, which a method          on a member cannot be yet"
-    )
+/// `ty` with a method's own generic parameters `own` replaced by the
+/// arguments `targs` a call wrote for them, when it wrote one for each.
+fn subst_own(own: &[DefId], targs: &[Ty], ty: &Ty) -> Ty {
+    if own.is_empty() || own.len() != targs.len() {
+        return ty.clone();
+    }
+    let mut subst = Subst::default();
+    for (p, a) in own.iter().zip(targs) {
+        subst.tys.insert(*p, a.clone());
+    }
+    subst_ty(&subst, ty)
+}
+
+/// Whether `ty` names any of the generic parameters `params`.
+fn mentions_any(ty: &Ty, params: &[DefId]) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let mut subst = Subst::default();
+    for p in params {
+        subst.tys.insert(*p, Ty::Error);
+    }
+    !ty.mentions_error() && subst_ty(&subst, ty).mentions_error()
 }
 
 /// `ty` with every pointer it is behind taken off: what a field access or a
@@ -3104,9 +3167,9 @@ impl VisitorMut for Fixer<'_, '_, '_> {
         let meta = self.decider.meta;
         if meta.has::<MemberField>(expr.id) {
             self.field(expr);
-        } else if let Some(MemberCall { name }) = meta.get::<MemberCall>(expr.id) {
-            if !self.builtin_index(expr, &name) {
-                self.call(expr, &name);
+        } else if let Some(call) = meta.get::<MemberCall>(expr.id) {
+            if !self.builtin_index(expr, &call.name) {
+                self.call(expr, &call);
             }
         }
     }
@@ -3242,8 +3305,12 @@ impl Fixer<'_, '_, '_> {
     /// `recv.name(args)` on the concrete type `recv` has in this copy: the
     /// method found the way a call on that type finds it, the receiver
     /// borrowed or dereferenced to what its `self` takes, and each argument
-    /// checked against its parameter.
-    fn call(&mut self, expr: &mut Expr, name: &Symbol) {
+    /// checked against its parameter. Arguments passed by name are bound to
+    /// the parameters they name, a left-out defaulted one is filled with its
+    /// default, and a method generic beyond its receiver is instantiated at
+    /// the generic arguments the call wrote or its arguments' types.
+    fn call(&mut self, expr: &mut Expr, call: &MemberCall) {
+        let name = &call.name;
         let ExprKind::Call {
             callee,
             args,
@@ -3275,7 +3342,17 @@ impl Fixer<'_, '_, '_> {
                 return;
             }
         };
-        let Ty::Func { params, .. } = &found.sig else {
+        let shown = format!("{}.{name}", strip_ptrs(&recv_ty).display(self.decider.defs));
+        if !self.bind_args(expr.id, args, &call.names, &found, &shown) {
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        let Some((sig, own_args)) = self.instantiate(expr.id, args, &call.targs, &found, &shown)
+        else {
+            expr.kind = ExprKind::Error;
+            return;
+        };
+        let Ty::Func { params, .. } = &sig else {
             expr.kind = ExprKind::Error;
             return;
         };
@@ -3339,16 +3416,28 @@ impl Fixer<'_, '_, '_> {
             let got = self.ty(arg.id);
             // An untyped number inference typed as the parameter is a checked
             // conversion already (see `Mono::check_literal`), of that type.
-            if same_or_weaker(&got, want) || got.mentions_error() {
+            if same_or_weaker(&got, want) {
                 continue;
             }
-            let literal = match &arg.kind {
-                ExprKind::Lit(Lit::Int(_)) => want.int_parts().is_some(),
-                ExprKind::Lit(Lit::Float(_)) => matches!(want, Ty::Float(_)),
+            // An untyped number passed by name, or to a parameter of a type
+            // the method is generic over, had no parameter to take the type
+            // of until now: it takes it here.
+            let literal = match untyped_literal(self.decider.meta, arg).map(|l| &l.kind) {
+                Some(ExprKind::Lit(Lit::Int(_))) => want.int_parts().is_some(),
+                Some(ExprKind::Lit(Lit::Float(_))) => matches!(want, Ty::Float(_)),
                 _ => false,
             };
             if literal {
+                if !matches!(arg.kind, ExprKind::Lit(_))
+                    && let ExprKind::Intrinsic { args: inner, .. } = &mut arg.kind
+                    && let Some(lit) = inner.pop()
+                {
+                    *arg = lit;
+                }
                 self.decider.meta.set_ty(arg.id, want.clone());
+                continue;
+            }
+            if got.mentions_error() {
                 continue;
             }
             let widens = matches!((got.int_parts(), want.int_parts()),
@@ -3397,7 +3486,8 @@ impl Fixer<'_, '_, '_> {
             };
             return;
         }
-        self.decider.meta.set_ty(callee.id, found.sig.clone());
+        self.decider.meta.set_ty(callee.id, sig.clone());
+        let own_args: Vec<GenericArg> = own_args.into_iter().map(GenericArg::Ty).collect();
         match found.trait_def {
             // A call through a trait object: its vtable's slot.
             Some(trait_def)
@@ -3418,15 +3508,248 @@ impl Fixer<'_, '_, '_> {
                     self_ty: found.repr.clone().unwrap_or_else(|| strip_ptrs(&recv_ty)),
                     trait_args: Vec::new(),
                 };
+                // The method's own arguments, which selecting the impl's
+                // method takes from the call (see `Mono::select`).
+                if !own_args.is_empty() {
+                    self.decider.meta.set(expr.id, Instantiation(own_args));
+                }
             }
             None => {
                 callee.kind = ExprKind::Global(found.target);
                 *dispatch = Dispatch::Static;
-                if !found.args.is_empty() {
-                    self.decider.meta.set(expr.id, Instantiation(found.args));
+                // Its own arguments first, then its impl's (see [`Generics`]).
+                let mut targs = own_args;
+                targs.extend(found.args);
+                if !targs.is_empty() {
+                    self.decider.meta.set(expr.id, Instantiation(targs));
                 }
             }
         }
+    }
+
+    /// Put the arguments after the receiver in `args` in the order of the
+    /// found method's parameters: positional ones first, each one passed by
+    /// name (`names`) where its parameter is, and each defaulted parameter
+    /// left out filled with its default. Whether that worked; what did not is
+    /// reported.
+    fn bind_args(
+        &mut self,
+        at: IrId,
+        args: &mut Vec<Expr>,
+        names: &[Option<Symbol>],
+        found: &FoundMethod,
+        shown: &str,
+    ) -> bool {
+        let Ty::Func { params, .. } = &found.sig else {
+            return false;
+        };
+        let wanted = params.len().saturating_sub(1);
+        let written = args.len().saturating_sub(1);
+        if names.iter().all(Option::is_none) && written >= wanted {
+            return true;
+        }
+        let Some(declared) = self
+            .decider
+            .lookup
+            .value_params(found.params_of)
+            .filter(|p| p.len() == wanted)
+        else {
+            let message = format!(
+                "`{shown}` takes {wanted} argument(s) here, and this call passes {written}"
+            );
+            self.decider.copy_error(at, message);
+            return false;
+        };
+        let given: Vec<Expr> = args.drain(1..).collect();
+        let mut slots: Vec<Option<Expr>> = (0..wanted).map(|_| None).collect();
+        let mut ok = true;
+        let mut next = 0;
+        let names = names.iter().chain(std::iter::repeat(&None));
+        for (arg, arg_name) in given.into_iter().zip(names) {
+            let slot = match arg_name {
+                None => {
+                    next += 1;
+                    if next > wanted {
+                        let message = format!(
+                            "`{shown}` takes {wanted} argument(s) here, and this call passes \
+                             {written}"
+                        );
+                        self.decider.copy_error(at, message);
+                        return false;
+                    }
+                    next - 1
+                }
+                Some(n) => match declared.iter().position(|p| &p.name == n) {
+                    Some(i) => i,
+                    None => {
+                        let message = format!("`{shown}` has no parameter `{n}` in this copy");
+                        self.decider.copy_error(arg.id, message);
+                        ok = false;
+                        continue;
+                    }
+                },
+            };
+            if slots[slot].is_some() {
+                let message = format!(
+                    "argument `{}` of `{shown}` is passed twice in this copy",
+                    declared[slot].name
+                );
+                self.decider.copy_error(arg.id, message);
+                ok = false;
+                continue;
+            }
+            slots[slot] = Some(arg);
+        }
+        for (slot, param) in slots.iter_mut().zip(&declared) {
+            if slot.is_some() {
+                continue;
+            }
+            let default = match param.lowered {
+                Some(crate::sema::decl::ParamDefault::Value(id)) => self
+                    .decider
+                    .meta
+                    .get::<super::DefaultValue>(id)
+                    .map(|super::DefaultValue(e)| e),
+                _ => None,
+            };
+            match default {
+                Some(e) => *slot = Some(e),
+                None => {
+                    let message = match param.lowered {
+                        Some(crate::sema::decl::ParamDefault::CallerLocation) => format!(
+                            "`{shown}` defaults `{}` to `#caller_location`, which a call \
+                             found per copy cannot fill in yet: pass it",
+                            param.name
+                        ),
+                        _ => format!(
+                            "`{shown}` takes `{}`, which this call leaves out in this copy",
+                            param.name
+                        ),
+                    };
+                    self.decider.copy_error(at, message);
+                    ok = false;
+                }
+            }
+        }
+        args.extend(slots.into_iter().flatten());
+        ok
+    }
+
+    /// The found method's signature at its own generic arguments, and those
+    /// arguments: the ones the call wrote (`targs`), or, when it wrote none,
+    /// the types its arguments give them. `None` when they cannot be told;
+    /// that is reported.
+    fn instantiate(
+        &mut self,
+        at: IrId,
+        args: &[Expr],
+        targs: &[Ty],
+        found: &FoundMethod,
+        shown: &str,
+    ) -> Option<(Ty, Vec<Ty>)> {
+        if found.own.is_empty() && targs.is_empty() {
+            return Some((found.sig.clone(), Vec::new()));
+        }
+        let defs = self.decider.defs;
+        let method = defs.get(found.target).name.clone();
+        if found.own.len() != targs.len() && !targs.is_empty() {
+            let message = format!(
+                "`{shown}` takes {} generic argument(s) in this copy, and this call passes {}",
+                found.own.len(),
+                targs.len()
+            );
+            self.decider.copy_error(at, message);
+            return None;
+        }
+        if let Some(&p) = found
+            .own
+            .iter()
+            .find(|&&p| defs.get(p).kind == DefKind::ConstParam)
+        {
+            let message = format!(
+                "`{shown}` takes the `const` generic argument `{}`, which a call found per copy \
+                 cannot pass yet",
+                defs.get(p).name
+            );
+            self.decider.copy_error(at, message);
+            return None;
+        }
+        let Ty::Func { params, ret, .. } = &found.sig else {
+            return None;
+        };
+        if !targs.is_empty() {
+            let own_args = targs.to_vec();
+            return Some((subst_own(&found.own, &own_args, &found.sig), own_args));
+        }
+        if mentions_any(ret, &found.own) {
+            let message = format!(
+                "what `{shown}` returns depends on its generic arguments, so this call has to \
+                 write them (`.{method}.<...>()`)"
+            );
+            self.decider.copy_error(at, message);
+            return None;
+        }
+        // Each argument's type, matched against its parameter's.
+        let mut bindings = Subst::default();
+        for (arg, want) in args.iter().zip(params).skip(1) {
+            let mut got = self.ty(arg.id);
+            // An untyped number passed where a parameter of the method's own
+            // is wanted is the type such a literal defaults to.
+            let own_param = matches!(want, Ty::Nominal { def, args }
+                if args.is_empty() && found.own.contains(def));
+            if got.mentions_error() && own_param {
+                let default = match untyped_literal(self.decider.meta, arg).map(|l| &l.kind) {
+                    Some(ExprKind::Lit(Lit::Int(_))) => self.decider.lookup.lang_ty("isize"),
+                    Some(ExprKind::Lit(Lit::Float(_))) => Some(Ty::Float(FloatWidth::F64)),
+                    _ => None,
+                };
+                if let Some(t) = default {
+                    got = t;
+                }
+            }
+            if got.mentions_error() {
+                continue;
+            }
+            let _ = match_ty(&found.own, want, &got, &mut bindings);
+        }
+        let mut own_args = Vec::with_capacity(found.own.len());
+        for p in &found.own {
+            match bindings.tys.get(p) {
+                Some(t) => own_args.push(t.clone()),
+                None => {
+                    let message = format!(
+                        "the generic argument `{}` of `{shown}` cannot be told from this \
+                         call's arguments in this copy: write it (`.{method}.<...>()`)",
+                        defs.get(*p).name
+                    );
+                    self.decider.copy_error(at, message);
+                    return None;
+                }
+            }
+        }
+        Some((subst_own(&found.own, &own_args, &found.sig), own_args))
+    }
+}
+
+/// The number literal `arg` is, as written: itself, or the literal inside the
+/// conversion inference put on one it defaulted.
+fn untyped_literal<'e>(meta: &Meta, arg: &'e Expr) -> Option<&'e Expr> {
+    match &arg.kind {
+        ExprKind::Lit(Lit::Int(_) | Lit::Float(_)) => Some(arg),
+        ExprKind::Intrinsic { name, args }
+            if name.as_str() == "cast" && meta.has::<ImplicitCast>(arg.id) =>
+        {
+            match args.as_slice() {
+                [
+                    lit @ Expr {
+                        kind: ExprKind::Lit(Lit::Int(_) | Lit::Float(_)),
+                        ..
+                    },
+                ] => Some(lit),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3721,7 +4044,8 @@ impl Cloner<'_> {
         if self.meta.has::<MemberField>(old) {
             self.meta.set(new, MemberField);
         }
-        if let Some(c) = self.meta.get::<MemberCall>(old) {
+        if let Some(mut c) = self.meta.get::<MemberCall>(old) {
+            c.targs = c.targs.iter().map(|t| subst_ty(self.subst, t)).collect();
             self.meta.set(new, c);
         }
         // The value of an outer loop's variable a copy carries on its read
@@ -4430,9 +4754,19 @@ fn walk_steps(
             MemberStep::Field(field) => {
                 member_of(linked, layouts, &strip_ptrs(&ty), field.as_str())?.2
             }
-            MemberStep::Method(method) => match lookup.method(linked, &ty, method) {
+            // What a method generic beyond its receiver returns is known from
+            // the generic arguments the call wrote; one it infers from the
+            // arguments must not return a type that depends on them (see
+            // `Fixer::call`).
+            MemberStep::Method(method, targs) => match lookup.method(linked, &ty, method) {
                 Ok(found) => match found.sig {
-                    Ty::Func { ret, .. } => *ret,
+                    Ty::Func { ret, .. } => {
+                        let ret = subst_own(&found.own, targs, &ret);
+                        if mentions_any(&ret, &found.own) {
+                            return None;
+                        }
+                        ret
+                    }
                     _ => return None,
                 },
                 Err(_) => return None,
@@ -4446,9 +4780,18 @@ fn walk_steps(
                 lookup.usize_ty()?
             }
             // The receiver is the signature's first parameter.
+            // A parameter of a type the method is generic over is known only
+            // once the call is (see `Fixer::call`).
             MemberStep::Param { method, index } => {
-                match lookup.method(linked, &ty, method).ok()?.sig {
-                    Ty::Func { params, .. } => params.get(index + 1)?.clone(),
+                let found = lookup.method(linked, &ty, method).ok()?;
+                match found.sig {
+                    Ty::Func { params, .. } => {
+                        let param = params.get(index + 1)?.clone();
+                        if mentions_any(&param, &found.own) {
+                            return None;
+                        }
+                        param
+                    }
                     _ => return None,
                 }
             }

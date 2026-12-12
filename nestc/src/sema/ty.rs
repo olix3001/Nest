@@ -337,8 +337,9 @@ impl Const {
 pub enum MemberStep {
     /// The field `name` (or tuple position) of the value.
     Field(Symbol),
-    /// What the value's method `name` returns.
-    Method(Symbol),
+    /// What the value's method `name` returns, called with the generic
+    /// arguments the call wrote (none when it wrote none).
+    Method(Symbol, Vec<Ty>),
     /// The type of argument `index` (the receiver not counted) of the value's
     /// method `method`: what an untyped literal passed to it becomes.
     Param { method: Symbol, index: usize },
@@ -736,7 +737,14 @@ impl Ty {
                         MemberStep::Field(name) | MemberStep::Assoc { name, .. } => {
                             out.push_str(&format!(".{name}"))
                         }
-                        MemberStep::Method(name) => out.push_str(&format!(".{name}()")),
+                        MemberStep::Method(name, targs) if targs.is_empty() => {
+                            out.push_str(&format!(".{name}()"))
+                        }
+                        MemberStep::Method(name, targs) => {
+                            let targs: Vec<String> =
+                                targs.iter().map(|t| t.display_with(defs, pinned)).collect();
+                            out.push_str(&format!(".{name}.<{}>()", targs.join(", ")))
+                        }
                         MemberStep::Param { method, index } => {
                             out.push_str(&format!(".{method}(#{index})"))
                         }

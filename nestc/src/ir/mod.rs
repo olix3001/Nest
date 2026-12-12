@@ -205,6 +205,13 @@ pub struct MemberField;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemberCall {
     pub name: Symbol,
+    /// The name each argument after the receiver was passed by, if any: each
+    /// copy binds them to the found method's parameters and fills in the
+    /// defaults of the ones left out.
+    pub names: Vec<Option<Symbol>>,
+    /// The method's own generic arguments, as written (`.m.<i32>(x)`); empty
+    /// when the call wrote none and each copy infers them from the arguments.
+    pub targs: Vec<Ty>,
 }
 
 /// Bounds inference recorded for a [`Ty::Deferred`] — the type of a value known

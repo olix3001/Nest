@@ -12505,3 +12505,40 @@ main :: func () -> i32 {
     assert!(errs[0].message.contains("is a `bool` in this copy, but it leaves the `comptime` form as a `i64`"), "{:#?}", errs);
     assert!(format!("{:?}", errs[0].notes).contains("read"), "{:#?}", errs);
 }
+
+/// A call found only per copy that names a parameter the method does not
+/// have, leaves out one without a default, writes the wrong number of generic
+/// arguments or needs them for its result is an error naming the
+/// instantiation.
+#[test]
+fn per_copy_call_arguments_are_checked_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+A :: struct { k: i64 }
+impl A {
+  scale :: func (self: *Self, by: i64, plus: i64 := 1) -> i64 { return self.k * by + plus }
+  pick :: func <U> (self: *Self, u: U) -> U { return u }
+  conv :: func <U> (self: *Self) -> i64 { return self.k }
+}
+S :: struct { a: A }
+h :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members {
+    t = t + v.[m].scale(bye: 2) + v.[m].conv.<i32, i32>() + v.[m].pick(4)
+  }
+  return t
+}
+main :: func () -> i32 {
+  return cast.<i32>(h(S { a: A { k: 1 } }))
+}
+";
+    let s = analyze1(src);
+    for want in [
+        "`A.scale` has no parameter `bye` in this copy",
+        "`A.scale` takes `by`, which this call leaves out in this copy",
+        "`A.conv` takes 1 generic argument(s) in this copy, and this call passes 2",
+        "what `A.pick` returns depends on its generic arguments",
+    ] {
+        assert!(diag_contains(&s, want), "{want}: {:#?}", s.diagnostics);
+    }
+    assert!(format!("{:#?}", s.diagnostics).contains("in `h.<S>`"), "{:#?}", s.diagnostics);
+}

@@ -409,5 +409,10 @@ function is used with, pointing at the line in the loop. A copy whose member is
 a `bool` cannot add `1` to it, a `str` member cannot be cast to a number, and a
 member without the trait a method or a generic needs is an error there. Use
 `comptime if` or `comptime match` on `m` to keep such lines out of the copies
-they do not fit. A method called on a member cannot take generic arguments
-or be generic itself.
+they do not fit.
+
+A method called on a member works like any method call: arguments can be
+passed by name, a parameter with a default can be left out, and a generic
+method can be given its generic arguments (`v.[m].convert.<i64>()`). When the
+call gives none, they are worked out from the arguments in each copy; a method
+whose result type depends on them must be given them.
