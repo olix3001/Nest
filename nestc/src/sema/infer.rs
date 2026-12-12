@@ -3251,6 +3251,7 @@ impl Inferer<'_> {
                 name: name.clone(),
                 names,
                 targs: explicit,
+                indexing: false,
             },
         );
         Some(ty)
@@ -3861,6 +3862,7 @@ impl Inferer<'_> {
                             name: method.clone(),
                             names: Vec::new(),
                             targs: Vec::new(),
+                            indexing: true,
                         },
                     );
                     return Some(Outcome::Solved);

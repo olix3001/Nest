@@ -5367,3 +5367,33 @@ fn trait_generic_calls_take_named_and_default_args() {
         44,
     );
 }
+
+/// `v.[m][i]` on a type with both an `Index` impl and an inherent method
+/// named `index` calls the impl's; `v.[m].index()` still calls the inherent
+/// method.
+#[test]
+fn per_copy_indexing_picks_the_index_impl() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // g[0] = base = 7, g.index() = 100: 107.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         { Index } :: import <core/ops>
+         G :: struct { base: i64 }
+         impl G { index :: func (self: *Self) -> i64 { return 100 } }
+         impl Index.<usize> for G {
+          Output :: i64
+          index :: func (self: *Self, i: usize) -> *i64 { return &self.base }
+         }
+         M :: struct { g: G }
+         f :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members { t = t + v.[m][0] + v.[m].index() }
+          return t
+         }
+         main :: func () -> i32 { return cast.<i32>(f(M { g: G { base: 7 } })) }
+",
+        107,
+    );
+}

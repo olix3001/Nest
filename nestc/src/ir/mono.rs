@@ -2548,12 +2548,30 @@ struct Decider<'a, 'b> {
 /// of a step from its member: a method of it, an associated type of it (see
 /// [`Ty::Deferred`]).
 trait PerCopy {
-    fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String>;
+    /// The method `name` a call on `recv` finds; with `only`, the method of
+    /// that trait's impl alone, as indexing finds `Index.index`.
+    fn method_of(
+        &self,
+        linked: &Linked,
+        recv: &Ty,
+        name: &Symbol,
+        only: Option<DefId>,
+    ) -> Result<FoundMethod, String>;
+    fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String> {
+        self.method_of(linked, recv, name, None)
+    }
     fn assoc(&self, linked: &Linked, base: &Ty, trait_def: DefId, name: &Symbol) -> Option<Ty>;
     /// `usize`, which a built-in sequence is indexed by.
     fn usize_ty(&self) -> Option<Ty>;
     /// The `#lang` type `name` (`isize`, which an untyped integer defaults to).
-    fn lang_ty(&self, name: &str) -> Option<Ty>;
+    fn lang_ty(&self, name: &str) -> Option<Ty> {
+        self.lang_def(name).map(|def| Ty::Nominal {
+            def,
+            args: Vec::new(),
+        })
+    }
+    /// The `#lang` item `name` (the trait `index`, the type `isize`).
+    fn lang_def(&self, name: &str) -> Option<DefId>;
     /// The value parameters of the function `def` (`self` left out): their
     /// names and defaults, which a call binds its arguments by.
     fn value_params(&self, def: DefId) -> Option<Vec<crate::sema::decl::Param>>;
@@ -2587,12 +2605,20 @@ impl PerCopy for Mono<'_> {
     /// `name` on a value of type `recv` (through any pointers), the way a
     /// method call finds it: an inherent method first, then the method of the
     /// one trait that declares it and that the type implements.
-    fn method(&self, linked: &Linked, recv: &Ty, name: &Symbol) -> Result<FoundMethod, String> {
+    fn method_of(
+        &self,
+        linked: &Linked,
+        recv: &Ty,
+        name: &Symbol,
+        only: Option<DefId>,
+    ) -> Result<FoundMethod, String> {
         let ty = strip_ptrs(recv);
         let shown = ty.display(self.defs);
         // A trait object (of a `<trait Tr>` parameter's trait, substituted):
         // the trait's own method, called through the vtable.
-        if let Ty::Dyn { def, .. } = &ty {
+        if let Ty::Dyn { def, .. } = &ty
+            && only.is_none()
+        {
             let t = self.defs.resolve_alias(*def);
             let decl = self
                 .defs
@@ -2630,7 +2656,7 @@ impl PerCopy for Mono<'_> {
             });
         }
         for (i, imp) in self.impls.impls.iter().enumerate() {
-            if imp.trait_def.is_some() {
+            if imp.trait_def.is_some() || only.is_some() {
                 continue;
             }
             let Some(&m) = imp.members.get(name) else {
@@ -2680,7 +2706,7 @@ impl PerCopy for Mono<'_> {
         for imp in &self.impls.impls {
             let Some(t) = imp.trait_def else { continue };
             let t = self.defs.resolve_alias(t);
-            if seen.contains(&t) {
+            if seen.contains(&t) || only.is_some_and(|o| o != t) {
                 continue;
             }
             seen.push(t);
@@ -2703,7 +2729,7 @@ impl PerCopy for Mono<'_> {
                 let repr = member_types(linked, self.meta, &ty)
                     .first()
                     .map(|(_, r)| r.clone());
-                if let (true, Some(repr)) = (distinct, repr) {
+                if let (true, Some(repr), None) = (distinct, repr, only) {
                     let mut found = self
                         .method(linked, &repr, name)
                         .map_err(|_| format!("`{shown}` has no method `{name}`"))?;
@@ -2801,11 +2827,8 @@ impl PerCopy for Mono<'_> {
         })
     }
 
-    fn lang_ty(&self, name: &str) -> Option<Ty> {
-        self.lang.get(name).map(|&def| Ty::Nominal {
-            def,
-            args: Vec::new(),
-        })
+    fn lang_def(&self, name: &str) -> Option<DefId> {
+        self.lang.get(name).copied()
     }
 
     fn value_params(&self, def: DefId) -> Option<Vec<crate::sema::decl::Param>> {
@@ -3330,10 +3353,16 @@ impl Fixer<'_, '_, '_> {
             expr.kind = ExprKind::Error;
             return;
         }
+        // Indexing calls its `Index` (`IndexMut`) impl's method, never an
+        // inherent method that happens to share its name.
+        let only = match call.indexing {
+            true => self.decider.lookup.lang_def(name.as_str()),
+            false => None,
+        };
         let found = match self
             .decider
             .lookup
-            .method(self.decider.linked, &recv_ty, name)
+            .method_of(self.decider.linked, &recv_ty, name, only)
         {
             Ok(found) => found,
             Err(why) => {
@@ -4783,7 +4812,16 @@ fn walk_steps(
             // A parameter of a type the method is generic over is known only
             // once the call is (see `Fixer::call`).
             MemberStep::Param { method, index } => {
-                let found = lookup.method(linked, &ty, method).ok()?;
+                // An index is the `Index` (`IndexMut`) impl's (see
+                // `Fixer::call`).
+                let only = match method.as_str() {
+                    "index" | "index_mut" => lookup.lang_def(method.as_str()),
+                    _ => None,
+                };
+                let found = lookup
+                    .method_of(linked, &ty, method, only)
+                    .or_else(|_| lookup.method(linked, &ty, method))
+                    .ok()?;
                 match found.sig {
                     Ty::Func { params, .. } => {
                         let param = params.get(index + 1)?.clone();

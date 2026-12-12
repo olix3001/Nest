@@ -212,6 +212,10 @@ pub struct MemberCall {
     /// The method's own generic arguments, as written (`.m.<i32>(x)`); empty
     /// when the call wrote none and each copy infers them from the arguments.
     pub targs: Vec<Ty>,
+    /// Whether it is `v[i]` (see `sema::lower::lower_member_index`): `name`
+    /// is then the method of the type's `Index` (`IndexMut`) impl, never an
+    /// inherent method of that name.
+    pub indexing: bool,
 }
 
 /// Bounds inference recorded for a [`Ty::Deferred`] — the type of a value known
