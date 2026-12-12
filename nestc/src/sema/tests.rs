@@ -12431,3 +12431,36 @@ main :: func () -> i32 { return f(E.V { a: 1, b: 2 }) + g.<P>(E.W(1)) }
     assert!(diag_contains(&s, "variant `.W` has no field `z`"), "{:#?}", s.diagnostics);
     assert!(diag_contains(&s, "variant `.V` has no field `q`"), "{:#?}", s.diagnostics);
 }
+
+/// A literal meeting `v.[m]` in an operator is checked against the member's
+/// type in each copy: a float literal can't be an integer member.
+#[test]
+fn literal_operands_of_members_are_checked_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+bump :: func <T> (v: T) -> T {
+  let mut out := v
+  comptime for m in type_info.<T>().members {
+    out.[m] = v.[m] + 1.5
+    let x := v.[m] * 2.5
+    if v.[m] < 3.5 { out.[m] = x }
+    if 4.5 == v.[m] { out.[m] = x }
+  }
+  return out
+}
+twice :: func <T> (v: T) -> T {
+  comptime if type_info.<T>().size == 4 { return v - 0.5 } else { return v }
+}
+I :: struct { a: i32 }
+F :: struct { a: f64 }
+main :: func () -> i32 {
+  let f := bump(F { a: 1.0 })
+  let i := bump(I { a: 1 })
+  let k := twice(7)
+  let g := twice(7.0)
+  return i.a + k
+}
+";
+    let s = analyze1(src);
+    assert!(diag_contains(&s, "a float literal cannot be a `i32` in this copy"), "{:#?}", s.diagnostics);
+    assert_eq!(s.diagnostics.iter().filter(|d| d.message.contains("float literal")).count(), 5, "{:#?}", s.diagnostics);
+}

@@ -5210,3 +5210,36 @@ fn reflection_kinds_compare_with_eq() {
         63,
     );
 }
+
+/// Literals meeting `v.[m]` take the member's type in each copy: an integer
+/// literal may be a float member, a float literal a float member.
+#[test]
+fn literal_operands_of_members_take_the_member_type() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // F { a: 1.0, b: 2.5 } -> a 1.0 + 1 + 1.5 = 3.5, b 5.0; 3.5 * 2 + 5.0 = 12.
+    // I { a: 3 } -> 3 + 1 = 4. 12 + 4 = 16.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         F :: struct { a: f64, b: f64 }
+         I :: struct { a: i32 }
+         addf :: func <T> (v: T) -> T {
+          let mut out := v
+          comptime for m in type_info.<T>().members { out.[m] = v.[m] + 1 + 1.5 }
+          return out
+         }
+         addi :: func <T> (v: T) -> T {
+          let mut out := v
+          comptime for m in type_info.<T>().members { out.[m] = v.[m] + 1 }
+          return out
+         }
+         main :: func () -> i32 {
+          let f := addf(F { a: 1.0, b: 2.5 })
+          let i := addi(I { a: 3 })
+          return cast.<i32>(f.a * 2.0 + f.b) + i.a
+         }
+",
+        16,
+    );
+}
