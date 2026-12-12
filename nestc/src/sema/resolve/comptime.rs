@@ -59,9 +59,12 @@
 //! once with that parameter opaque — like a `<const N>` — and lowered to a
 //! [`ComptimeLoop`](crate::ir::ComptimeLoop). Monomorphization evaluates the
 //! sequence per instantiation and makes one copy of the body per value, the
-//! parameter substituted by it. So the variable is a scalar, written as a
-//! literal in each copy. The members of a generic parameter are refused: each
-//! copy's `v.[m]` would need a member type that is not known here.
+//! parameter substituted by it — written as a literal where it is a scalar,
+//! and carried as its value otherwise (a member's description). Over the
+//! members of a generic parameter, `v.[m]` stays an index node marked
+//! [`MemberSelect`]: inference gives it an opaque type
+//! ([`Ty::MemberOf`](crate::sema::ty::Ty::MemberOf)) and each copy reads the
+//! concrete member (see `ir::mono`).
 
 use num_bigint::BigInt;
 
@@ -233,7 +236,7 @@ impl Resolver<'_> {
     /// `#const` function), a generic parameter, a member's layout — and reads
     /// no run-time value; otherwise the error to report, and where.
     fn classify(&self, node: NodeId, e: String) -> Result<(), (NodeId, String)> {
-        let needs_types = e == CALL || e == GENERIC || e.contains(LAYOUT);
+        let needs_types = e == CALL || e == GENERIC || e == GENERIC_MEMBERS || e.contains(LAYOUT);
         if !needs_types {
             return Err((node, e));
         }
@@ -645,6 +648,13 @@ impl Resolver<'_> {
                 );
                 return self.resolve_node(base);
             }
+            // The variable of a `comptime for` over the members of a generic
+            // parameter: which member it selects is known per copy, so the
+            // node stays, resolved, and is typed with the member opaque (see
+            // `Ty::MemberOf`).
+            Err(e) if e == GENERIC => {
+                return self.resolve_node(base);
+            }
             Err(e) => {
                 self.report(member, e);
                 return self.resolve_node(base);
@@ -1039,10 +1049,11 @@ const LAYOUT: &str = "known only once types are laid out";
 /// function to be instantiated (see [`Resolver::classify`]).
 const GENERIC: &str = "a generic parameter has no value until its function is instantiated";
 
-/// The members of a generic parameter, which a `comptime for` cannot iterate
-/// yet: each copy's `v.[m]` names a member of a type not known here.
-const GENERIC_MEMBERS: &str = "the members of a generic parameter are known only once its \
-     function is instantiated; a `comptime for` over them is not supported yet";
+/// The members of a generic parameter, known once its function is
+/// instantiated; a `comptime for` over them waits for that (see
+/// [`Resolver::classify`]).
+const GENERIC_MEMBERS: &str =
+    "the members of a generic parameter are known only once its function is instantiated";
 
 fn empty() -> NodeKind {
     NodeKind::Block {

@@ -1484,6 +1484,82 @@ fn comptime_loops_are_unrolled_per_instantiation() {
     );
 }
 
+/// A `comptime for` over the members of a generic parameter reads, in each
+/// copy, the member it names: `v.[m]` is that member for operators, casts,
+/// comparisons, trait methods, generics it is passed to and writes.
+#[test]
+fn comptime_member_loops_read_each_member() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // p after bump: a 1 * 2 + 1 = 3, v.x 2 + 2 = 4, b 3 + 1 = 4.
+    // sum_ints(p): 3 + 4 = 7; sum_ints(q): 10 + 20 = 30.
+    // eq: p == p, q != q2: 100. weights(p): 1 + 10 + 1 = 12, sizes 4 + 4 + 1:
+    // 9 * 2 = 18. plus.<V>: 5 + 6 = 11. Total 178.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         { Add } :: import <core/ops>
+         { Eq } :: import <core/cmp>
+         V :: struct { x: i32 }
+         impl Add.<V> for V {
+          Output :: V
+          add :: func (self: Self, rhs: V) -> V { return V { x: self.x + rhs.x } }
+         }
+         impl Eq for V { eq :: func (self: Self, rhs: Self) -> bool { return self.x == rhs.x } }
+         Weigh :: trait { weight :: func (self: Self) -> i64 }
+         impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+         impl Weigh for u8 { weight :: func (self: Self) -> i64 { return 1 } }
+         impl Weigh for V { weight :: func (self: Self) -> i64 { return 10 } }
+         P :: struct { a: i32, v: V, b: u8 }
+         Q :: struct(i64, u16)
+         size :: func <U> (x: U) -> i64 { return cast.<i64>(type_info.<U>().size) }
+         plus :: func <T: Add.<T, Output = T>> (a: T, b: T) -> T { return a + b }
+         sum_ints :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime match m.kind {
+              .Int | .Uint => { t = t + v.[m] },
+              _ => {},
+            }
+          }
+          return t
+         }
+         eq :: func <T> (a: T, b: T) -> bool {
+          comptime for m in type_info.<T>().members {
+            if a.[m] != b.[m] { return false }
+          }
+          return true
+         }
+         weights :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            t = t + v.[m].weight() + size(v.[m]) * 2
+          }
+          return t
+         }
+         bump :: func <T> (p: *mut T) {
+          comptime for m in type_info.<T>().members {
+            comptime if m.offset == 0 {
+              p.[m] = p.[m] * 2 + 1
+            } else {
+              p.[m] = p.[m] + p.[m]
+            }
+          }
+         }
+         main :: func () -> i32 {
+          let mut p := P { a: 1, v: V { x: 2 }, b: 2 }
+          bump(&mut p)
+          let q := Q(10, 20)
+          let mut t := sum_ints(p) + sum_ints(q)
+          if eq(p, p) && !eq(q, Q(10, 21)) { t = t + 100 }
+          t = t + weights(p) + cast.<i64>(plus(V { x: 5 }, V { x: 6 }).x)
+          return cast.<i32>(t)
+         }
+",
+        178,
+    );
+}
+
 /// **However many codegen units, one object.**
 ///
 /// A unit is a unit of work (§11) — four of them is how four cores compile a

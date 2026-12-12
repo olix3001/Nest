@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::common::meta::MetaStore;
 use crate::common::source::FileSpan;
 use crate::ir::const_eval::ConstValue;
-use crate::ir::{Boxed, ComptimeBranch, ComptimeLoop, DefaultValue, ImplicitCast, SpreadArgs};
+use crate::ir::{
+    Boxed, ComptimeBranch, ComptimeLoop, DefaultValue, DeferredBounds, DeferredCoerce,
+    ImplicitCast, MemberPick, SpreadArgs,
+};
 use crate::sema::def::Directive;
 use crate::sema::infer::{
     ArgOrder, ClosureSig, Coercion, ConstSlotReported, DistinctRecv, DynCoerce, FuncCall,
@@ -89,6 +92,9 @@ persisted! {
     SpreadArgs(SpreadArgs),
     ComptimeBranch(ComptimeBranch),
     ComptimeLoop(ComptimeLoop),
+    MemberPick(MemberPick),
+    DeferredBounds(DeferredBounds),
+    DeferredCoerce(DeferredCoerce),
     Generics(Generics),
     Instantiation(Instantiation),
     MethodRes(MethodRes),

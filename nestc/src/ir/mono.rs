@@ -69,9 +69,9 @@ use crate::sema::ty::{Const, ConstArg, FloatWidth, Ty};
 
 use super::const_eval::ConstValue;
 use super::{
-    Arm, Binding, Block, ComptimeBranch, ComptimeLoop, Dispatch, Expr, ExprKind, Function,
-    ImplicitCast, IrId, Linked, Meta, Pattern, PatternKind, VisitorMut, walk_block_mut,
-    walk_expr_mut, walk_function_mut, walk_pattern_mut, walk_stmt_mut,
+    Arm, Binding, Block, ComptimeBranch, ComptimeLoop, DeferredBounds, Dispatch, Expr, ExprKind,
+    Function, ImplicitCast, IrId, Linked, MemberPick, Meta, Pattern, PatternKind, VisitorMut,
+    walk_block_mut, walk_expr_mut, walk_function_mut, walk_pattern_mut, walk_stmt_mut,
 };
 
 /// What one [`Function`] in the monomorphized program *is*: an instantiation of
@@ -184,7 +184,16 @@ pub fn run(
             .flat_map(|(i, imp)| imp.members.values().map(move |&m| (m, i)))
             .collect(),
         impl_ns: HashMap::new(),
+        lang: HashMap::new(),
+        per_copy: HashSet::new(),
+        current: None,
     };
+    mono.lang = mono
+        .defs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| Some((d.lang.as_ref()?.to_string(), DefId(i as u32))))
+        .collect();
     for (i, imp) in impls.impls.iter().enumerate() {
         for &m in imp.members.values() {
             if let Some(ns) = mono.defs.get(m).parent
@@ -371,6 +380,17 @@ struct Mono<'a> {
     /// a dump, and not something a symbol may contain, so a member's symbol
     /// encodes the impl's self type in its place.
     impl_ns: HashMap<DefId, usize>,
+    /// Every `#lang` item by its tag: the operator traits a primitive-looking
+    /// operator dispatches through once its operands turn out not to be
+    /// primitives (see [`Mono::lower_operator`]).
+    lang: HashMap<String, DefId>,
+    /// The calls through a trait that a copy of a `comptime for` over members
+    /// made of a call on `v.[m]`: inference assumed the member implements the
+    /// trait, so a missing impl is the program's mistake, not this pass's.
+    per_copy: HashSet<IrId>,
+    /// The instantiation being rewritten, which a diagnostic about one of its
+    /// operators names.
+    current: Option<String>,
 }
 
 impl Mono<'_> {
@@ -665,6 +685,7 @@ impl Mono<'_> {
             meta: self.meta,
             subst: &subst,
             assoc,
+            picked: Vec::new(),
         };
         cloner.visit_function(&mut func);
         let qual = self.trait_qualifier(linked, original.def, args);
@@ -687,8 +708,12 @@ impl Mono<'_> {
         let layouts = super::layout::Layouts::new(self.defs, self.meta, linked, self.target);
         let mut decider = Decider {
             meta: self.meta,
+            defs: self.defs,
+            linked,
+            layouts: &layouts,
             eval: super::const_eval::ConstEval::new(self.defs, self.meta, linked, &layouts),
             out: &mut self.out,
+            per_copy: &mut self.per_copy,
         };
         decider.visit_function(func);
     }
@@ -698,6 +723,11 @@ impl Mono<'_> {
     /// Walk an already-concrete function: resolve each call through a bound into
     /// a direct one, and queue every callee it reaches.
     fn rewrite(&mut self, linked: &Linked, func: &mut Function, depth: u32) {
+        self.current = self
+            .meta
+            .get::<Instance>(func.id)
+            .filter(|i| !i.args.is_empty())
+            .map(|i| i.name.to_string());
         let mut r = Rewriter {
             mono: self,
             linked,
@@ -1482,6 +1512,16 @@ impl Mono<'_> {
     }
 
     fn report_unresolved(&mut self, at: IrId, trait_def: DefId, self_ty: &Ty) {
+        // A call on a `v.[m]`: the member was assumed to implement the trait,
+        // and this copy's does not.
+        if self.per_copy.contains(&at) {
+            let message = format!(
+                "`{}` does not implement `{}`, which this call on the member needs",
+                self_ty.display(self.defs),
+                self.defs.canonical_string(trait_def),
+            );
+            return self.operand_error(at, message);
+        }
         let mut d = Diagnostic::error(format!(
             "internal: no impl of `{}` for `{}` at monomorphization",
             self.defs.canonical_string(trait_def),
@@ -1539,6 +1579,21 @@ struct Rewriter<'a, 'b> {
 impl VisitorMut for Rewriter<'_, '_> {
     fn visit_expr(&mut self, expr: &mut Expr) {
         match &expr.kind {
+            ExprKind::Binary { .. } | ExprKind::Unary { .. } => {
+                self.mono.lower_operator(self.linked, expr);
+            }
+            ExprKind::Intrinsic { name, args } if name.as_str() == "cast" && args.len() == 1 => {
+                self.mono.check_literal(self.linked, expr);
+            }
+            _ => {}
+        }
+        self.mono.check_coerce(expr);
+        match &expr.kind {
+            // A call whose bounds a `v.[m]` was assumed to meet, and this copy's
+            // member does not: there is no instantiation to reach.
+            ExprKind::Call { callee, .. }
+                if !self.mono.bounds_met(self.linked, callee.id)
+                    | !self.mono.bounds_met(self.linked, expr.id) => {}
             ExprKind::Call { .. } => self.mono.rewrite_call(self.linked, expr, self.depth + 1),
             // `member_dyn.<T>` makes a trait object for whichever member it is
             // handed, so every member's vtable is an edge from here.
@@ -1570,6 +1625,392 @@ impl VisitorMut for Rewriter<'_, '_> {
             _ => {}
         }
         walk_expr_mut(self, expr);
+    }
+}
+
+// ===< Operators whose operands turned out not to be primitives >===
+
+impl Mono<'_> {
+    /// Whether `ty` is one the machine's own operators apply to: a number, a
+    /// `bool`, a `char`, a pointer, or a `distinct` over one of those (§6.13).
+    fn is_primitive(&self, linked: &Linked, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int { .. }
+            | Ty::Float(_)
+            | Ty::ComptimeInt
+            | Ty::ComptimeFloat
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Ptr { .. }
+            | Ty::Func { .. }
+            | Ty::Never
+            | Ty::Error => true,
+            Ty::Nominal { def, .. }
+                if matches!(
+                    linked.ty(*def).map(|t| &t.kind),
+                    Some(super::TypeDefKind::Distinct { .. })
+                ) =>
+            {
+                member_types(linked, self.meta, ty)
+                    .first()
+                    .is_some_and(|(_, repr)| self.is_primitive(linked, repr))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `ty` is a number, or a `distinct` over one.
+    fn is_numeric(&self, linked: &Linked, ty: &Ty, int_only: bool) -> bool {
+        match ty {
+            Ty::Int { .. } | Ty::ComptimeInt => true,
+            Ty::Float(_) | Ty::ComptimeFloat => !int_only,
+            Ty::Never | Ty::Error => true,
+            Ty::Nominal { .. } => {
+                member_types(linked, self.meta, ty)
+                    .first()
+                    .is_some_and(|(_, repr)| {
+                        self.is_primitive(linked, ty) && self.is_numeric(linked, repr, int_only)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Turn an operator left primitive into the call it is for its operands.
+    ///
+    /// Inference lowers an operator on a type parameter or on a `v.[m]` as the
+    /// machine's own (§6.13): neither has an impl to name before an
+    /// instantiation says what the operand is. Now it has said: a number keeps
+    /// the instruction, and anything else calls its operator trait — `Add.add`
+    /// for `+`, `Eq.eq` for `==` (negated for `!=`), `Ord.cmp` and a test of
+    /// the `Ordering` for `<`, `<=`, `>`, `>=` — through the bound, which
+    /// [`Mono::rewrite_call`] then resolves. An operand a `v.[m]` assumed fit
+    /// and which is not is reported here, in its copy.
+    fn lower_operator(&mut self, linked: &Linked, expr: &mut Expr) {
+        use crate::parser::ast::{BinOp, UnOp};
+        let (op, operands): (&str, Vec<Ty>) = match &expr.kind {
+            ExprKind::Binary { op, lhs, rhs } => (
+                match op {
+                    BinOp::And | BinOp::Or => return,
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Rem => "%",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                },
+                vec![self.meta.ty_or_error(lhs.id), self.meta.ty_or_error(rhs.id)],
+            ),
+            ExprKind::Unary { op, operand } => (
+                match op {
+                    UnOp::Neg => "neg",
+                    UnOp::BitNot => "~",
+                    _ => return,
+                },
+                vec![self.meta.ty_or_error(operand.id)],
+            ),
+            _ => return,
+        };
+        let lty = operands[0].clone();
+        let (lang, method) = match op {
+            "==" | "!=" => ("eq", "eq"),
+            "<" | "<=" | ">" | ">=" => ("ord", "cmp"),
+            "+" => ("add", "add"),
+            "-" => ("sub", "sub"),
+            "*" => ("mul", "mul"),
+            "/" => ("div", "div"),
+            "%" => ("rem", "rem"),
+            "&" => ("bitand", "bitand"),
+            "|" => ("bitor", "bitor"),
+            "^" => ("bitxor", "bitxor"),
+            "<<" => ("shl", "shl"),
+            ">>" => ("shr", "shr"),
+            "neg" => ("neg", "neg"),
+            _ => ("bitnot", "bitnot"),
+        };
+        if self.is_primitive(linked, &lty) {
+            let compare = matches!(lang, "eq" | "ord");
+            let int_only = matches!(
+                lang,
+                "bitand" | "bitor" | "bitxor" | "shl" | "shr" | "bitnot"
+            );
+            if !compare && !self.is_numeric(linked, &lty, int_only) {
+                let what = if int_only { "integers" } else { "numbers" };
+                let shown = if op == "neg" { "-" } else { op };
+                self.operand_error(
+                    expr.id,
+                    format!(
+                        "`{shown}` needs {what}, and this operand is a `{}`",
+                        lty.display(self.defs)
+                    ),
+                );
+                expr.kind = ExprKind::Error;
+            }
+            return;
+        }
+        let trait_def = self.lang.get(lang).copied();
+        let decl = trait_def.and_then(|t| {
+            self.defs
+                .get(t)
+                .ns
+                .members
+                .get(&Symbol::new(method))
+                .copied()
+        });
+        let (Some(trait_def), Some(decl)) = (trait_def, decl) else {
+            return;
+        };
+        let trait_args: Vec<Ty> = match lang {
+            "eq" | "ord" | "neg" | "bitnot" => Vec::new(),
+            _ => operands.get(1).cloned().into_iter().collect(),
+        };
+        if self
+            .match_impl(linked, trait_def, &lty, &trait_args)
+            .is_none()
+        {
+            let shown = if op == "neg" { "-" } else { op };
+            self.operand_error(
+                expr.id,
+                format!(
+                    "`{}` has no `{shown}`: it does not implement `{}`",
+                    lty.display(self.defs),
+                    self.defs.canonical_string(trait_def)
+                ),
+            );
+            expr.kind = ExprKind::Error;
+            return;
+        }
+        let ret = match lang {
+            "eq" => Ty::Bool,
+            "ord" => match self.lang.get("ordering") {
+                Some(&d) => Ty::Nominal {
+                    def: d,
+                    args: Vec::new(),
+                },
+                None => return,
+            },
+            _ => self.meta.ty_or_error(expr.id),
+        };
+        let args = match std::mem::replace(&mut expr.kind, ExprKind::Error) {
+            ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+            ExprKind::Unary { operand, .. } => vec![*operand],
+            _ => return,
+        };
+        let callee = Expr {
+            id: self.derived(
+                expr.id,
+                Ty::Func {
+                    params: operands.clone(),
+                    ret: Box::new(ret.clone()),
+                    c: false,
+                },
+            ),
+            kind: ExprKind::Global(decl),
+        };
+        let call = Expr {
+            id: self.derived(expr.id, ret.clone()),
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                args,
+                builtin: None,
+                dispatch: Dispatch::Generic {
+                    trait_def,
+                    method: decl,
+                    self_ty: lty,
+                    trait_args,
+                },
+            },
+        };
+        expr.kind = match op {
+            "!=" => ExprKind::Unary {
+                op: UnOp::Not,
+                operand: Box::new(call),
+            },
+            "<" | "<=" | ">" | ">=" => {
+                // Which single `Ordering` answers the relation, and whether
+                // landing on it means `true` — as `sema::lower` tests one.
+                let (variant, hit) = match op {
+                    "<" => ("less", true),
+                    ">=" => ("less", false),
+                    ">" => ("greater", true),
+                    _ => ("greater", false),
+                };
+                let at = expr.id;
+                let arm = |this: &Self, pattern: PatternKind, value: bool| Arm {
+                    id: this.derived(at, Ty::Bool),
+                    pattern: Pattern {
+                        id: this.derived(at, ret.clone()),
+                        kind: pattern,
+                    },
+                    guard: None,
+                    body: Expr {
+                        id: this.derived(at, Ty::Bool),
+                        kind: ExprKind::Lit(Lit::Bool(value)),
+                    },
+                };
+                let arms = vec![
+                    arm(
+                        self,
+                        PatternKind::Variant {
+                            name: Symbol::new(variant),
+                            sub: Vec::new(),
+                        },
+                        hit,
+                    ),
+                    arm(self, PatternKind::Wildcard, !hit),
+                ];
+                ExprKind::Match {
+                    scrutinee: Box::new(call),
+                    arms,
+                }
+            }
+            _ => call.kind,
+        };
+    }
+
+    /// Check a `cast` of a `v.[m]`, and a literal inference settled on the
+    /// type of one: in this copy the member has to be a number, a `bool`, a
+    /// `char` or a pointer to be cast, and a number for a number literal to
+    /// become one.
+    fn check_literal(&mut self, linked: &Linked, expr: &mut Expr) {
+        let ExprKind::Intrinsic { args, .. } = &expr.kind else {
+            return;
+        };
+        let from = self.meta.ty_or_error(args[0].id);
+        if self.per_copy.contains(&expr.id) {
+            let to = self.meta.ty_or_error(expr.id);
+            if !self.is_primitive(linked, &from) || !self.is_primitive(linked, &to) {
+                self.operand_error(
+                    expr.id,
+                    format!(
+                        "`cast` converts numbers, `bool`s, `char`s and pointers, and this \
+                         member is a `{}`",
+                        from.display(self.defs)
+                    ),
+                );
+                expr.kind = ExprKind::Error;
+            }
+            return;
+        }
+        if !self.meta.has::<ImplicitCast>(expr.id) {
+            return;
+        }
+        if !matches!(from, Ty::ComptimeInt | Ty::ComptimeFloat) {
+            return;
+        }
+        let to = self.meta.ty_or_error(expr.id);
+        let linked_ok = match &to {
+            Ty::Int { .. } | Ty::Float(_) | Ty::Error | Ty::Nominal { .. } => true,
+            Ty::MemberOf { .. } => true,
+            _ => false,
+        };
+        if !linked_ok {
+            self.operand_error(
+                expr.id,
+                format!(
+                    "a number literal cannot be a `{}`, the type of this member",
+                    to.display(self.defs)
+                ),
+            );
+            expr.kind = ExprKind::Error;
+        }
+    }
+
+    /// Whether the bounds a `v.[m]` was assumed to meet at `at` hold for the
+    /// member this copy names; each that does not is reported.
+    fn bounds_met(&mut self, linked: &Linked, at: IrId) -> bool {
+        let Some(DeferredBounds(bounds)) = self.meta.get::<DeferredBounds>(at) else {
+            return true;
+        };
+        let mut met = true;
+        for b in bounds {
+            if mentions_member(&b.self_ty) || b.self_ty.mentions_error() {
+                continue;
+            }
+            let builtin = self
+                .defs
+                .get(b.trait_def)
+                .lang
+                .as_ref()
+                .and_then(|l| crate::sema::builtins::row_for_lang(l.as_str()))
+                .is_some_and(|row| row.applies.matches(&b.self_ty));
+            if builtin
+                || self
+                    .match_impl(linked, b.trait_def, &b.self_ty, &b.args)
+                    .is_some()
+            {
+                continue;
+            }
+            met = false;
+            self.operand_error(
+                at,
+                format!(
+                    "`{}` does not implement `{}`, which this call needs of the member",
+                    b.self_ty.display(self.defs),
+                    self.defs.canonical_string(b.trait_def)
+                ),
+            );
+        }
+        met
+    }
+
+    /// Check a conversion inference assumed between a `v.[m]` and another
+    /// type: the two have to be the same in this copy, or an integer that
+    /// widens to the other.
+    fn check_coerce(&mut self, expr: &mut Expr) {
+        let Some(c) = self.meta.get::<super::DeferredCoerce>(expr.id) else {
+            return;
+        };
+        if mentions_member(&c.from) || mentions_member(&c.to) {
+            return;
+        }
+        if c.from.mentions_error() || c.to.mentions_error() {
+            return;
+        }
+        let same = match_ty(&[], &c.to, &c.from, &mut Subst::default());
+        let ptr_sized = |t: &Ty| {
+            matches!(t, Ty::Nominal { def, .. }
+                if matches!(self.defs.get(*def).lang.as_ref().map(|l| l.as_str()),
+                    Some("usize" | "isize")))
+        };
+        let widens = !ptr_sized(&c.from)
+            && !ptr_sized(&c.to)
+            && matches!((c.from.int_parts(), c.to.int_parts()),
+                (Some(f), Some(t)) if crate::sema::ty::int_widens(f, t));
+        if same || widens {
+            return;
+        }
+        self.operand_error(
+            expr.id,
+            format!(
+                "expected `{}`, found `{}` in this copy of the `comptime for`",
+                c.to.display(self.defs),
+                c.from.display(self.defs)
+            ),
+        );
+        expr.kind = ExprKind::Error;
+    }
+
+    fn operand_error(&mut self, at: IrId, message: String) {
+        let mut d = Diagnostic::error(message);
+        if let Some(span) = self.meta.span(at) {
+            d = d.with_primary(span, "here");
+        }
+        // Which instantiation it is, since the line is the same in all of them.
+        if let Some(name) = &self.current {
+            d = d.with_note(format!("in `{name}`"));
+        }
+        self.out.push(d);
     }
 }
 
@@ -1730,6 +2171,10 @@ fn display_name(
 pub(crate) struct Subst {
     pub(crate) tys: HashMap<DefId, Ty>,
     pub(crate) consts: HashMap<DefId, Const>,
+    /// What each `v.[m]` type means in one copy of a `comptime for` over
+    /// members: the loop variable, the concrete type whose member it selects,
+    /// and that member's type (see [`Ty::MemberOf`]).
+    pub(crate) members: Vec<(DefId, Ty, Ty)>,
 }
 
 /// Replace every generic parameter in `ty` by what `subst` binds it to.
@@ -1769,6 +2214,20 @@ pub(crate) fn subst_ty(subst: &Subst, ty: &Ty) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| subst_ty(subst, e)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(subst_ty(subst, inner))),
+        Ty::MemberOf { base, param } => {
+            let base = subst_ty(subst, base);
+            match subst
+                .members
+                .iter()
+                .find(|(p, b, _)| p == param && *b == base)
+            {
+                Some((_, _, member)) => member.clone(),
+                None => Ty::MemberOf {
+                    base: Box::new(base),
+                    param: *param,
+                },
+            }
+        }
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,
             assoc: assoc
@@ -1912,8 +2371,12 @@ fn match_const(holes: &[DefId], pattern: &Const, k: &Const, out: &mut Subst) -> 
 /// [`ComptimeLoop`] with its copies (see [`Mono::decide_comptime`]).
 struct Decider<'a, 'b> {
     meta: &'a Meta,
+    defs: &'b DefTable,
+    linked: &'b Linked,
+    layouts: &'b super::layout::Layouts<'b>,
     eval: super::const_eval::ConstEval<'b>,
     out: &'a mut Vec<Diagnostic>,
+    per_copy: &'a mut HashSet<IrId>,
 }
 
 impl Decider<'_, '_> {
@@ -2038,19 +2501,40 @@ impl Decider<'_, '_> {
                 return;
             }
         };
+        // The types whose member a `v.[m]` in the body reads, all concrete now
+        // that the function is an instantiation.
+        let mut bases = Vec::new();
+        MemberBases {
+            meta: self.meta,
+            param,
+            out: &mut bases,
+        }
+        .visit_block_ref(&then);
         let mut stmts = Vec::with_capacity(values.len());
-        for value in values {
+        for (i, value) in values.into_iter().enumerate() {
+            // A member is selected by its name, which the description holds.
+            let name = member_name(&value).unwrap_or_else(|| i.to_string());
             let mut subst = Subst::default();
+            for base in &bases {
+                if let Some((_, _, t)) = self.member_of(base, &name) {
+                    subst.members.push((param, base.clone(), t));
+                }
+            }
             subst
                 .consts
                 .insert(param, Const::known(elem.clone(), value));
             let mut copy = then.clone();
-            Cloner {
+            let mut cloner = Cloner {
                 meta: self.meta,
                 subst: &subst,
                 assoc: HashMap::new(),
+                picked: Vec::new(),
+            };
+            cloner.visit_block(&mut copy);
+            self.per_copy.extend(cloner.picked);
+            if !bases.is_empty() {
+                self.pick(&mut copy, param, &name);
             }
-            .visit_block(&mut copy);
             stmts.push(super::Stmt {
                 id: self.fresh(marked, None),
                 kind: super::StmtKind::Expr(Expr {
@@ -2064,6 +2548,39 @@ impl Decider<'_, '_> {
             stmts,
             tail: None,
         });
+    }
+
+    /// The member of `base` named `name`: its name as a field, its def, and
+    /// its type. `None` when `base` is not a struct or tuple with one.
+    fn member_of(&self, base: &Ty, name: &str) -> Option<(Symbol, Option<DefId>, Ty)> {
+        if let Ty::Tuple(elems) = base {
+            let i: usize = name.parse().ok()?;
+            return Some((Symbol::new(name), None, elems.get(i)?.clone()));
+        }
+        let Ty::Nominal { def, .. } = base else {
+            return None;
+        };
+        let Some(super::TypeDefKind::Struct { members }) = self.linked.ty(*def).map(|t| &t.kind)
+        else {
+            return None;
+        };
+        let types = self.layouts.member_types(base)?;
+        members
+            .iter()
+            .zip(types)
+            .find(|(m, _)| m.name.as_str() == name)
+            .map(|(m, (_, t))| (m.name.clone(), m.def, t))
+    }
+
+    /// Name the member every `v.[m]` of the loop over `param` reads in one copy
+    /// of its body: the field `name`, or the tuple position it spells.
+    fn pick(&mut self, copy: &mut Block, param: DefId, name: &str) {
+        let mut picker = Picker {
+            decider: self,
+            param,
+            name,
+        };
+        picker.visit_block(copy);
     }
 
     /// The `else` an `if` without one has: nothing, of type `void`.
@@ -2104,6 +2621,149 @@ impl VisitorMut for Decider<'_, '_> {
         }
         // What was chosen may hold forms of its own.
         walk_expr_mut(self, expr);
+    }
+}
+
+/// Names the member each `v.[m]` of one loop reads in one copy of its body
+/// (see [`Decider::pick`]).
+struct Picker<'d, 'a, 'b> {
+    decider: &'d mut Decider<'a, 'b>,
+    param: DefId,
+    name: &'d str,
+}
+
+impl VisitorMut for Picker<'_, '_, '_> {
+    fn visit_expr(&mut self, expr: &mut Expr) {
+        walk_expr_mut(self, expr);
+        let picked = self
+            .decider
+            .meta
+            .get::<MemberPick>(expr.id)
+            .is_some_and(|p| p.param == self.param);
+        if !picked {
+            return;
+        }
+        let ExprKind::Field { base, .. } = &mut expr.kind else {
+            return;
+        };
+        let bty = self.decider.meta.ty_or_error(base.id);
+        let Some((name, def, _)) = self.decider.member_of(&bty, self.name) else {
+            if !bty.mentions_error() {
+                let shown = bty.display(self.decider.defs);
+                self.decider.error(
+                    expr.id,
+                    format!(
+                        "`v.[m]` reads the member `{}`, which `{shown}` does not have: `v` is                          a struct or a tuple with the members the loop iterates",
+                        self.name
+                    ),
+                );
+            }
+            expr.kind = ExprKind::Error;
+            return;
+        };
+        let placeholder = Box::new(Expr {
+            id: expr.id,
+            kind: ExprKind::Error,
+        });
+        let base = std::mem::replace(base, placeholder);
+        expr.kind = match (&bty, name.as_str().parse::<u64>()) {
+            (Ty::Tuple(_), Ok(index)) => ExprKind::TupleIndex { base, index },
+            _ => ExprKind::Field { base, name, def },
+        };
+    }
+}
+
+/// Collects the concrete types whose member a `v.[m]` of the loop over
+/// `param` reads (see [`Ty::MemberOf`]).
+struct MemberBases<'a, 'o> {
+    meta: &'a Meta,
+    param: DefId,
+    out: &'o mut Vec<Ty>,
+}
+
+impl MemberBases<'_, '_> {
+    fn ty(&mut self, ty: &Ty) {
+        match ty {
+            Ty::MemberOf { base, param } => {
+                if *param == self.param && !self.out.contains(base) {
+                    self.out.push((**base).clone());
+                }
+                self.ty(base);
+            }
+            Ty::Nominal { args, .. } | Ty::Tuple(args) => args.iter().for_each(|a| self.ty(a)),
+            Ty::Ptr { inner, .. }
+            | Ty::Slice { inner, .. }
+            | Ty::Array { inner, .. }
+            | Ty::Spread(inner) => self.ty(inner),
+            Ty::Struct(fields) => fields.iter().for_each(|(_, t)| self.ty(t)),
+            Ty::Func { params, ret, .. } => {
+                params.iter().for_each(|p| self.ty(p));
+                self.ty(ret);
+            }
+            _ => {}
+        }
+    }
+
+    fn id(&mut self, id: IrId) {
+        if let Some(t) = self.meta.ty(id) {
+            self.ty(&t);
+        }
+        if let Some(Instantiation(args)) = self.meta.get::<Instantiation>(id) {
+            for a in &args {
+                if let GenericArg::Ty(t) = a {
+                    self.ty(t);
+                }
+            }
+        }
+    }
+}
+
+impl MemberBases<'_, '_> {
+    fn visit_block_ref(&mut self, block: &Block) {
+        super::Visitor::visit_block(self, block);
+    }
+}
+
+impl super::Visitor for MemberBases<'_, '_> {
+    fn visit_block(&mut self, block: &Block) {
+        self.id(block.id);
+        super::walk_block(self, block);
+    }
+
+    fn visit_pattern(&mut self, pattern: &Pattern) {
+        self.id(pattern.id);
+        super::walk_pattern(self, pattern);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        self.id(expr.id);
+        if let ExprKind::Call {
+            dispatch:
+                Dispatch::Generic {
+                    self_ty,
+                    trait_args,
+                    ..
+                },
+            ..
+        } = &expr.kind
+        {
+            self.ty(self_ty);
+            trait_args.iter().for_each(|t| self.ty(t));
+        }
+        super::walk_expr(self, expr);
+    }
+}
+
+/// The name a member's description (`core.reflect.Member`) holds: its first
+/// field.
+fn member_name(v: &ConstValue) -> Option<String> {
+    match v {
+        ConstValue::Frozen { value, .. } => member_name(value),
+        ConstValue::Aggregate(items) => match items.first() {
+            Some(ConstValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2149,14 +2809,16 @@ fn sequence(v: ConstValue) -> Result<Vec<ConstValue>, String> {
             ));
         }
     };
-    match items.iter().find(|v| value_lit(v).is_none()) {
-        Some(v) => Err(format!(
-            "a `comptime for` whose sequence needs types iterates integers, `bool`s or `char`s, \
-             found `{}`",
-            v.display()
-        )),
-        None => Ok(items),
+    if items.len() > UNROLL_LIMIT {
+        return Err(format!(
+            "this `comptime for` would make {} copies of its body, more than the \
+             {UNROLL_LIMIT} allowed",
+            items.len()
+        ));
     }
+    // A scalar is written into each copy as its literal, anything else (a
+    // member's description) carried as its value.
+    Ok(items)
 }
 
 /// The literal a scalar compile-time value is written as.
@@ -2185,6 +2847,9 @@ struct Cloner<'a> {
     /// ordinary type substitution carries them. Empty for every instantiation
     /// that is not a default body.
     assoc: HashMap<DefId, DefId>,
+    /// The fresh ids of the calls through a trait whose receiver was the type
+    /// of a `v.[m]` (see [`Mono::per_copy`]).
+    picked: Vec<IrId>,
 }
 
 impl Cloner<'_> {
@@ -2215,6 +2880,29 @@ impl Cloner<'_> {
         }
         if let Some(l) = self.meta.get::<ComptimeLoop>(old) {
             self.meta.set(new, l);
+        }
+        if let Some(p) = self.meta.get::<MemberPick>(old) {
+            self.meta.set(new, p);
+        }
+        if let Some(c) = self.meta.get::<super::DeferredCoerce>(old) {
+            self.meta.set(
+                new,
+                super::DeferredCoerce {
+                    from: subst_ty(self.subst, &c.from),
+                    to: subst_ty(self.subst, &c.to),
+                },
+            );
+        }
+        if let Some(DeferredBounds(bounds)) = self.meta.get::<DeferredBounds>(old) {
+            let bounds = bounds
+                .into_iter()
+                .map(|b| super::DeferredBound {
+                    self_ty: subst_ty(self.subst, &b.self_ty),
+                    trait_def: b.trait_def,
+                    args: b.args.iter().map(|a| subst_ty(self.subst, a)).collect(),
+                })
+                .collect();
+            self.meta.set(new, DeferredBounds(bounds));
         }
         // Which locals live in cells is a fact about the body, and every
         // instantiation of it has the same ones.
@@ -2288,11 +2976,21 @@ impl VisitorMut for Cloner<'_> {
             // instantiation chose, and this is the point at which it becomes
             // one. Leaving it as a name would leave the IR referring to a
             // parameter that no longer exists.
-            ExprKind::ConstParam(def) => {
-                if let Some(lit) = self.subst.consts.get(def).and_then(const_lit) {
-                    expr.kind = ExprKind::Lit(lit);
-                }
-            }
+            ExprKind::ConstParam(def) => match self.subst.consts.get(def) {
+                Some(k) => match const_lit(k) {
+                    Some(lit) => expr.kind = ExprKind::Lit(lit),
+                    // A value no literal writes — a member's description in a
+                    // `comptime for` over members — stays the parameter's
+                    // read, carrying the value: the const evaluator folds it
+                    // and lowering emits it as constant data.
+                    None => {
+                        if let Const::Value(a) = k {
+                            self.meta.set(expr.id, a.value.clone());
+                        }
+                    }
+                },
+                None => {}
+            },
             // An associated constant a default body read off the trait, now
             // read off the impl that was selected. Without this the body keeps
             // pointing at the trait's bodyless declaration, which holds no
@@ -2318,10 +3016,25 @@ impl VisitorMut for Cloner<'_> {
                     },
                 ..
             } => {
+                if mentions_member(self_ty) && !self.subst.members.is_empty() {
+                    self.picked.push(expr.id);
+                }
                 *self_ty = subst_ty(self.subst, self_ty);
                 for a in trait_args.iter_mut() {
                     *a = subst_ty(self.subst, a);
                 }
+            }
+            // A `cast` of a `v.[m]`, which each copy checks is a conversion
+            // its member has (see `Mono::check_literal`).
+            ExprKind::Intrinsic { name, args }
+                if name.as_str() == "cast"
+                    && !self.subst.members.is_empty()
+                    && args
+                        .first()
+                        .and_then(|a| self.meta.ty(a.id))
+                        .is_some_and(|t| mentions_member(&t)) =>
+            {
+                self.picked.push(expr.id);
             }
             ExprKind::Call {
                 dispatch: Dispatch::Func { self_ty },
@@ -2332,6 +3045,18 @@ impl VisitorMut for Cloner<'_> {
             _ => {}
         }
         walk_expr_mut(self, expr);
+    }
+}
+
+/// Whether `ty` is, or holds, the type of a `v.[m]` (see [`Ty::MemberOf`]).
+fn mentions_member(ty: &Ty) -> bool {
+    match ty {
+        Ty::MemberOf { .. } => true,
+        Ty::Nominal { args, .. } | Ty::Tuple(args) => args.iter().any(mentions_member),
+        Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => {
+            mentions_member(inner)
+        }
+        _ => false,
     }
 }
 
@@ -2598,6 +3323,11 @@ fn push_ty(s: &mut String, defs: &DefTable, ty: &Ty) {
         // of a `*opaque`, and `*opaque` and `*u8` are different types that must
         // not share a symbol.
         Ty::Opaque => s.push('O'),
+        // Substituted by the copy that names a member; never in a symbol.
+        Ty::MemberOf { base, .. } => {
+            s.push('M');
+            push_ty(s, defs, base);
+        }
         Ty::Ptr { mutable, inner } => {
             s.push('P');
             if *mutable {

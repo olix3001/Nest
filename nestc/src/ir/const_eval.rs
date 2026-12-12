@@ -488,6 +488,12 @@ impl<'a> ConstEval<'a> {
             // A `<const N>` parameter has a value only once an instantiation has
             // chosen one. Before monomorphization it is a symbol, and saying so
             // is the honest answer.
+            // A copy of a `comptime for` over members carries its variable's
+            // value on the read (see `mono::Cloner`).
+            ExprKind::ConstParam(_) if self.meta.get::<ConstValue>(e.id).is_some() => Ok(self
+                .meta
+                .get::<ConstValue>(e.id)
+                .unwrap_or(ConstValue::Void)),
             ExprKind::ConstParam(def) => self.lookup(e.id, *def).map_err(|_| {
                 ConstError::new(
                     e.id,

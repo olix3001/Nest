@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 27;
+pub const FORMAT: u32 = 28;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -902,6 +902,80 @@ main :: func () -> i32 {
         };
         assert!(has("steps.<3>", &[0, 0, 70, 2]), "{names:#?}");
         assert!(has("bytes.<u16>", &[0, 3, 3]), "{names:#?}");
+    }
+
+    /// A `comptime for` over the members of a library generic's parameter
+    /// travels in the library's IR typed once, `v.[m]` opaque, and each
+    /// instantiation here reads the members of the type it is given.
+    #[test]
+    fn a_member_loop_in_a_library_generic_reads_the_members_here() {
+        let refl = library(
+            "refl",
+            r#"{ type_info } :: import <core/reflect>
+
+@public sum_ints :: func <T> (v: T) -> i64 {
+    let mut t: i64 := 0
+    comptime for m in type_info.<T>().members {
+        comptime match m.kind {
+            .Int | .Uint => { t = t + cast.<i64>(v.[m]) },
+            _ => {},
+        }
+    }
+    return t
+}
+
+@public eq :: func <T> (a: T, b: T) -> bool {
+    comptime for m in type_info.<T>().members {
+        if a.[m] != b.[m] { return false }
+    }
+    return true
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"r :: import <refl>
+
+P :: struct { x: i32, ok: bool, y: u8 }
+
+main :: func () -> i32 {
+    let p := P { x: 40, ok: true, y: 2 }
+    if r.eq(p, p) { return cast.<i32>(r.sum_ints(p)) }
+    return 0
+}
+"#,
+            &[core(), &refl],
+        );
+        clean(&session, file);
+        // Each instantiation reads `P`'s own fields by name.
+        struct Fields<'a>(&'a mut Vec<String>);
+        impl crate::ir::Visitor for Fields<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Field { name, .. } = &e.kind {
+                    self.0.push(name.to_string());
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("sum_ints") || inst.name.contains(".eq.<") {
+                let mut fields = Vec::new();
+                crate::ir::Visitor::visit_function(&mut Fields(&mut fields), f);
+                seen.push((inst.name.clone(), fields));
+            }
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, fields: &[&str]| {
+            seen.iter().any(|(n, l)| {
+                n.contains(name) && l.iter().map(String::as_str).eq(fields.iter().copied())
+            })
+        };
+        assert!(has("sum_ints.<", &["x", "y"]), "{names:#?}");
+        assert!(has("eq.<", &["x", "x", "ok", "ok", "y", "y"]), "{names:#?}");
     }
 
     fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {

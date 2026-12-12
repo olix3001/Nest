@@ -222,6 +222,13 @@ impl Lowerer<'_> {
     fn expr(&self, node: NodeId, ty: Ty, kind: ExprKind) -> Expr {
         let id = self.id(node);
         self.meta.set_ty(id, ty);
+        // Bounds assumed of a member known only per copy, checked in each.
+        if let Some(b) = self.ast.meta::<crate::ir::DeferredBounds>(node) {
+            self.meta.set(id, b);
+        }
+        if let Some(c) = self.ast.meta::<crate::ir::DeferredCoerce>(node) {
+            self.meta.set(id, c);
+        }
         Expr { id, kind }
     }
 
@@ -1115,6 +1122,34 @@ impl Lowerer<'_> {
             //
             // The `None` arm is a base whose type was already in error: there is
             // no impl to name, and inference has reported it.
+            // `v.[m]` over the members of a generic parameter: a field with no
+            // name yet, which each copy of the loop body names (see
+            // `ir::MemberPick`).
+            NodeKind::Index { base, index }
+                if self
+                    .ast
+                    .meta::<crate::parser::ast::MemberSelect>(node)
+                    .is_some() =>
+            {
+                let base = self.lower_expr(base);
+                let base = self.autoderef(base);
+                let e = self.expr(
+                    node,
+                    ty,
+                    ExprKind::Field {
+                        base: Box::new(base),
+                        name: Symbol::new("[m]"),
+                        def: None,
+                    },
+                );
+                if let (Some(param), Ty::MemberOf { .. }) =
+                    (self.resolved_def(index), self.meta.ty_or_error(e.id))
+                {
+                    let param = self.defs.resolve_alias(param);
+                    self.meta.set(e.id, crate::ir::MemberPick { param });
+                }
+                e
+            }
             NodeKind::Index { base, index } => match self.ast.meta::<OpResolution>(node) {
                 Some(res) => self.lower_index_call(node, res, base, index, ty),
                 None => self.expr(node, ty, ExprKind::Error),

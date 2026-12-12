@@ -145,6 +145,7 @@ fn visit(ty: &Ty, f: &mut impl FnMut(&Ty)) {
         | Ty::Slice { inner, .. }
         | Ty::Array { inner, .. }
         | Ty::Spread(inner) => visit(inner, f),
+        Ty::MemberOf { base, .. } => visit(base, f),
         Ty::Struct(fields) => fields.iter().for_each(|(_, t)| visit(t, f)),
         Ty::Func { params, ret, .. } => {
             params.iter().for_each(|p| visit(p, f));
@@ -167,6 +168,10 @@ fn map(ty: &Ty, f: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| map(e, f)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(map(inner, f))),
+        Ty::MemberOf { base, param } => Ty::MemberOf {
+            base: Box::new(map(base, f)),
+            param: *param,
+        },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,
             assoc: assoc

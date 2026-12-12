@@ -860,8 +860,8 @@ The sequence is one of:
 - a range `a..<b` or `a..=b` whose bounds are compile-time integers (a backwards
   range is empty);
 - an array or slice constant, or an array literal;
-- `type_info.<T>().members` or `type_info.<T>().variants` (§12), for a struct or
-  enum `T` named at the loop (not a generic parameter).
+- `type_info.<T>().members` or `type_info.<T>().variants` (§12), for any type
+  `T`, a generic parameter included (see below).
 
 A range bound or array may also need types (see below); such a loop is unrolled
 once the program is typed.
@@ -959,12 +959,60 @@ parameter of the sequence's element type (so it must be valid for every value),
 and each copy then has the variable bound to its value: it may appear in a
 `comptime` form, an array length or a generic argument (`f.<i>()`), and a
 nested `comptime if` or `comptime for` over it is decided per copy. The
-sequence's elements must be integers, `bool`s or `char`s, and its type must be
-known where the loop is written (an array literal names its type:
-`[2]usize { A, B }`). A local `::` item in such a body cannot use the variable,
-as with any `const` generic parameter. `break` and `continue` refer to an
-enclosing run-time loop, as above. The members or variants of a generic
-parameter cannot be iterated yet.
+sequence's elements must be integers, `bool`s, `char`s, or `Member`s or
+`Variant`s (§12), and its type must be known where the loop is written (an
+array literal names its type: `[2]usize { A, B }`). A local `::` item in such a
+body cannot use the variable, as with any `const` generic parameter. `break`
+and `continue` refer to an enclosing run-time loop, as above.
+
+### Members of a generic parameter
+
+`comptime for m in type_info.<T>().members` (or `.variants`) where `T` is a
+generic parameter is a loop whose sequence needs types: each instantiation
+unrolls it over the members of the type `T` stands for, with `m` bound to that
+member's description — a constant, so `m.name`, `m.offset`, `m.size`,
+`m.kind` and `m.attrs` may be read in a `comptime` form and at run time.
+
+```nest
+{ type_info } :: import <core/reflect>
+
+equal :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members {
+    if a.[m] != b.[m] { return false }
+  }
+  return true
+}
+```
+
+The body is type-checked once, before the members are known. There, `v.[m]`
+has an **opaque member type** — a type of its own, distinct from every other
+type and from the member type of another loop variable — and what the body
+does with it is assumed to hold and checked in each copy, against the concrete
+member type, once the instantiation is known:
+
+- an arithmetic, bitwise or comparison operator applies to it (§6.13). A copy
+  whose member is a number, `bool`, `char` or pointer (or a `distinct` of one)
+  uses the built-in operator, one whose member is any other type the
+  operator's trait (`Add`, `Eq`, `Ord`, …), which it must implement;
+- a literal may take the member type; the member must then be a number;
+- `cast.<U>(v.[m])` requires the member to be a number, `bool`, `char` or
+  pointer;
+- a method call `v.[m].name(…)` is a call of the method `name` of the one trait
+  that declares a method of that name (among the traits some impl implements;
+  several is an error — call it as `Trait.name(v.[m])`); the member must
+  implement that trait;
+- passed to a generic function, it instantiates the parameter it is passed for
+  with the member type; the member must satisfy that parameter's bounds;
+- where another type `U` is expected — an operand beside a `U`, an assignment,
+  an argument — or a `U` is given where the member type is expected, the
+  member type must be `U` or an integer type that widens to it (§3.1).
+
+A check that fails is a compile error reported at the expression, for the
+instantiation and member it fails for; a copy removed by a `comptime if` or
+`comptime match` is not checked. What needs the member type to type an
+expression is an error even in a copy where it would be valid: the member's
+own fields (`v.[m].x`), its methods that do not come from a trait, and
+associated types other than an operator's `Output`.
 
 ### Typed member access: `v.[m]`
 
@@ -972,4 +1020,7 @@ Inside a `comptime for m in type_info.<T>().members`, `v.[m]` is the member `m`
 of `v`, exactly as if its name had been written: `p.[m]` is `p.x` in one copy and
 `p.visible` in another, with each one's own type. A tuple struct's members are
 reached the same way (`p.[m]` is `p.0`). `m` must be such a loop variable;
-anything else is an error.
+anything else is an error. `v` may be a pointer to the value, which is
+dereferenced as for `.name` (§6.3). When `T` is a generic parameter, `v.[m]`
+has the opaque member type described above until each copy names the member;
+`v` must then be a struct or tuple with a member of `m`'s name.

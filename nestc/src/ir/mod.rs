@@ -177,6 +177,44 @@ pub struct ComptimeLoop {
     pub param: DefId,
 }
 
+/// Marks the [`ExprKind::Field`] a `v.[m]` lowers to when `m` is the variable
+/// of a [`ComptimeLoop`] over the members of a generic parameter (§6.14). Which
+/// member it reads is known only per copy, so the field has no name yet — its
+/// type is a [`Ty::MemberOf`] — and each copy of the loop body rewrites it to
+/// the concrete member, a named field or a tuple position (see [`mono`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MemberPick {
+    pub param: DefId,
+}
+
+/// Bounds inference assumed for a [`Ty::MemberOf`] — the type of a `v.[m]`
+/// whose member is known only per copy — and that each copy checks once the
+/// member's type is substituted: `f(v.[m])` for `f :: func <U: Show>` needs
+/// the member to implement `Show`. Stamped by inference on the node the bound
+/// came from, and carried by lowering to the IR node built for it.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DeferredBounds(pub Vec<DeferredBound>);
+
+/// One bound of a [`DeferredBounds`]: `self_ty` implements `trait_def`,
+/// instantiated at `args`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeferredBound {
+    pub self_ty: Ty,
+    pub trait_def: DefId,
+    pub args: Vec<Ty>,
+}
+
+/// A conversion inference assumed between the type of a `v.[m]` and another
+/// type (§6.14): `t = t + v.[m]` with `t: i64` holds when the member is an
+/// `i64`, or an integer that widens to one. Stamped by inference on the
+/// converted node, which lowering wraps in an implicit `$cast`; each copy
+/// checks it once the member's type is substituted (see [`mono`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeferredCoerce {
+    pub from: Ty,
+    pub to: Ty,
+}
+
 /// A whole lowered program: the type definitions it declares, the constants and
 /// static regions it declares, and every function that had a body.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

@@ -854,8 +854,9 @@ f :: func <T> (n: usize) -> usize {
 
 #[test]
 fn a_comptime_for_over_types_iterates_scalars() {
-    // Each copy's variable is written as its literal, so the sequence holds
-    // numbers, `bool`s or `char`s.
+    // Each copy's variable is written as its literal, or carried as the
+    // description `type_info` built, so the sequence holds numbers, `bool`s,
+    // `char`s, members or variants.
     let src = "P :: struct { x: i32 }
 points :: #const func () -> [1]P { return .{ P { x: 1 } } }
 f :: func () {
@@ -864,19 +865,161 @@ f :: func () {
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("iterates numbers, `bool`s or `char`s"), "{d}");
+    assert!(
+        d.contains("iterates numbers, `bool`s, `char`s, members or variants"),
+        "{d}"
+    );
 }
 
 #[test]
-fn the_members_of_a_generic_parameter_are_refused() {
+fn a_comptime_for_over_the_members_of_a_generic_parameter_is_unrolled_per_copy() {
+    // `v.[m]` is typed once with the member opaque, and each copy reads the
+    // concrete member: an operator, a cast, a comparison through `Eq`, a
+    // trait method, a generic it is passed to, a write through a pointer and
+    // the description's fields all act on the member the copy names.
     let src = "{ type_info } :: import <core/reflect>
-f :: func <T> (v: T) {
-  comptime for m in type_info.<T>().members { }
+{ Eq } :: import <core/cmp>
+V :: struct { x: i32 }
+impl Eq for V { eq :: func (self: Self, rhs: Self) -> bool { return self.x == rhs.x } }
+Weigh :: trait { weight :: func (self: Self) -> i64 }
+impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+impl Weigh for V { weight :: func (self: Self) -> i64 { return 10 } }
+P :: struct { a: i32, v: V, b: u8 }
+T2 :: struct(i32, V)
+size :: func <U> (x: U) -> usize { return type_info.<U>().size }
+heavy :: func <U: Weigh> (x: U) -> i64 { return x.weight() }
+eq :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members {
+    if a.[m] != b.[m] { return false }
+  }
+  return true
+}
+ints :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members {
+    comptime match m.kind {
+      .Int | .Uint => { t = t + cast.<i64>(v.[m]) + 1 },
+      _ => { t = t + heavy(v.[m]) + v.[m].weight() }
+    }
+  }
+  return t
+}
+bump :: func <T> (p: *mut T) {
+  comptime for m in type_info.<T>().members {
+    comptime if m.index == 0 { p.[m] = p.[m] * 2 + 1 }
+    let n := size(p.[m]) + m.offset
+  }
+}
+run :: func () -> i64 {
+  let mut p := P { a: 1, v: V { x: 2 }, b: 3 }
+  bump(&mut p)
+  let mut t := ints(p) + ints(T2(4, V { x: 5 }))
+  if eq(p, p) && !eq(T2(1, V { x: 2 }), T2(1, V { x: 3 })) { t = t + 100 }
+  return t
+}
+main :: func () -> i32 { return cast.<i32>(run()) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+    // Every `v.[m]` was named in its copy.
+    struct Picks<'a>(&'a crate::ir::Meta, usize);
+    impl crate::ir::Visitor for Picks<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            let unnamed = matches!(&e.kind, crate::ir::ExprKind::Field { name, .. }
+                if name.as_str() == "[m]");
+            let opaque = self
+                .0
+                .ty(e.id)
+                .is_some_and(|t| matches!(t, crate::sema::ty::Ty::MemberOf { .. }));
+            if unnamed || opaque {
+                self.1 += 1;
+            }
+            crate::ir::walk_expr(self, e);
+        }
+    }
+    let mut picks = Picks(&s.ir_meta, 0);
+    for f in s.linked.funcs() {
+        crate::ir::Visitor::visit_function(&mut picks, f);
+    }
+    assert_eq!(picks.1, 0);
+}
+
+#[test]
+fn what_a_copy_does_with_its_member_is_checked_in_that_copy() {
+    // Inference assumes the member fits; each copy whose member does not is
+    // reported, at the instantiation, with the member's type.
+    let src = "{ type_info } :: import <core/reflect>
+N :: struct { s: str, b: bool, x: i32 }
+Weigh :: trait { weight :: func (self: Self) -> i64 }
+impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+heavy :: func <U: Weigh> (x: U) -> i64 { return x.weight() }
+total :: func <T> (v: T) -> i32 {
+  let mut t: i32 := 0
+  comptime for m in type_info.<T>().members { t = t + v.[m] }
+  return t
+}
+weights :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + heavy(v.[m]) + v.[m].weight() }
+  return t
+}
+less :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members { if a.[m] < b.[m] { return true } }
+  return false
+}
+casts :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + cast.<i64>(v.[m]) }
+  return t
+}
+run :: func () {
+  let n := N { s: \"a\", b: true, x: 1 }
+  let _ := total(n)
+  let _ := weights(n)
+  let _ := less(n, n)
+  let _ := casts(n)
 }
 ";
     let s = analyze1(src);
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("not supported yet"), "{d}");
+    assert!(
+        d.contains("expected `i32`, found `bool` in this copy"),
+        "{d}"
+    );
+    assert!(
+        d.contains("does not implement `Weigh`, which this call needs of the member"),
+        "{d}"
+    );
+    assert!(
+        d.contains("does not implement `Weigh`, which this call on the member needs"),
+        "{d}"
+    );
+    assert!(
+        d.contains("has no `<`: it does not implement `core.cmp.Ord`"),
+        "{d}"
+    );
+    assert!(d.contains("`cast` converts numbers"), "{d}");
+    // The `i32` member is fine everywhere: nothing names it.
+    assert!(!d.contains("found `i32`"), "{d}");
+}
+
+#[test]
+fn a_member_selected_per_copy_is_opaque_until_then() {
+    // What the member's own members or associated types are is not known
+    // while the body is typed once.
+    let src = "{ type_info } :: import <core/reflect>
+f :: func <T> (v: T) {
+  comptime for m in type_info.<T>().members { let x := v.[m].field }
+}
+g :: func <T> (v: T) {
+  comptime for i in 0..<type_info.<T>().size { let x := v.[i] }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("<member `m` of T>"), "{d}");
+    assert!(d.contains("`v.[m]` selects a member"), "{d}");
 }
 
 #[test]

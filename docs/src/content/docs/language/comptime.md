@@ -245,8 +245,64 @@ other packages too.
 
 The body is type-checked once, for every value of the loop variable, the way a
 generic function is checked once for every `T`. So the variable has to be an
-integer, `bool` or `char`, the sequence's type has to be known where the loop is
+integer, `bool`, `char` or a member or variant description, the sequence's type has to be known where the loop is
 written (write an array literal's type: `[2]usize { A, B }`), and a local `::`
 constant or function inside the body cannot use the variable.
 
-Looping over `type_info.<T>().members` with a generic `T` is not supported yet.
+## Looping over the members of a generic type
+
+`type_info.<T>().members` and `.variants` can be looped over when `T` is a
+generic parameter. Each instantiation gets one copy of the body per member of
+the type it is used with, and `v.[m]` is that member, at its own type:
+
+```nest
+{ type_info } :: import <core/reflect>
+
+sum_ints :: func <T> (v: T) -> i64 {
+  let mut total: i64 := 0
+  comptime for m in type_info.<T>().members {
+    comptime match m.kind {
+      .Int | .Uint => { total = total + v.[m] },
+      _ => {},
+    }
+  }
+  return total
+}
+
+equal :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members {
+    if a.[m] != b.[m] { return false }
+  }
+  return true
+}
+```
+
+`sum_ints(Point { x: 1, y: 2, visible: true })` adds `x` and `y` and skips
+`visible`; `equal` compares two values member by member, with each member's own
+`==`. This works for generic functions from other packages too.
+
+In each copy, `v.[m]` works the way the member itself would:
+
+- operators: `v.[m] + 1`, `a.[m] == b.[m]`, `a.[m] < b.[m]`. On a struct member
+  they call its `Add`, `Eq` or `Ord` impl;
+- `cast.<i64>(v.[m])`;
+- methods of a trait: `v.[m].weight()`, for a trait some impl implements;
+- passing it to a generic function, whose parameter type becomes the member's
+  type: `describe(v.[m])` with `describe :: func <U> (x: U)` can ask
+  `type_info.<U>()` about it;
+- using it where a known type is wanted, or putting a value of a known type
+  into it: `total = total + v.[m]` with `total: i64` works for any integer
+  member that fits in an `i64`;
+- writing it: `p.[m] = p.[m] * 2` through a pointer `p: *mut T`.
+
+`m` itself is a constant in each copy, so `m.name`, `m.offset` and `m.size` can
+be used in a `comptime if`, in a `comptime match` and at run time.
+
+The body is still checked only once, before the member types are known, so some
+things have to wait: what does not fit a member is reported for the type the
+function is used with, pointing at the line in the loop. A copy whose member is
+a `bool` cannot add `1` to it, a `str` member cannot be cast to a number, and a
+member without the trait a method or a generic needs is an error there. Use
+`comptime if` or `comptime match` on `m` to keep such lines out of the copies
+they do not fit. A member's own members (`v.[m].x`) and methods that do not
+come from a trait cannot be used inside such a loop.

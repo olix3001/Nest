@@ -464,6 +464,21 @@ pub enum Ty {
     /// `*opaque`. `std/c` calls it `c.void`, which is the name a C programmer
     /// looks for.
     Opaque,
+    /// The type of `v.[m]` in a `comptime for m in type_info.<T>().members`
+    /// unrolled per instantiation (§6.14): the member of `base` that the loop
+    /// variable `param` selects.
+    ///
+    /// The body is typed once, before any copy exists, so the member's type is
+    /// not known there: it is opaque, the way a type parameter is, except that
+    /// nothing bounds it. What the body does with it — an operator, a trait
+    /// method, a bound of a generic it is passed to, a cast — is assumed to
+    /// hold and checked in each copy, once monomorphization has substituted
+    /// the concrete member type (see `ir::mono`). Nothing past that point sees
+    /// one.
+    MemberOf {
+        base: Box<Ty>,
+        param: DefId,
+    },
     /// A type that could not be determined; a diagnostic was already reported.
     /// Unifies with anything so one error does not cascade.
     Error,
@@ -543,6 +558,7 @@ impl Ty {
             | Ty::Slice { inner, .. }
             | Ty::Array { inner, .. }
             | Ty::Spread(inner) => inner.mentions_error(),
+            Ty::MemberOf { base, .. } => base.mentions_error(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_error),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (Ty::mentions_error)(t)),
             Ty::Struct(fields) => fields.iter().any(|(_, t)| t.mentions_error()),
@@ -569,6 +585,7 @@ impl Ty {
             Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Spread(inner) => {
                 inner.mentions_var()
             }
+            Ty::MemberOf { base, .. } => base.mentions_var(),
             Ty::Array { len, inner, .. } => len.mentions_var() || inner.mentions_var(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_var),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (Ty::mentions_var)(t)),
@@ -589,6 +606,8 @@ impl Ty {
             Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Spread(inner) => {
                 inner.mentions_const_param()
             }
+            // The member a loop variable selects is substituted with it.
+            Ty::MemberOf { .. } => true,
             Ty::Array { len, inner, .. } => len.is_param() || inner.mentions_const_param(),
             Ty::Tuple(elems) => elems.iter().any(Ty::mentions_const_param),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| t.mentions_const_param()),
@@ -678,6 +697,11 @@ impl Ty {
             Ty::Void => "void".into(),
             Ty::Never => "never".into(),
             Ty::Opaque => "opaque".into(),
+            Ty::MemberOf { base, param } => format!(
+                "<member `{}` of {}>",
+                defs.get(*param).name,
+                base.display_with(defs, pinned)
+            ),
             // The pointer-sized integers print by their bare name. They are
             // `distinct` declarations in `core` like any other nominal (§3.1),
             // but they stand exactly where a primitive used to: every program
@@ -1101,6 +1125,10 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.name_literals(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.name_literals(&inner))),
+            Ty::MemberOf { base, param } => Ty::MemberOf {
+                base: Box::new(self.name_literals(&base)),
+                param,
+            },
             Ty::Dyn { def, assoc } => Ty::Dyn {
                 def,
                 assoc: assoc
@@ -1364,6 +1392,10 @@ impl InferCtxt {
             },
             Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| self.resolve(e)).collect()),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.resolve(&inner))),
+            Ty::MemberOf { base, param } => Ty::MemberOf {
+                base: Box::new(self.resolve(&base)),
+                param,
+            },
             Ty::Dyn { def, assoc } => Ty::Dyn {
                 def,
                 assoc: assoc
@@ -1604,6 +1636,9 @@ impl InferCtxt {
                 Ok(())
             }
             (Ty::Spread(x), Ty::Spread(y)) => self.unify(x, y),
+            (Ty::MemberOf { base: x, param: p }, Ty::MemberOf { base: y, param: q }) if p == q => {
+                self.unify(x, y)
+            }
             // Both sides are sorted by name, so equal field *sets* line up
             // position by position and a single zip decides it.
             (Ty::Struct(xs), Ty::Struct(ys))
@@ -1668,6 +1703,9 @@ impl InferCtxt {
         match self.kind(v) {
             TyVarKind::Int => match ty {
                 Ty::Int { .. } => {}
+                // A member selected per copy may be a number: each copy checks
+                // that it is one (see `Ty::MemberOf`).
+                Ty::MemberOf { .. } => {}
                 // A `distinct` type over an integer is one, for the purpose of
                 // what a literal may become (§2.4). Without this a `distinct`
                 // numeric would be unusable: every literal assigned to one would
@@ -1685,7 +1723,7 @@ impl InferCtxt {
                 _ => return Err((Ty::Var(v), ty.clone())),
             },
             TyVarKind::Float => match ty {
-                Ty::Float(_) => {}
+                Ty::Float(_) | Ty::MemberOf { .. } => {}
                 Ty::Nominal { def, .. }
                     if matches!(self.numeric_distincts.get(def), Some(Ty::Float(_))) => {}
                 Ty::Var(w) if self.kind(*w) == TyVarKind::Float => {}
@@ -1723,6 +1761,7 @@ impl InferCtxt {
             | Ty::Slice { inner, .. }
             | Ty::Array { inner, .. }
             | Ty::Spread(inner) => self.occurs(v, &inner),
+            Ty::MemberOf { base, .. } => self.occurs(v, &base),
             Ty::Tuple(elems) => elems.iter().any(|e| self.occurs(v, e)),
             Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| (|e| self.occurs(v, e))(t)),
             Ty::Struct(fields) => fields.iter().any(|(_, t)| self.occurs(v, t)),
@@ -1810,6 +1849,10 @@ impl InferCtxt {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.finalize(&inner, on_ambiguous))),
+            Ty::MemberOf { base, param } => Ty::MemberOf {
+                base: Box::new(self.finalize(&base, on_ambiguous)),
+                param,
+            },
             Ty::Struct(fields) => Ty::Struct(
                 fields
                     .iter()

@@ -781,6 +781,8 @@ impl Cx<'_> {
             // stand-in a name with no shape behind it already gets, so LIR
             // learns no new case for a type no slot can hold.
             Ty::Opaque => LirTy::Void,
+            // Substituted by monomorphization before anything is lowered.
+            Ty::MemberOf { .. } => LirTy::Void,
             // A literal's type survives only until inference is done with it
             // (§6.5); one here is a fold that did not happen, and the widest
             // machine type is the honest answer.
@@ -2427,6 +2429,13 @@ impl<'a, 'c> Lowerer<'a, 'c> {
             // Monomorphization replaced every one of these with the literal the
             // instantiation chose. One still here is a program that did not get
             // that far.
+            // A `comptime for` variable no literal writes — a member's
+            // description — carries its value on the read.
+            ExprKind::ConstParam(_) if self.cx.meta.get::<ConstValue>(e.id).is_some() => {
+                let v = self.cx.meta.get::<ConstValue>(e.id)?;
+                let ty = self.cx.ty_of(e.id);
+                Some(Rvalue::Use(self.const_operand(&v, &ty, None)))
+            }
             ExprKind::ConstParam(_) => Some(Rvalue::Use(Operand::Const(Constant::Undef))),
             // `&x` and `&mut x` are one instruction: what the second permits was
             // decided in sema, and no target has two kinds of address (§9).
