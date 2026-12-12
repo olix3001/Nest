@@ -359,9 +359,9 @@ future option.
     It matters to the user, so don't design it out.
   - `ti :: type_info.<T>()` usable as a local constant (also in generics).
   - Needs `str ==` `#const`.
-- **Push point (user, 2026-12-12):** when 4d.4b is fully done (b.1–b.3),
-  merge `step-4d4` into main and push origin main (then bump zed `rev`);
-  then continue with the 4d.4a gaps.
+- **4d.4b merged and pushed** (2026-12-12, main 711c307; core, std 37/37 +
+  1/1, twig 23/23 pass). Next: the 4d.4a gaps on a new branch from main,
+  then 4d.4c. Open trait gaps (4d.4b.1/b.2 entries) not scheduled yet.
 - **4d.4b.1 done** (be72e95, branch `step-4d4`): `<trait Tr>` on functions.
   `DefKind::TraitParam`, `GenericArg::Trait` in `Instantiation`, passed
   explicitly (`f.<Show, i32>(x)`, never inferred); a fn with a trait param
