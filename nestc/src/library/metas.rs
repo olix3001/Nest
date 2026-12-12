@@ -15,12 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::common::meta::MetaStore;
 use crate::common::source::FileSpan;
 use crate::ir::const_eval::ConstValue;
-use crate::ir::{Boxed, DefaultValue, ImplicitCast, SpreadArgs};
+use crate::ir::{
+    Boxed, ComptimeBranch, ComptimeLoop, DefaultValue, DeferredBounds, DeferredCoerce,
+    ImplicitCast, MemberCall, MemberField, MemberPick, SpreadArgs,
+};
 use crate::sema::def::Directive;
 use crate::sema::infer::{
     ArgOrder, ClosureSig, Coercion, ConstSlotReported, DistinctRecv, DynCoerce, FuncCall,
     FuncCallMethod, Generics, IndexWrite, Instantiation, MethodRes, OpResolution, OpaqueTy,
-    RangeReported, SliceCoerce, StaticTraitSelf, TyPathReported, Upcast, VariantTag,
+    PayloadOrder, RangeReported, SliceCoerce, StaticTraitSelf, TyPathReported, Upcast, VariantTag,
 };
 use crate::sema::ty::Ty;
 use crate::sema::{
@@ -87,6 +90,13 @@ persisted! {
     DefaultValue(DefaultValue),
     ImplicitCast(ImplicitCast),
     SpreadArgs(SpreadArgs),
+    ComptimeBranch(ComptimeBranch),
+    ComptimeLoop(ComptimeLoop),
+    MemberPick(MemberPick),
+    MemberField(MemberField),
+    MemberCall(MemberCall),
+    DeferredBounds(DeferredBounds),
+    DeferredCoerce(DeferredCoerce),
     Generics(Generics),
     Instantiation(Instantiation),
     MethodRes(MethodRes),
@@ -97,6 +107,7 @@ persisted! {
     Upcast(Upcast),
     DistinctRecv(DistinctRecv),
     ArgOrder(ArgOrder),
+    PayloadOrder(PayloadOrder),
     IndexWrite(IndexWrite),
     RangeReported(RangeReported),
     ConstSlotReported(ConstSlotReported),

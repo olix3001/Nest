@@ -48,7 +48,7 @@ pub const MAGIC: &[u8; 8] = b"NESTMETA";
 
 /// The layout of what follows the magic. Raised whenever anything written
 /// changes shape, so an old library is refused by name rather than misread.
-pub const FORMAT: u32 = 25;
+pub const FORMAT: u32 = 31;
 
 /// What a reader checks before it reads anything else.
 #[derive(Debug, Serialize, Deserialize)]
@@ -503,6 +503,33 @@ main :: func () {
         );
     }
 
+    /// A `comptime` form reads a library's constants and the members and
+    /// variants of its types from what the library recorded, having no tree
+    /// for them. Each surviving copy compiles, and the dead branch — which
+    /// names nothing that exists — is never resolved.
+    #[test]
+    fn a_comptime_form_reads_a_library() {
+        let (session, file) = program(
+            r#"{ type_info } :: import <core/reflect>
+{ SIDES, NAME, Square, Either } :: import <shapes>
+
+main :: func () {
+    let mut n := 0
+    comptime if SIDES == 6 && NAME == "circle" { n = n + 1 } else { n = missing }
+    comptime for m in type_info.<Square>().members {
+        comptime if m.name != "side" { n = missing }
+    }
+    comptime for v in type_info.<Either>().variants {
+        comptime if v.index == 0 && v.name != "left" { n = missing }
+        comptime if v.index == 1 && v.name != "right" { n = missing }
+    }
+}
+"#,
+            &[core(), shapes()],
+        );
+        clean(&session, file);
+    }
+
     /// A constant is an **array length** in another package, folded expression
     /// included: that needs the value, not the type.
     #[test]
@@ -765,6 +792,352 @@ main :: func () {
             &[core(), shapes()],
         );
         clean(&session, file);
+    }
+
+    /// A `comptime if` / `comptime match` over a generic parameter travels in
+    /// the library's IR undecided, and each instantiation this program asks
+    /// for keeps its own branch.
+    #[test]
+    fn a_comptime_form_in_a_library_generic_is_decided_here() {
+        let widths = library(
+            "widths",
+            r#"{ size_of } :: import <core/mem>
+
+@public width :: func <T> () -> i32 {
+    comptime if size_of.<T>() == 1 { return 11 } else { return 44 }
+}
+
+@public pick :: func <const N: usize> () -> i32 {
+    return comptime match N { 0 => 100, n => cast.<i32>(n) }
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"w :: import <widths>
+
+main :: func () -> i32 {
+    return w.width.<u8>() + w.width.<i64>() + w.pick.<0>() + w.pick.<5>()
+}
+"#,
+            &[core(), &widths],
+        );
+        clean(&session, file);
+        // What each instantiation returns, read off its body: the literal of
+        // the branch it kept, and nothing of the other.
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("width") || inst.name.contains("pick") {
+                let mut lits = Vec::new();
+                collect_ints(f.body.as_ref().unwrap(), &mut lits);
+                seen.push((inst.name.clone(), lits));
+            }
+        }
+        seen.sort();
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, lits: &[i64]| {
+            seen.iter()
+                .any(|(n, l)| n.contains(name) && l.as_slice() == lits)
+        };
+        assert!(has("width.<u8>", &[11]), "{names:#?}");
+        assert!(has("width.<i64>", &[44]), "{names:#?}");
+        assert!(has("pick.<0>", &[100]), "{names:#?}");
+        assert!(has("pick.<5>", &[5]), "{names:#?}");
+    }
+
+    /// A `comptime for` over a library generic's `const` parameter travels in
+    /// the library's IR as written, and each instantiation unrolls it here.
+    #[test]
+    fn a_comptime_loop_in_a_library_generic_is_unrolled_here() {
+        let steps = library(
+            "steps",
+            r#"{ size_of } :: import <core/mem>
+
+@public steps :: func <const N: usize> () -> usize {
+    let mut t: usize := 0
+    comptime for i in 0..<N {
+        comptime if i == 1 { t = t + 70 } else { t = t + i }
+    }
+    return t
+}
+
+@public bytes :: func <T> () -> usize {
+    let mut t: usize := 0
+    comptime for i in 0..<size_of.<T>() { t = t + 3 }
+    return t
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"s :: import <steps>
+
+main :: func () -> i32 {
+    return cast.<i32>(s.steps.<3>() + s.bytes.<u16>())
+}
+"#,
+            &[core(), &steps],
+        );
+        clean(&session, file);
+        // Each instantiation's body holds one copy per value: the literal the
+        // variable became, or what the `comptime if` kept for it.
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("steps") || inst.name.contains("bytes") {
+                let mut lits = Vec::new();
+                collect_ints(f.body.as_ref().unwrap(), &mut lits);
+                seen.push((inst.name.clone(), lits));
+            }
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, lits: &[i64]| {
+            seen.iter()
+                .any(|(n, l)| n.contains(name) && l.as_slice() == lits)
+        };
+        assert!(has("steps.<3>", &[0, 0, 70, 2]), "{names:#?}");
+        assert!(has("bytes.<u16>", &[0, 3, 3]), "{names:#?}");
+    }
+
+    /// A `comptime for` over the members of a library generic's parameter
+    /// travels in the library's IR typed once, `v.[m]` opaque, and each
+    /// instantiation here reads the members of the type it is given.
+    #[test]
+    fn a_member_loop_in_a_library_generic_reads_the_members_here() {
+        let refl = library(
+            "refl",
+            r#"{ type_info } :: import <core/reflect>
+
+@public sum_ints :: func <T> (v: T) -> i64 {
+    let mut t: i64 := 0
+    comptime for m in type_info.<T>().members {
+        comptime match m.kind {
+            .Int | .Uint => { t = t + cast.<i64>(v.[m]) },
+            _ => {},
+        }
+    }
+    return t
+}
+
+@public eq :: func <T> (a: T, b: T) -> bool {
+    comptime for m in type_info.<T>().members {
+        if a.[m] != b.[m] { return false }
+    }
+    return true
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"r :: import <refl>
+
+P :: struct { x: i32, ok: bool, y: u8 }
+
+main :: func () -> i32 {
+    let p := P { x: 40, ok: true, y: 2 }
+    if r.eq(p, p) { return cast.<i32>(r.sum_ints(p)) }
+    return 0
+}
+"#,
+            &[core(), &refl],
+        );
+        clean(&session, file);
+        // Each instantiation reads `P`'s own fields by name.
+        struct Fields<'a>(&'a mut Vec<String>);
+        impl crate::ir::Visitor for Fields<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Field { name, .. } = &e.kind {
+                    self.0.push(name.to_string());
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("sum_ints") || inst.name.contains(".eq.<") {
+                let mut fields = Vec::new();
+                crate::ir::Visitor::visit_function(&mut Fields(&mut fields), f);
+                seen.push((inst.name.clone(), fields));
+            }
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, fields: &[&str]| {
+            seen.iter().any(|(n, l)| {
+                n.contains(name) && l.iter().map(String::as_str).eq(fields.iter().copied())
+            })
+        };
+        assert!(has("sum_ints.<", &["x", "y"]), "{names:#?}");
+        assert!(has("eq.<", &["x", "x", "ok", "ok", "y", "y"]), "{names:#?}");
+    }
+
+    /// What a library generic reaches from a member — a field of it, a method
+    /// of it — travels unresolved and is looked up here on the member's type,
+    /// a method this program declares included.
+    #[test]
+    fn a_library_member_loop_reaches_through_the_members_here() {
+        let refl = library(
+            "refl",
+            r#"{ type_info } :: import <core/reflect>
+
+@public bump_all :: func <T> (p: *mut T) -> i64 {
+    let mut t: i64 := 0
+    comptime for m in type_info.<T>().members {
+        p.[m].bump(3)
+        t = t + cast.<i64>(p.[m].x)
+    }
+    return t
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"r :: import <refl>
+
+V :: struct { x: i32 }
+impl V { bump :: func (self: *mut Self, by: i32) { self.x = self.x + by } }
+P :: struct { a: V, b: V }
+
+main :: func () -> i32 {
+    let mut p := P { a: V { x: 1 }, b: V { x: 2 } }
+    return cast.<i32>(r.bump_all(&mut p))
+}
+"#,
+            &[core(), &refl],
+        );
+        clean(&session, file);
+        struct Calls<'a>(&'a crate::sema::def::DefTable, &'a mut Vec<String>);
+        impl crate::ir::Visitor for Calls<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Field { name, .. } = &e.kind {
+                    self.1.push(name.to_string());
+                }
+                if let crate::ir::ExprKind::Call { callee, .. } = &e.kind
+                    && let crate::ir::ExprKind::Global(d) = &callee.kind
+                {
+                    self.1.push(format!("{}()", self.0.get(*d).name));
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            if inst.name.contains("bump_all") {
+                crate::ir::Visitor::visit_function(&mut Calls(&session.defs, &mut seen), f);
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "bump()", "a", "add()", "x", "a", "bump()", "b", "add()", "x", "b"
+            ],
+            "{seen:#?}"
+        );
+    }
+
+    /// A type dependent `comptime` body in a library generic travels typed
+    /// once, its values of `T` opaque, and each instantiation here checks the
+    /// copies that keep it: a field, an operator, a payload constant.
+    #[test]
+    fn a_library_comptime_body_is_checked_per_copy_here() {
+        let per = library(
+            "per",
+            r#"{ type_info } :: import <core/reflect>
+
+@public bump :: func <T> (v: T) -> T {
+    comptime match type_info.<T>().kind {
+        .Int => { return v + 1 },
+        _ => { return v },
+    }
+}
+
+@public xof :: func <T> (v: T) -> i32 {
+    comptime match type_info.<T>().kind {
+        .Struct => { return v.x },
+        _ => { return 0 },
+    }
+}
+
+@public width :: func <T> (v: T) -> usize {
+    comptime match type_info.<T>().kind {
+        .Array(n, _) => { return n + 1000 },
+        _ => { return 0 },
+    }
+}
+"#,
+            &[core()],
+        );
+        let (session, file) = program(
+            r#"p :: import <per>
+
+P :: struct { x: i32 }
+
+main :: func () -> i32 {
+    let a: [3]u8 := .{ 1, 2, 3 }
+    let w := cast.<i32>(p.width(a) + p.width(true))
+    return p.bump(cast.<i32>(1)) + p.xof(P { x: 5 }) + p.xof(true) + w
+}
+"#,
+            &[core(), &per],
+        );
+        clean(&session, file);
+        struct Seen<'a>(&'a mut Vec<String>);
+        impl crate::ir::Visitor for Seen<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                match &e.kind {
+                    crate::ir::ExprKind::Field { name, .. } => self.0.push(name.to_string()),
+                    crate::ir::ExprKind::Binary { .. } => self.0.push("binary".into()),
+                    crate::ir::ExprKind::Lit(crate::parser::ast::Lit::Int(n)) => {
+                        self.0.push(n.to_string())
+                    }
+                    _ => {}
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        let mut seen = Vec::new();
+        for f in session.linked.funcs() {
+            let Some(inst) = session.ir_meta.get::<crate::ir::mono::Instance>(f.id) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            crate::ir::Visitor::visit_function(&mut Seen(&mut parts), f);
+            seen.push((inst.name.to_string(), parts));
+        }
+        let names: Vec<String> = seen.iter().map(|(n, l)| format!("{n}: {l:?}")).collect();
+        let has = |name: &str, parts: &[&str]| {
+            seen.iter().any(|(n, l)| {
+                n.ends_with(name) && l.iter().map(String::as_str).eq(parts.iter().copied())
+            })
+        };
+        assert!(has("bump.<i32>", &["binary", "1"]), "{names:#?}");
+        assert!(has("xof.<P>", &["x"]), "{names:#?}");
+        assert!(has("xof.<bool>", &["0"]), "{names:#?}");
+        assert!(has("width.<[3]u8>", &["3", "1000"]), "{names:#?}");
+        assert!(has("width.<bool>", &["0"]), "{names:#?}");
+    }
+
+    fn collect_ints(block: &crate::ir::Block, out: &mut Vec<i64>) {
+        struct Ints<'a>(&'a mut Vec<i64>);
+        impl crate::ir::Visitor for Ints<'_> {
+            fn visit_expr(&mut self, e: &crate::ir::Expr) {
+                if let crate::ir::ExprKind::Lit(crate::parser::ast::Lit::Int(n)) = &e.kind {
+                    self.0.push(i64::try_from(n.clone()).unwrap_or(-1));
+                }
+                crate::ir::walk_expr(self, e);
+            }
+        }
+        crate::ir::Visitor::visit_block(&mut Ints(out), block);
     }
 
     /// A bound's **arguments** travel with the parameter.

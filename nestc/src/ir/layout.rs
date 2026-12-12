@@ -444,7 +444,9 @@ impl<'a> Layouts<'a> {
             Ty::ComptimeInt | Ty::ComptimeFloat | Ty::ComptimeStr => {
                 Err(LayoutError::Comptime(self.show(ty)))
             }
-            Ty::Var(_) | Ty::Error | Ty::Spread(_) => Err(LayoutError::Unknown(self.show(ty))),
+            Ty::Var(_) | Ty::Error | Ty::Spread(_) | Ty::Deferred { .. } => {
+                Err(LayoutError::Unknown(self.show(ty)))
+            }
         }
     }
 

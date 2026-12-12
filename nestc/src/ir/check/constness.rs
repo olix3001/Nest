@@ -81,6 +81,15 @@ pub fn check_only(
         }
     }
 
+    // The condition of every `comptime if` / `comptime match` left for
+    // monomorphization to decide: it is evaluated in each instantiation, so it
+    // has to be something the const evaluator can run. Said once, at the
+    // generic body, rather than once per instantiation.
+    for func in only.iter().filter_map(|&d| linked.get(d)) {
+        let Some(body) = &func.body else { continue };
+        cx.walk(body, &mut |e| cx.check_comptime_branch(e, out));
+    }
+
     // Default arguments, at their declarations. Each is checked exactly once,
     // whether the function is called never, once or a hundred times — the
     // mistake is in the declaration, and reporting it per call site would turn
@@ -189,6 +198,32 @@ impl Cx<'_> {
         }
     }
 
+    /// A `comptime if` condition, `comptime match` scrutinee or `comptime for`
+    /// sequence must be a constant expression.
+    fn check_comptime_branch(&self, e: &Expr, out: &mut Vec<Diagnostic>) {
+        let looped = self.meta.has::<crate::ir::ComptimeLoop>(e.id);
+        if !looped && !self.meta.has::<crate::ir::ComptimeBranch>(e.id) {
+            return;
+        }
+        let (what, value) = match &e.kind {
+            ExprKind::If { cond, .. } if looped => ("sequence of a `comptime for`", cond),
+            ExprKind::If { cond, .. } => ("condition of a `comptime if`", cond),
+            ExprKind::Match { scrutinee, .. } => ("value of a `comptime match`", scrutinee),
+            _ => return,
+        };
+        if let Some((at, why)) = self.non_const(value) {
+            let mut d = Diagnostic::error(format!(
+                "the {what} must be known while compiling, but {why}"
+            ));
+            if let Some(span) = self.meta.span(at) {
+                d = d.with_primary(span, "not a constant expression");
+            }
+            out.push(d.with_note(
+                "it may read constants, `const` generic parameters, `size_of`, `align_of`, `type_info`, `type_id` and calls to `#const` functions (§6.14)",
+            ));
+        }
+    }
+
     /// The innermost part of `e` that is not a constant expression, and why.
     fn non_const(&self, e: &Expr) -> Option<(IrId, String)> {
         // A default that reads a parameter of the function being declared is
@@ -274,6 +309,10 @@ impl Cx<'_> {
             ExprKind::Ref { place, .. } => self
                 .non_const(place)
                 .or(Some((e.id, "taking an address is not constant".into()))),
+            // A compile-time pointer — a `comptime match` arm's `.Ptr(inner)`,
+            // or one held in a field of such a constant (`m.info.*`) — points
+            // into the comptime heap, which is readable while compiling.
+            ExprKind::Deref { base } if rooted_in_const_param(base) => None,
             ExprKind::Deref { base } => self.non_const(base).or(Some((
                 e.id,
                 "reading through a pointer is not constant".into(),
@@ -347,5 +386,17 @@ impl Cx<'_> {
     fn visit(&self, e: &Expr, f: &mut impl FnMut(&Expr)) {
         f(e);
         super::children_of(e, &mut |c| self.visit(c, f));
+    }
+}
+
+/// Whether `e` is a `const` parameter, or a field (or tuple position) of one,
+/// read through any pointers in between: a value of the comptime heap.
+fn rooted_in_const_param(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ConstParam(_) => true,
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleIndex { base, .. }
+        | ExprKind::Deref { base } => rooted_in_const_param(base),
+        _ => false,
     }
 }

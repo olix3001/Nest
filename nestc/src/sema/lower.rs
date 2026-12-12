@@ -50,8 +50,8 @@ use super::decl::{DeclTable, Decls};
 use super::def::{DefId, DefKind, DefTable, LangItems};
 use super::infer::{
     ArgOrder, Coercion, DistinctRecv, DynCoerce, FuncCall, FuncCallDeref, FuncCallMethod, Generics,
-    Instantiation, MethodDispatch, MethodRes, Promoted, RangeReported, RecvAdjust, SliceCoerce,
-    Upcast,
+    Instantiation, MethodDispatch, MethodRes, PayloadOrder, Promoted, RangeReported, RecvAdjust,
+    SliceCoerce, Upcast,
 };
 use super::infer::{OpResolution, StaticTraitSelf};
 use super::ty::Ty;
@@ -222,7 +222,26 @@ impl Lowerer<'_> {
     fn expr(&self, node: NodeId, ty: Ty, kind: ExprKind) -> Expr {
         let id = self.id(node);
         self.meta.set_ty(id, ty);
+        // Bounds assumed of a member known only per copy, checked in each.
+        if let Some(b) = self.ast.meta::<crate::ir::DeferredBounds>(node) {
+            self.meta.set(id, b);
+        }
+        if let Some(c) = self.ast.meta::<crate::ir::DeferredCoerce>(node) {
+            self.meta.set(id, c);
+        }
+        if let Some(f) = self.ast.meta::<crate::ir::MemberField>(node) {
+            self.meta.set(id, f);
+        }
         Expr { id, kind }
+    }
+
+    /// `e`, marked as a `comptime if` / `comptime match` monomorphization
+    /// decides, when name resolution kept `node` for it to decide.
+    fn comptime_branch(&self, node: NodeId, e: Expr) -> Expr {
+        if self.ast.has_meta::<crate::ir::ComptimeBranch>(node) {
+            self.meta.set(e.id, crate::ir::ComptimeBranch);
+        }
+        e
     }
 
     /// The type of an already-built expression.
@@ -931,6 +950,33 @@ impl Lowerer<'_> {
                 let ty = self.meta.ty_or_error(b.id);
                 self.expr(node, ty, ExprKind::Block(b))
             }
+            // A number literal typed as a value known only per copy (`return 0`
+            // from a `-> T` in a type dependent `comptime` body) stays untyped
+            // under the conversion each copy checks it can make (see
+            // `ir::mono`).
+            NodeKind::Lit(lit @ (Lit::Int(_) | Lit::Float(_)))
+                if matches!(ty, Ty::Deferred { .. }) =>
+            {
+                let untyped = match lit {
+                    Lit::Int(_) => Ty::ComptimeInt,
+                    _ => Ty::ComptimeFloat,
+                };
+                let value = Expr {
+                    id: self.id(node),
+                    kind: ExprKind::Lit(lit),
+                };
+                self.meta.set_ty(value.id, untyped);
+                let cast = self.expr(
+                    node,
+                    ty,
+                    ExprKind::Intrinsic {
+                        name: Symbol::new("cast"),
+                        args: vec![value],
+                    },
+                );
+                self.meta.set(cast.id, ImplicitCast);
+                cast
+            }
             NodeKind::Lit(lit) => self.expr(node, ty, ExprKind::Lit(lit)),
             NodeKind::Path { .. } => self.lower_name(node, ty),
             NodeKind::Closure { .. } => self.lower_closure(node, ty),
@@ -976,14 +1022,19 @@ impl Lowerer<'_> {
                 // `Expr::Field` a named access does, so every later stage reads
                 // the offset off the struct's own definition (directives
                 // included) rather than re-deriving it positionally.
-                if let Some(def) = self.resolved_def(node) {
+                //
+                // A position of a member known only per copy is a field each
+                // copy resolves (see `ir::MemberField`).
+                let member = self.ast.meta::<crate::ir::MemberField>(node).is_some();
+                let def = self.resolved_def(node);
+                if def.is_some() || member {
                     return self.expr(
                         node,
                         ty,
                         ExprKind::Field {
                             base: Box::new(base),
                             name: Symbol::new(&index.to_string()),
-                            def: Some(def),
+                            def,
                         },
                     );
                 }
@@ -1106,6 +1157,34 @@ impl Lowerer<'_> {
             //
             // The `None` arm is a base whose type was already in error: there is
             // no impl to name, and inference has reported it.
+            // `v.[m]` over the members of a generic parameter: a field with no
+            // name yet, which each copy of the loop body names (see
+            // `ir::MemberPick`).
+            NodeKind::Index { base, index }
+                if self
+                    .ast
+                    .meta::<crate::parser::ast::MemberSelect>(node)
+                    .is_some() =>
+            {
+                let base = self.lower_expr(base);
+                let base = self.autoderef(base);
+                let e = self.expr(
+                    node,
+                    ty,
+                    ExprKind::Field {
+                        base: Box::new(base),
+                        name: Symbol::new("[m]"),
+                        def: None,
+                    },
+                );
+                if let (Some(param), Ty::Deferred { .. }) =
+                    (self.resolved_def(index), self.meta.ty_or_error(e.id))
+                {
+                    let param = self.defs.resolve_alias(param);
+                    self.meta.set(e.id, crate::ir::MemberPick { param });
+                }
+                e
+            }
             NodeKind::Index { base, index } => match self.ast.meta::<OpResolution>(node) {
                 Some(res) => self.lower_index_call(node, res, base, index, ty),
                 None => self.expr(node, ty, ExprKind::Error),
@@ -1145,7 +1224,7 @@ impl Lowerer<'_> {
                 let cond = self.lower_expr(cond);
                 let then = self.lower_block(then);
                 let els = els.map(|e| self.lower_block(e));
-                self.expr(
+                let e = self.expr(
                     node,
                     ty,
                     ExprKind::If {
@@ -1153,7 +1232,32 @@ impl Lowerer<'_> {
                         then,
                         els,
                     },
-                )
+                );
+                self.comptime_branch(node, e)
+            }
+            // A `comptime for` monomorphization unrolls (the only `for` left
+            // after desugaring): an `if` whose condition is the sequence and
+            // whose body runs zero or more times (see `ir::ComptimeLoop`).
+            NodeKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                let cond = self.lower_expr(iter);
+                let then = self.lower_block(body);
+                let e = self.expr(
+                    node,
+                    ty,
+                    ExprKind::If {
+                        cond: Box::new(cond),
+                        then,
+                        els: None,
+                    },
+                );
+                if let Some(param) = self.def_of(pattern) {
+                    self.meta.set(e.id, crate::ir::ComptimeLoop { param });
+                }
+                e
             }
             NodeKind::IfMatch {
                 pattern,
@@ -1196,7 +1300,8 @@ impl Lowerer<'_> {
                     .iter()
                     .filter_map(|&a| self.lower_match_arm(a))
                     .collect();
-                self.expr(node, ty, ExprKind::Match { scrutinee, arms })
+                let e = self.expr(node, ty, ExprKind::Match { scrutinee, arms });
+                self.comptime_branch(node, e)
             }
             NodeKind::Loop { body } => {
                 let body = self.lower_block(body);
@@ -1243,6 +1348,9 @@ impl Lowerer<'_> {
         };
         if let Some(m) = self.ast.meta::<FuncCallMethod>(head) {
             return self.lower_func_call_method(node, head, m, args, ty);
+        }
+        if let Some(m) = self.ast.meta::<crate::ir::MemberCall>(head) {
+            return self.lower_member_call(node, head, m, args, ty);
         }
         if let Some(res) = self.ast.meta::<MethodRes>(head) {
             return self.lower_method_call(node, head, res, args, ty);
@@ -1644,6 +1752,41 @@ impl Lowerer<'_> {
             },
         );
         self.meta.set(call.id, crate::ir::SpreadArgs);
+        call
+    }
+
+    /// `v.[m].name(args)` on a member known only per copy: a call whose
+    /// callee is a placeholder and whose first argument is the receiver as
+    /// written. Each copy finds the method and adjusts the receiver and the
+    /// arguments to it (see [`crate::ir::MemberCall`]).
+    fn lower_member_call(
+        &mut self,
+        node: NodeId,
+        callee: NodeId,
+        m: crate::ir::MemberCall,
+        args: &[NodeId],
+        ty: Ty,
+    ) -> Expr {
+        let NodeKind::FieldAccess { base, .. } = self.ast.node(callee).kind.clone() else {
+            return self.expr(node, ty, ExprKind::Error);
+        };
+        let recv = self.lower_expr(base);
+        let slots: Vec<Option<NodeId>> = args.iter().copied().map(Some).collect();
+        let mut all = vec![recv];
+        all.extend(self.lower_args(None, &slots, node));
+        // Nothing to call yet, and not an error either: an empty tuple.
+        let placeholder = self.expr(callee, Ty::Void, ExprKind::Tuple { elems: Vec::new() });
+        let call = self.expr(
+            node,
+            ty,
+            ExprKind::Call {
+                callee: Box::new(placeholder),
+                args: all,
+                builtin: None,
+                dispatch: Dispatch::Static,
+            },
+        );
+        self.meta.set(call.id, m);
         call
     }
 
@@ -2167,7 +2310,7 @@ impl Lowerer<'_> {
             NodeKind::LitPat(lit) => PatternKind::Lit(lit),
             NodeKind::VariantPat { name, args } => PatternKind::Variant {
                 name,
-                sub: self.lower_variant_pat_args(&args),
+                sub: self.lower_variant_pat_args(node, &args),
             },
             NodeKind::TuplePat { elems } => {
                 PatternKind::Tuple(elems.iter().map(|&e| self.lower_pattern(e)).collect())
@@ -2265,30 +2408,54 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lower_variant_pat_args(&mut self, args: &VariantPatArgs) -> Vec<Pattern> {
+    fn lower_variant_pat_args(&mut self, node: NodeId, args: &VariantPatArgs) -> Vec<Pattern> {
         match args {
             VariantPatArgs::None => vec![],
             VariantPatArgs::Tuple(ids) => ids.iter().map(|&p| self.lower_pattern(p)).collect(),
+            // A record payload is matched by position below: the fields the
+            // pattern names go where the variant declares them, whatever order
+            // they are written in, and a field it leaves out matches anything.
+            VariantPatArgs::Record { .. }
+                if let Some(order) = self.ast.meta::<PayloadOrder>(node) =>
+            {
+                let order = order.0.clone();
+                order
+                    .into_iter()
+                    .map(|f| match f {
+                        Some(f) => self.lower_record_pat_field(f),
+                        None => Pattern {
+                            id: self.derived(self.id(node)),
+                            kind: PatternKind::Wildcard,
+                        },
+                    })
+                    .collect()
+            }
             VariantPatArgs::Record { fields, .. } => fields
                 .iter()
-                .map(|&f| match self.ast.node(f).kind.clone() {
-                    NodeKind::FieldPat {
-                        pattern: Some(p), ..
-                    } => self.lower_pattern(p),
-                    NodeKind::FieldPat {
-                        name,
-                        pattern: None,
-                        ..
-                    } => {
-                        let kind = match self.def_of(f) {
-                            Some(def) => PatternKind::Binding { def, name },
-                            None => PatternKind::Wildcard,
-                        };
-                        self.pat(f, kind)
-                    }
-                    _ => self.pat(f, PatternKind::Wildcard),
-                })
+                .map(|&f| self.lower_record_pat_field(f))
                 .collect(),
+        }
+    }
+
+    /// One field of a record variant pattern: its own pattern, or the name it
+    /// binds when written shorthand.
+    fn lower_record_pat_field(&mut self, f: NodeId) -> Pattern {
+        match self.ast.node(f).kind.clone() {
+            NodeKind::FieldPat {
+                pattern: Some(p), ..
+            } => self.lower_pattern(p),
+            NodeKind::FieldPat {
+                name,
+                pattern: None,
+                ..
+            } => {
+                let kind = match self.def_of(f) {
+                    Some(def) => PatternKind::Binding { def, name },
+                    None => PatternKind::Wildcard,
+                };
+                self.pat(f, kind)
+            }
+            _ => self.pat(f, PatternKind::Wildcard),
         }
     }
 

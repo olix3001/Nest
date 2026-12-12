@@ -95,6 +95,7 @@ pub mod link;
 pub mod meta;
 pub mod mono;
 pub mod pretty;
+pub mod reflect;
 pub mod reveal;
 
 pub use const_eval::ConstValue;
@@ -143,6 +144,96 @@ pub struct ImplicitCast;
 /// lowering does, once the tuple has a place to be read from.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SpreadArgs;
+
+/// Marks an [`ExprKind::If`] or [`ExprKind::Match`] written `comptime if` /
+/// `comptime match` whose condition or scrutinee needs types to be decided —
+/// a generic parameter, `size_of.<T>()`, a `#const` call (§6.14).
+///
+/// Every branch is resolved, typed and lowered like a run-time one, and the
+/// checks before monomorphization see them as such; the condition is a
+/// constant expression (see [`check::constness`]). Monomorphization evaluates
+/// it in each instantiation, where every type is known, and keeps only the
+/// branch it chooses (see [`mono`]), so no marked node reaches code generation.
+///
+/// Name resolution stamps the same marker on the AST node it keeps — on a
+/// `comptime for` too, which lowers to a [`ComptimeLoop`].
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ComptimeBranch;
+
+/// Marks a `comptime for` whose sequence needs types to be known — a range
+/// bounded by a `const` generic parameter, `size_of.<T>()`, a `#const` call
+/// (§6.14). It is carried by an [`ExprKind::If`] without `else`: `cond` is the
+/// sequence and `then` the body, which runs zero or more times and whose
+/// `break` and `continue` belong to the enclosing loop — which is what the
+/// checks before monomorphization see.
+///
+/// The body is typed and lowered once, with the loop variable as the `const`
+/// parameter `param`. Monomorphization evaluates the sequence in each
+/// instantiation and replaces the node with one copy of the body per value,
+/// `param` substituted by it (see [`mono`]), so no marked node reaches code
+/// generation.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ComptimeLoop {
+    pub param: DefId,
+}
+
+/// Marks the [`ExprKind::Field`] a `v.[m]` lowers to when `m` is the variable
+/// of a [`ComptimeLoop`] over the members of a generic parameter (§6.14). Which
+/// member it reads is known only per copy, so the field has no name yet — its
+/// type is a [`Ty::Deferred`] — and each copy of the loop body rewrites it to
+/// the concrete member, a named field or a tuple position (see [`mono`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MemberPick {
+    pub param: DefId,
+}
+
+/// Marks an [`ExprKind::Field`] whose base has a type known only per copy (a
+/// [`Ty::Deferred`]): `v.x` on a `v: T` inside a type dependent `comptime`
+/// body, or `v.[m].x` in a loop over the members of a generic parameter.
+/// Each copy resolves it on the concrete type — through any pointers, to a
+/// named field or a tuple position — or reports that the type has no such
+/// field (see [`mono`]).
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct MemberField;
+
+/// Marks an [`ExprKind::Call`] of a method on a value whose type is known only
+/// per copy (a [`Ty::Deferred`]): `v.len()` on a `v: T` inside a type dependent
+/// `comptime` body, or `v.[m].len()`. The callee is a placeholder and `args[0]` the
+/// receiver as written; each copy looks `name` up on the concrete type, the
+/// way a method call on it would — an inherent method first, then a trait's —
+/// and adjusts the receiver and the arguments to it (see [`mono`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MemberCall {
+    pub name: Symbol,
+}
+
+/// Bounds inference recorded for a [`Ty::Deferred`] — the type of a value known
+/// only per copy, a `v: T` in a type dependent `comptime` body or a `v.[m]` —
+/// and that each copy checks once the concrete type is substituted: `f(v)` for
+/// `f :: func <U: Show>` needs it to implement `Show`. Stamped by inference on the node the bound
+/// came from, and carried by lowering to the IR node built for it.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DeferredBounds(pub Vec<DeferredBound>);
+
+/// One bound of a [`DeferredBounds`]: `self_ty` implements `trait_def`,
+/// instantiated at `args`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeferredBound {
+    pub self_ty: Ty,
+    pub trait_def: DefId,
+    pub args: Vec<Ty>,
+}
+
+/// A conversion inference recorded between a type known only per copy (a
+/// [`Ty::Deferred`]) and another type (§6.14): `t = t + v.[m]` with `t: i64`
+/// holds when the member is an `i64`, or an integer that widens to one. Stamped by inference on the
+/// converted node, which lowering wraps in an implicit `$cast`; each copy
+/// checks it once the member's type is substituted (see [`mono`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DeferredCoerce {
+    pub from: Ty,
+    pub to: Ty,
+}
 
 /// A whole lowered program: the type definitions it declares, the constants and
 /// static regions it declares, and every function that had a body.

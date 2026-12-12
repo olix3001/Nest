@@ -14,10 +14,10 @@
 //! declares.
 //!
 //! ```text
-//! #when(test)                                    a test build of this package
-//! #when(os = .Macos)                             one operating system
-//! #when(all(test, not(os = .Windows)))           combinators
-//! #when(any(arch = .X86_64, arch = .Aarch64))
+//! f :: #when(test) func () {}                    a test build of this package
+//! f :: #when(os = .Macos) func () {}             one operating system
+//! f :: #when(all(test, not(os = .Windows))) ...  combinators
+//! f :: #when(any(arch = .X86_64, arch = .Aarch64)) ...
 //! ```
 //!
 //! A value is a **variant of the enum `core/os.nest` declares for that key** —
@@ -173,10 +173,9 @@ impl Stripper<'_> {
             .all(|d| self.directive(d).unwrap_or(true))
     }
 
-    /// Every `#when` directive on `item`, written either before the binding
-    /// (`#when(test)\nf :: func ...`) or on the construct itself
-    /// (`f :: #when(test) func ...`). The two spellings mean the same thing, so
-    /// both are read.
+    /// Every `#when` directive on `item`: after the `::` (`f :: #when(test)
+    /// func ...`), or on the declaration, where the parser has already refused
+    /// it (`#when(test)` above `f`). Both are read.
     fn whens(&self, item: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         if let NodeKind::Decl { directives, .. } = &self.ast.node(item).kind {

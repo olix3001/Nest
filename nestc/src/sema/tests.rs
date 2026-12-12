@@ -535,13 +535,12 @@ main :: func () -> i32 { return 0 }
 #[test]
 fn a_comptime_for_unrolls() {
     // The loop is gone: four copies of the body, each with its own binding of
-    // the loop variable. Unrolling happens in the *parser* because a copy of a
-    // body has to be an independent piece of program — a body copied after
-    // resolution would share its declarations with the original.
-    let src = "\
+    // the loop variable — over a range whose bound is a constant, not only a
+    // literal.
+    let src = "N :: 2 * 2
 f :: func () -> i32 {
   let mut total: i32 := 0
-  #comptime for i in 0..<4 { total = total + i }
+  comptime for i in 0..<N { total = total + i }
   return total
 }
 ";
@@ -550,25 +549,670 @@ f :: func () -> i32 {
     let ast = &s.asts[&entry_file(&s)];
     assert!(
         find(ast, |k| matches!(k, NodeKind::For { .. })).is_none(),
-        "a `#comptime for` survived as a loop"
+        "a `comptime for` survived as a loop"
     );
 }
 
 #[test]
 fn a_comptime_for_needs_a_constant_sequence() {
     // The error is at the loop, not at whatever the body did with a variable
-    // that never settled — which is the whole reason this is its own step.
-    let src = "\
-N :: 4
-f :: func () -> i32 {
-  #comptime for i in 0..<N { }
+    // that never settled.
+    let src = "f :: func (n: i32) -> i32 {
+  comptime for i in 0..<n { }
   return 0
 }
 ";
     let s = analyze1(src);
     assert!(s.has_errors());
     let d = format!("{:#?}", s.diagnostics);
-    assert!(d.contains("range of integer literals"), "{d}");
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn the_comptime_directive_is_gone() {
+    let src = "f :: func () {
+  #comptime for i in 0..<2 { }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("write `comptime for`"), "{d}");
+}
+
+#[test]
+fn a_dead_comptime_branch_is_never_checked() {
+    // Neither resolved nor typed: the names and the type error in the dead
+    // branches are not reported, and neither is the dead `match` arm's.
+    let src = "LIMIT :: 3
+f :: func () -> i32 {
+  comptime if LIMIT > 5 {
+    let x: i32 := \"text\"
+    return nowhere()
+  } else if LIMIT == 3 {
+    return 1
+  }
+  comptime match LIMIT {
+    1 | 2 => { missing() },
+    n => { return n },
+  }
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+}
+
+#[test]
+fn a_comptime_if_needs_a_known_bool() {
+    let src = "f :: func (b: bool) -> i32 {
+  comptime if b { return 1 }
+  comptime if 3 { return 2 }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not a value known while compiling"), "{d}");
+    assert!(d.contains("a `comptime if` condition is a `bool`, found 3"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_with_no_matching_arm_is_an_error() {
+    let src = "f :: func () {
+  comptime match 4 { 1 => {}, 2 => {} }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("no arm of this `comptime match` matches 4"), "{d}");
+}
+
+#[test]
+fn member_access_is_typed_per_copy() {
+    // `s.[m]` is `s.a` in one copy and `s.b` in the other, so the `bool` member
+    // is refused where an `i32` is wanted — in its own copy, and only there.
+    let src = "{ type_info } :: import <core/reflect>
+S :: struct { a: i32, b: bool }
+f :: func (s: S) -> i32 {
+  let mut n: i32 := 0
+  comptime for m in type_info.<S>().members { n = n + s.[m] }
+  return n
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(s.has_errors());
+    assert_eq!(d.matches("bool").count() >= 1, true, "{d}");
+    assert!(!d.contains("cannot resolve"), "{d}");
+}
+
+#[test]
+fn member_access_needs_a_comptime_member() {
+    let src = "S :: struct { a: i32 }
+f :: func (s: S, i: usize) -> i32 {
+  comptime for k in 0..<1 { return s.[k] }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`v.[m]` selects a member"), "{d}");
+}
+
+#[test]
+fn a_member_variable_is_a_constant_and_its_layout_is_decided_once_typed() {
+    // `m` is a `#comptime` constant: its offset is a constant in a `::`
+    // binding. A `comptime if` that reads a member's layout or calls
+    // `size_of` is decided once the program is typed, in monomorphization.
+    let src = "{ type_info } :: import <core/reflect>
+{ size_of } :: import <core/mem>
+S :: struct { a: u8, b: i64 }
+f :: func () -> usize {
+  let mut n: usize := 0
+  comptime for m in type_info.<S>().members {
+    AT :: m.offset
+    n = n + AT
+    comptime if m.offset == 0 { n = n + 1 }
+  }
+  comptime if size_of.<S>() > 8 { n = n + 1 }
+  return n
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+/// How many `comptime if` / `comptime match` / `comptime for` nodes left for
+/// monomorphization survive it. None should: each is replaced by the branch it
+/// chose, or by its copies.
+fn comptime_branches_left(s: &Session) -> usize {
+    struct Count<'a>(&'a crate::ir::Meta, usize);
+    impl crate::ir::Visitor for Count<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            if self.0.has::<crate::ir::ComptimeBranch>(e.id)
+                || self.0.has::<crate::ir::ComptimeLoop>(e.id)
+            {
+                self.1 += 1;
+            }
+            crate::ir::walk_expr(self, e);
+        }
+    }
+    let mut c = Count(&s.ir_meta, 0);
+    for f in s.linked.funcs() {
+        crate::ir::Visitor::visit_function(&mut c, f);
+    }
+    c.1
+}
+
+#[test]
+fn a_comptime_form_over_a_generic_is_decided_per_instantiation() {
+    // The condition depends on `T` or `N`, so every branch is typed with them
+    // opaque, and each instantiation keeps the branch it chooses.
+    let src = "{ size_of } :: import <core/mem>
+{ type_info } :: import <core/reflect>
+twice :: #const func (n: usize) -> usize { return n * 2 }
+width :: func <T> () -> i32 {
+  comptime if size_of.<T>() == 1 { return 1 } else if twice(size_of.<T>()) == 8 { return 4 }
+  return comptime if type_info.<T>().size > 8 { 16 } else { 8 }
+}
+pick :: func <const N: usize> () -> i32 {
+  return comptime match N {
+    0 => 100,
+    1 | 2 => 200,
+    n => cast.<i32>(n),
+  }
+}
+main :: func () -> i32 {
+  return width.<u8>() + width.<i32>() + width.<i64>() + pick.<0>() + pick.<2>() + pick.<9>()
+}
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+#[test]
+fn a_comptime_condition_must_not_read_a_run_time_value() {
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (n: usize) -> i32 {
+  comptime if size_of.<T>() > n { return 1 }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn a_comptime_condition_calls_only_const_functions() {
+    // Said once, at the generic body, not per instantiation.
+    let src = "{ size_of } :: import <core/mem>
+plain :: func (n: usize) -> usize { return n }
+f :: func <T> () -> i32 {
+  comptime if plain(size_of.<T>()) == 4 { return 1 }
+  return 0
+}
+main :: func () -> i32 { return f.<i32>() + f.<u8>() }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("condition of a `comptime if` must be known while compiling"), "{d}");
+    assert!(d.contains("is not `#const`"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_on_a_const_generic_with_no_matching_arm_is_an_error() {
+    let src = "pick :: func <const N: usize> () -> i32 {
+  comptime match N { 0 => { return 1 }, 1 => { return 2 } }
+  return 0
+}
+main :: func () -> i32 { return pick.<0>() + pick.<3>() }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("no arm of this `comptime match` matches `3`"), "{d}");
+}
+
+#[test]
+fn a_comptime_form_reads_the_target() {
+    // `OS`, `ARCH` and `PROFILE` are `core`'s constants, so every `comptime`
+    // form reads them, and an arm for another target names what this one does
+    // not have without being resolved.
+    let src = "{ OS, ARCH, PROFILE } :: import <core/target>
+f :: func () -> i32 {
+  let mut n: i32 := 0
+  comptime match OS {
+    .Linux | .Macos => { n = n + 1 },
+    .Windows => { n = n + 2 },
+    _ => { n = only_elsewhere() },
+  }
+  comptime if ARCH == .X86_64 || ARCH == .Aarch64 || ARCH == .Riscv64 { n = n + 1 } else { n = missing }
+  comptime if PROFILE == .Debug || PROFILE == .Release { n = n + 1 } else { n = missing }
+  comptime for i in 0..<(comptime_n()) { }
+  return n
+}
+comptime_n :: func () -> i32 { return 0 }
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // The only complaint is the call bounding the loop, which is not `#const`.
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("sequence of a `comptime for` must be known while compiling"), "{d}");
+    assert!(d.contains("is not `#const`"), "{d}");
+}
+
+#[test]
+fn a_comptime_for_over_a_generic_bound_is_unrolled_per_instantiation() {
+    // The sequence depends on `N` or `T`, so the body is typed once with the
+    // variable a `const` parameter, and each instantiation unrolls it: the
+    // variable is a constant in each copy, in a `comptime if`, an array
+    // length and a generic argument.
+    let src = "{ size_of } :: import <core/mem>
+twice :: #const func (n: usize) -> usize { return n * 2 }
+get :: func <const K: usize> () -> usize { return K }
+sum :: func <const N: usize> () -> usize {
+  let mut t: usize := 0
+  comptime for i in 0..<N {
+    comptime if i == 0 { t = t + 100 }
+    let buf: [i]u8 := .{ 0; i }
+    t = t + buf.len() + get.<i>()
+    comptime for j in 0..=i { t = t + j }
+  }
+  return t
+}
+bytes :: func <T> () -> usize {
+  let mut t: usize := 0
+  comptime for _ in 0..<twice(size_of.<T>()) { t = t + 1 }
+  return t
+}
+run :: func () -> usize {
+  let mut t: usize := sum.<0>() + sum.<3>() + bytes.<u8>() + bytes.<i64>()
+  comptime for i in 0..<size_of.<i32>() { t = t + i }
+  return t
+}
+main :: func () -> i32 { return cast.<i32>(run()) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+}
+
+#[test]
+fn a_comptime_for_over_types_must_not_read_a_run_time_value() {
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (n: usize) -> usize {
+  comptime for i in n..<size_of.<T>() { }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("not a value known while compiling"), "{d}");
+}
+
+#[test]
+fn a_comptime_for_over_types_iterates_scalars() {
+    // Each copy's variable is written as its literal, or carried as the
+    // description `type_info` built, so the sequence holds numbers, `bool`s,
+    // `char`s, members or variants.
+    let src = "P :: struct { x: i32 }
+points :: #const func () -> [1]P { return .{ P { x: 1 } } }
+f :: func () {
+  comptime for p in points() { }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(
+        d.contains("iterates numbers, `bool`s, `char`s, members or variants"),
+        "{d}"
+    );
+}
+
+#[test]
+fn a_comptime_for_over_the_members_of_a_generic_parameter_is_unrolled_per_copy() {
+    // `v.[m]` is typed once with the member opaque, and each copy reads the
+    // concrete member: an operator, a cast, a comparison through `Eq`, a
+    // trait method, a generic it is passed to, a write through a pointer and
+    // the description's fields all act on the member the copy names.
+    let src = "{ type_info } :: import <core/reflect>
+{ Eq } :: import <core/cmp>
+V :: struct { x: i32 }
+impl Eq for V { eq :: func (self: Self, rhs: Self) -> bool { return self.x == rhs.x } }
+Weigh :: trait { weight :: func (self: Self) -> i64 }
+impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+impl Weigh for V { weight :: func (self: Self) -> i64 { return 10 } }
+P :: struct { a: i32, v: V, b: u8 }
+T2 :: struct(i32, V)
+size :: func <U> (x: U) -> usize { return type_info.<U>().size }
+heavy :: func <U: Weigh> (x: U) -> i64 { return x.weight() }
+eq :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members {
+    if a.[m] != b.[m] { return false }
+  }
+  return true
+}
+ints :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members {
+    comptime match m.kind {
+      .Int | .Uint => { t = t + cast.<i64>(v.[m]) + 1 },
+      _ => { t = t + heavy(v.[m]) + v.[m].weight() }
+    }
+  }
+  return t
+}
+bump :: func <T> (p: *mut T) {
+  comptime for m in type_info.<T>().members {
+    comptime if m.index == 0 { p.[m] = p.[m] * 2 + 1 }
+    let n := size(p.[m]) + m.offset
+  }
+}
+run :: func () -> i64 {
+  let mut p := P { a: 1, v: V { x: 2 }, b: 3 }
+  bump(&mut p)
+  let mut t := ints(p) + ints(T2(4, V { x: 5 }))
+  if eq(p, p) && !eq(T2(1, V { x: 2 }), T2(1, V { x: 3 })) { t = t + 100 }
+  return t
+}
+main :: func () -> i32 { return cast.<i32>(run()) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
+    assert_eq!(comptime_branches_left(&s), 0);
+    // Every `v.[m]` was named in its copy.
+    struct Picks<'a>(&'a crate::ir::Meta, usize);
+    impl crate::ir::Visitor for Picks<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            let unnamed = matches!(&e.kind, crate::ir::ExprKind::Field { name, .. }
+                if name.as_str() == "[m]");
+            let opaque = self
+                .0
+                .ty(e.id)
+                .is_some_and(|t| matches!(t, crate::sema::ty::Ty::Deferred { .. }));
+            if unnamed || opaque {
+                self.1 += 1;
+            }
+            crate::ir::walk_expr(self, e);
+        }
+    }
+    let mut picks = Picks(&s.ir_meta, 0);
+    for f in s.linked.funcs() {
+        crate::ir::Visitor::visit_function(&mut picks, f);
+    }
+    assert_eq!(picks.1, 0);
+}
+
+#[test]
+fn what_a_copy_does_with_its_member_is_checked_in_that_copy() {
+    // Inference assumes the member fits; each copy whose member does not is
+    // reported, at the instantiation, with the member's type.
+    let src = "{ type_info } :: import <core/reflect>
+N :: struct { s: str, b: bool, x: i32 }
+Weigh :: trait { weight :: func (self: Self) -> i64 }
+impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+heavy :: func <U: Weigh> (x: U) -> i64 { return x.weight() }
+total :: func <T> (v: T) -> i32 {
+  let mut t: i32 := 0
+  comptime for m in type_info.<T>().members { t = t + v.[m] }
+  return t
+}
+weights :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + heavy(v.[m]) + v.[m].weight() }
+  return t
+}
+less :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members { if a.[m] < b.[m] { return true } }
+  return false
+}
+casts :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + cast.<i64>(v.[m]) }
+  return t
+}
+W :: struct { x: i32 }
+impl W { by :: func (self: Self, w: W) -> i32 { return self.x + w.x } }
+M :: struct { w: W }
+reach :: func <T> (v: T) -> i32 {
+  let mut t: i32 := 0
+  comptime for m in type_info.<T>().members { t = t + v.[m].y + v.[m].by(1) }
+  return t
+}
+run :: func () {
+  let n := N { s: \"a\", b: true, x: 1 }
+  let _ := total(n)
+  let _ := weights(n)
+  let _ := less(n, n)
+  let _ := casts(n)
+  let _ := reach(M { w: W { x: 1 } })
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(
+        d.contains("expected `i32`, found `bool` in this copy"),
+        "{d}"
+    );
+    assert!(
+        d.contains("does not implement `Weigh`, which this call needs"),
+        "{d}"
+    );
+    assert!(d.contains("str` has no method `weight`"), "{d}");
+    // A step from the member is looked up on its type in each copy, and a
+    // literal passed to a method becomes its parameter's type there.
+    assert!(d.contains("`W` has no field `y`"), "{d}");
+    assert!(
+        d.contains("an integer literal cannot be a `W` in this copy"),
+        "{d}"
+    );
+    assert!(
+        d.contains("has no `<`: it does not implement `core.cmp.Ord`"),
+        "{d}"
+    );
+    assert!(d.contains("`cast` converts numbers"), "{d}");
+    // The `i32` member is fine everywhere: nothing names it.
+    assert!(!d.contains("found `i32`"), "{d}");
+}
+
+#[test]
+fn a_type_dependent_comptime_body_is_checked_in_each_copy() {
+    // Inside a `comptime if`/`match` decided per instantiation a value of a
+    // generic parameter's type is opaque: nothing is assumed of it while
+    // typing (not even its bounds), and each copy that keeps the body is
+    // checked with the concrete type, naming the instantiation.
+    let src = "{ size_of } :: import <core/mem>
+{ type_info } :: import <core/reflect>
+P :: struct { x: i32 }
+Show :: trait { show :: func (self: Self) -> i32 }
+twice :: func <U: Show> (u: U) -> i32 { return u.show() * 2 }
+f :: func <T> (v: T) -> i32 {
+  comptime if size_of.<T>() == 4 {
+    let a := v + 1
+    let c := twice(v)
+    let d: i32 := v
+    let e := v.nope()
+    return v.x
+  }
+  return 1
+}
+g :: func <T> () -> T {
+  comptime if size_of.<T>() == 4 { return 1.5 } else { return 0 }
+}
+h :: func <T> (v: T) -> i32 {
+  comptime match type_info.<T>().kind {
+    .Int => { return 1 },
+    .Float => { return 2 },
+  }
+}
+run :: func () {
+  let _ := f(P { x: 1 })
+  let _ := f(true)
+  let _ := g.<i32>()
+  let _ := g.<f64>()
+  let _ := h(cast.<i32>(1))
+  let _ := h(true)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`P` has no method `nope`"), "{d}");
+    assert!(d.contains("`P` has no `+`: it does not implement `core.ops.Add`"), "{d}");
+    assert!(d.contains("`P` does not implement `Show`, which this call needs"), "{d}");
+    assert!(d.contains("expected `i32`, found `P` in this copy"), "{d}");
+    assert!(d.contains("in `f.<P>`"), "{d}");
+    assert!(d.contains("a float literal cannot be a `i32` in this copy"), "{d}");
+    assert!(d.contains("in `g.<i32>`"), "{d}");
+    assert!(d.contains("no arm of this `comptime match` matches `.Bool`"), "{d}");
+    assert!(d.contains("in `h.<bool>`"), "{d}");
+    // `f.<bool>` keeps no body (a `bool` is one byte), so nothing in it is
+    // checked: no `bool` has a field `x`, and that is not an error.
+    assert!(!d.contains("f.<bool>"), "{d}");
+    assert!(!d.contains("g.<f64>"), "{d}");
+    assert!(!d.contains("h.<i32>"), "{d}");
+}
+
+#[test]
+fn generic_code_around_a_comptime_body_is_typed_generically() {
+    // Only the body is checked per copy: what flows out of it is a `T` again,
+    // and the code around it needs its bounds as generic code always does.
+    let src = "{ size_of } :: import <core/mem>
+f :: func <T> (v: T, w: T) -> T {
+  let y := comptime if size_of.<T>() == 4 { v } else { w }
+  return y + v
+}
+g :: func <T> (v: T) -> T {
+  comptime if size_of.<T>() == 4 { return v }
+  return 0
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`T` does not implement `core.ops.Add.<T>`"), "{d}");
+    assert!(d.contains("expected `T`, found `comptime_int`"), "{d}");
+}
+
+#[test]
+fn a_comptime_match_arm_binds_its_payload_as_constants() {
+    // A variant's payload, bound by name in an arm decided per instantiation,
+    // is a compile-time constant there: an array length, a generic argument.
+    let src = "{ type_info } :: import <core/reflect>
+get :: func <const K: usize> () -> usize { return K }
+f :: func <T> (v: T) -> usize {
+  comptime match type_info.<T>().kind {
+    .Array(n, elem) => {
+      let buf: [n]u8 := .{ 0; n }
+      return buf.len() + get.<n>()
+    },
+    _ => { return 0 },
+  }
+}
+g :: func <T> (v: T) -> usize {
+  comptime match type_info.<T>().kind { .Array(mut n, _) => { return 0 }, _ => { return 1 } }
+}
+run :: func () {
+  let a: [3]i32 := .{ 1, 2, 3 }
+  let _ := f(a)
+  let _ := f(true)
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // Only the second function is wrong: a constant is not `mut`.
+    assert_eq!(s.diagnostics.len(), 1, "{d}");
+    assert!(d.contains("`n` is a compile-time constant of each copy"), "{d}");
+}
+
+#[test]
+fn generic_code_outside_comptime_bodies_is_typed_as_before() {
+    // Per-copy typing is confined to type dependent `comptime` bodies: a
+    // generic function without one, and the code around one, has no type
+    // known only per copy, and its errors are the generic ones, at the
+    // definition.
+    let src = "{ type_id } :: import <core/reflect>
+W :: struct <T> { a: T, n: i32 }
+impl <T> W.<T> { get :: func (self: Self) -> T { return self.a } }
+plain :: func <T> (w: W.<T>, t: (T, i32), v: T) -> T {
+  let x := w.get()
+  let k := w.n + t.1
+  return x
+}
+bad :: func <T> (v: T) -> T { return v + 1 }
+around :: func <T> (w: W.<T>, v: T) -> T {
+  comptime if type_id.<T>() == type_id.<i32>() { let _ := v + 1 }
+  let leaving := comptime if type_id.<T>() == type_id.<i32>() { w.get() } else { w.a }
+  let n := comptime if type_id.<T>() == type_id.<i32>() { w.n } else { 0 }
+  let again := w.get()
+  let _: T := v + 1
+  return leaving
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // `v + 1` on an unbounded `T`: once in `bad`, once after the body in
+    // `around`; the one inside the body is checked per copy.
+    assert_eq!(
+        d.matches("`T` does not implement `core.ops.Add").count(),
+        2,
+        "{d}"
+    );
+    assert_eq!(s.diagnostics.len(), 2, "{d}");
+    fn deferred(t: &crate::sema::ty::Ty) -> bool {
+        use crate::sema::ty::Ty;
+        match t {
+            Ty::Deferred { .. } => true,
+            Ty::Nominal { args, .. } | Ty::Tuple(args) => args.iter().any(deferred),
+            Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => {
+                deferred(inner)
+            }
+            Ty::Func { params, ret, .. } => params.iter().any(deferred) || deferred(ret),
+            _ => false,
+        }
+    }
+    // Every expression outside a `comptime` form, and each form's own value,
+    // is typed generically.
+    struct Opaque<'a>(&'a crate::ir::Meta, Vec<String>);
+    impl crate::ir::Visitor for Opaque<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            if self.0.ty(e.id).is_some_and(|t| deferred(&t)) {
+                self.1.push(format!("{:?}", e.kind).chars().take(120).collect());
+            }
+            if !self.0.has::<crate::ir::ComptimeBranch>(e.id) {
+                crate::ir::walk_expr(self, e);
+            }
+        }
+    }
+    let mut seen = 0;
+    for f in s.linked.funcs() {
+        if !matches!(f.name.as_str(), "plain" | "around") {
+            continue;
+        }
+        seen += 1;
+        let mut o = Opaque(&s.ir_meta, Vec::new());
+        crate::ir::Visitor::visit_function(&mut o, f);
+        assert!(o.1.is_empty(), "`{}` has types known only per copy: {:#?}", f.name, o.1);
+    }
+    assert!(seen >= 2, "both generic functions are in the IR");
+}
+
+#[test]
+fn a_member_selection_is_refused_where_it_cannot_work() {
+    // A member is selected by a member loop's variable; any other index is
+    // not a member. Indexing a member has no per-copy lowering yet.
+    let src = "{ type_info } :: import <core/reflect>
+f :: func <T> (v: T) {
+  comptime for m in type_info.<T>().members { let x := v.[m][0] }
+}
+g :: func <T> (v: T) {
+  comptime for i in 0..<type_info.<T>().size { let x := v.[i] }
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    assert!(d.contains("`v.[m]` selects a member"), "{d}");
+    assert!(d.contains("`<member `m` of T>` cannot be indexed yet"), "{d}");
 }
 
 #[test]
@@ -1921,13 +2565,11 @@ fn a_when_that_does_not_hold_takes_the_declaration_out_of_the_tree() {
     // before resolution, so it does not merely go unemitted — it never resolves.
     // The default target is linux, so it is the windows half that goes.
     let src = "\
-#when(os = .Windows)
-windows :: namespace {
+windows :: #when(os = .Windows) namespace {
     @public handle :: func () -> i32 { return no_such_function() }
 }
 
-#when(os = .Linux)
-linux :: namespace {
+linux :: #when(os = .Linux) namespace {
     @public handle :: func () -> i32 { return 1 }
 }
 
@@ -1937,7 +2579,7 @@ f :: func () -> i32 { return linux.handle() }
     assert!(out.is_empty(), "{out:#?}");
     // And naming the excluded half is an ordinary unresolved name.
     let named = when_messages(
-        "#when(os = .Windows)\nwindows :: namespace { @public n :: func () -> i32 { return 1 } }\n\
+        "windows :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return 1 } }\n\
          f :: func () -> i32 { return windows.n() }\n",
         |_| {},
     );
@@ -1957,8 +2599,7 @@ fn an_excluded_body_is_not_type_checked_either() {
     // the resolution collection would have given it. Both halves are here: a
     // name nothing declares, and an inference failure that needs no name at all.
     let src = "\
-#when(os = .Windows)
-gone :: namespace {
+gone :: #when(os = .Windows) namespace {
     @public gap :: func () -> i32 { return no_such_function() }
     @public ambiguous :: func () { let x := .none }
 }
@@ -1970,15 +2611,55 @@ f :: func () -> i32 { return 1 }
 }
 
 #[test]
-fn when_reads_the_directive_on_the_construct_as_well_as_before_the_binding() {
-    // §9.1: a directive written before the declaration and one written on the
-    // construct it binds mean the same thing, and `#when` is no exception.
+fn when_goes_after_the_colons_and_a_leading_one_is_refused() {
     let out = when_messages(
-        "tests :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }\n\
-         f :: func () -> i32 { return 1 }\n",
+        "tests :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }
+         f :: func () -> i32 { return 1 }
+",
         |_| {},
     );
     assert!(out.is_empty(), "{out:#?}");
+    let old = when_messages(
+        "#when(os = .Windows)
+tests :: namespace { @public n :: func () {} }
+",
+        |_| {},
+    );
+    assert!(
+        old.iter().any(|m| m.contains("`#when` goes after the `::`")),
+        "{old:#?}"
+    );
+}
+
+#[test]
+fn same_named_declarations_under_exclusive_whens_coexist() {
+    // A function, a typed constant and a type alias, each written twice: one
+    // half survives, the other is not there to clash.
+    let src = "pick :: #when(os = .Linux) func () -> i32 { return 1 }
+pick :: #when(not(os = .Linux)) func () -> i32 { return 2 }
+LIMIT: i32 :: #when(os = .Linux) 10
+LIMIT: i32 :: #when(not(os = .Linux)) 20
+Handle :: #when(os = .Linux) i32
+Handle :: #when(not(os = .Linux)) usize
+
+f :: func () -> i32 {
+    let h: Handle := 3
+    return pick() + LIMIT + h
+}
+";
+    let out = when_messages(src, |_| {});
+    assert!(out.is_empty(), "{out:#?}");
+    // And the one that went is not found by name.
+    let gone = when_messages(
+        "only :: #when(os = .Windows) func () -> i32 { return 1 }
+         f :: func () -> i32 { return only() }
+",
+        |_| {},
+    );
+    assert!(
+        gone.iter().any(|m| m.contains("cannot resolve name `only`")),
+        "{gone:#?}"
+    );
 }
 
 #[test]
@@ -2005,17 +2686,13 @@ fn a_when_condition_combines_with_all_any_and_not() {
     // One source, one build, every combinator: what survives is what `f` can
     // name, and what does not survive holds a call to nothing.
     let src = "\
-#when(all(arch = .X86_64, not(os = .Windows)))
-kept_all :: namespace { @public n :: func () -> i32 { return 1 } }
+kept_all :: #when(all(arch = .X86_64, not(os = .Windows))) namespace { @public n :: func () -> i32 { return 1 } }
 
-#when(any(os = .Macos, os = .Linux))
-kept_any :: namespace { @public n :: func () -> i32 { return 2 } }
+kept_any :: #when(any(os = .Macos, os = .Linux)) namespace { @public n :: func () -> i32 { return 2 } }
 
-#when(not(os = .Linux))
-dropped :: namespace { @public n :: func () -> i32 { return gone() } }
+dropped :: #when(not(os = .Linux)) namespace { @public n :: func () -> i32 { return gone() } }
 
-#when(profile = .Debug, arch = .X86_64)
-kept_both :: namespace { @public n :: func () -> i32 { return 3 } }
+kept_both :: #when(profile = .Debug, arch = .X86_64) namespace { @public n :: func () -> i32 { return 3 } }
 
 f :: func () -> i32 { return kept_all.n() + kept_any.n() + kept_both.n() }
 ";
@@ -2029,7 +2706,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
     // and be missing something, which is worse than an error. So each of these
     // is reported, and the declaration is kept.
     let key = when_messages(
-        "#when(platform = .Linux)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(platform = .Linux) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2038,7 +2715,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{key:#?}"
     );
     let value = when_messages(
-        "#when(os = .Plan9)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(os = .Plan9) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2048,7 +2725,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{value:#?}"
     );
     let flag = when_messages(
-        "#when(debug)\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(debug) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2057,7 +2734,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{flag:#?}"
     );
     let empty = when_messages(
-        "#when\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2067,7 +2744,7 @@ fn a_condition_the_compiler_does_not_know_is_refused_rather_than_answered_false(
         "{empty:#?}"
     );
     let arity = when_messages(
-        "#when(not(os = .Linux, os = .Macos))\nn :: namespace { @public x :: func () {} }\n",
+        "n :: #when(not(os = .Linux, os = .Macos)) namespace { @public x :: func () {} }\n",
         |_| {},
     );
     assert!(
@@ -2085,16 +2762,13 @@ fn when_excludes_a_nested_namespace_and_any_other_declaration() {
     let src = "\
 outer :: namespace {
     @public
-    #when(os = .Windows)
-    inner :: namespace { @public n :: func () -> i32 { return gone() } }
+    inner :: #when(os = .Windows) namespace { @public n :: func () -> i32 { return gone() } }
 
     @public
-    #when(os = .Windows)
-    Handle :: distinct usize
+    Handle :: #when(os = .Windows) distinct usize
 
     @public
-    #when(os = .Windows)
-    only_windows :: func () -> i32 { return also_gone() }
+    only_windows :: #when(os = .Windows) func () -> i32 { return also_gone() }
 
     @public here :: func () -> i32 { return 1 }
 }
@@ -11467,4 +12141,28 @@ fn a_static_in_a_namespace_builds_a_struct_beside_it() {
          }\n\
          main :: func () { }\n",
     );
+}
+
+/// An associated type reached from a member — what a generic it is passed to
+/// returns — is the one its type's impl names in each copy.
+#[test]
+fn an_associated_type_of_a_member_is_resolved_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+Tr :: trait { Out :: type
+  get :: func (self: Self) -> Self.Out }
+impl Tr for i32 { Out :: i64
+  get :: func (self: Self) -> i64 { return cast.<i64>(self) } }
+impl Tr for bool { Out :: i64
+  get :: func (self: Self) -> i64 { return 7 } }
+via :: func <U: Tr> (x: U) -> U.Out { return x.get() }
+sum :: func <T> (v: T) -> i64 {
+  let mut t: i64 := 0
+  comptime for m in type_info.<T>().members { t = t + via(v.[m]) }
+  return t
+}
+P :: struct { a: i32, b: bool }
+main :: func () -> i32 { return cast.<i32>(sum(P { a: 1, b: true })) }
+";
+    let s = analyze1(src);
+    assert!(!s.has_errors(), "{:#?}", s.diagnostics);
 }

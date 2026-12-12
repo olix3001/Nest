@@ -582,3 +582,47 @@ fn a_bare_trailing_closure_is_told_from_a_struct_literal() {
 fn a_doc_comment_above_an_impl_is_a_comment() {
     tree("/// Methods.\nimpl P { f :: func () { } }\n/// C.\nextern(\"c\") { g :: func () }\n");
 }
+
+#[test]
+fn comptime_forms_are_marked_and_keep_their_tokens() {
+    use super::ast::{Comptime, MemberSelect, NodeKind};
+    let src = "f :: func () {\n  comptime for m in xs { v.[m] }\n  let y := comptime if a { 1 } else if b { 2 } else { 3 }\n  comptime match k { _ => {} }\n  let comptime := 1\n  comptime_assert(true)\n}\n";
+    let (ast, errors) = Parser::parse_file(src, FileId(0));
+    assert!(errors.is_empty(), "{errors:#?}");
+    let marked = |pred: fn(&NodeKind) -> bool| {
+        ast.ids()
+            .filter(|&id| pred(&ast.node(id).kind))
+            .map(|id| ast.meta::<Comptime>(id))
+            .collect::<Vec<_>>()
+    };
+    // The `for` carries its tokens, to be parsed again per value; the `if`,
+    // its `else if` and the `match` are marked without them.
+    let fors = marked(|k| matches!(k, NodeKind::For { .. }));
+    assert!(matches!(fors.as_slice(), [Some(Comptime { tokens: Some(_) })]));
+    let ifs = marked(|k| matches!(k, NodeKind::If { .. }));
+    assert_eq!(ifs.len(), 2);
+    assert!(ifs.iter().all(|c| matches!(c, Some(Comptime { tokens: None }))));
+    let matches = marked(|k| matches!(k, NodeKind::MatchExpr { .. }));
+    assert!(matches!(matches.as_slice(), [Some(_)]));
+    let selects = ast
+        .ids()
+        .filter(|&id| ast.meta::<MemberSelect>(id).is_some())
+        .count();
+    assert_eq!(selects, 1);
+}
+
+#[test]
+fn a_comptime_for_parses_again_from_its_tokens() {
+    use super::ast::{Ast, Comptime, NodeKind};
+    let src = "f :: func () {\n  comptime for i in 0..<3 { g(i) }\n}\n";
+    let (mut ast, _) = Parser::parse_file(src, FileId(0));
+    let tokens = ast
+        .ids()
+        .find_map(|id| ast.meta::<Comptime>(id)?.tokens)
+        .expect("the loop keeps its tokens");
+    let before = ast.ids().count();
+    let copy = Parser::reparse_for(&tokens, FileId(0), &mut ast);
+    assert!(copy.0 >= before, "the copy is new nodes");
+    assert!(matches!(ast.node(copy).kind, NodeKind::For { .. }));
+    let _: &Ast = &ast;
+}

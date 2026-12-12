@@ -819,3 +819,261 @@ The payoff: operator overloading, the built-in numeric operators, and the core
 library are one uniform system. Adding an operator to a new type is writing an
 `impl`; the compiler needs no change, because the only thing it hard-codes is the
 *tag → trait* lookup, and the tag is attached in the core library with `#lang`.
+
+## 6.14 Compile-time control flow
+
+`comptime` in front of a `for`, an `if` or a `match` makes the form run while the
+program is compiled: the compiler decides which code exists, and only that code
+is checked and compiled. `comptime` is a contextual keyword — it means this only
+directly before `for`, `if` or `match`, so `comptime_assert` and a variable named
+`comptime` are unaffected.
+
+```nest
+{ type_info } :: import <core/reflect>
+
+Point :: struct { x: i32, y: i32, visible: bool }
+
+sum_ints :: func (p: Point) -> i64 {
+  let mut total: i64 := 0
+  comptime for m in type_info.<Point>().members {
+    comptime if m.name != "visible" {
+      total = total + cast.<i64>(p.[m])
+    }
+  }
+  return total
+}
+```
+
+### `comptime for`
+
+`comptime for pattern in sequence block` **unrolls**: the body is repeated once
+per value of the sequence, in order, and each copy is type-checked on its own.
+The loop variable is bound in each copy to a **constant**, so it may appear
+wherever a constant may: an integer, `bool`, `char` or string in an array length
+(`let a: [i]u8 := .{ 0; i }`) or another `comptime` form, and a `Member`, a
+`Variant` or an array element in a `::` constant or any expression. Reflection
+data is compile-time data (§12): `AT :: m.offset` inside the body is the
+member's offset, a constant like any other.
+
+The sequence is one of:
+
+- a range `a..<b` or `a..=b` whose bounds are compile-time integers (a backwards
+  range is empty);
+- an array or slice constant, or an array literal;
+- `type_info.<T>().members` or `type_info.<T>().variants` (§12), for any type
+  `T`, a generic parameter included (see below).
+
+A range bound or array may also need types (see below); such a loop is unrolled
+once the program is typed.
+
+The loop is a statement and has type `void`. `break` and `continue` in the body
+refer to an enclosing run-time loop, not to the unrolled one.
+
+### `comptime if` and `comptime match`
+
+`comptime if cond block [else …]` evaluates `cond` while compiling; it must be a
+`bool`. Only the chosen branch is part of the program: the others are never
+resolved or type-checked, so they may name things that do not exist in this
+configuration — except when the condition needs types, which is decided later
+(see below). An `else if` after a `comptime if` is compile-time as well.
+
+`comptime match value { arms }` chooses the first arm whose pattern matches. An
+arm pattern is a literal, a payload-less variant (`.fast`), `_`, a name — bound
+to the value as a constant — or an `|` of those; arms have no guards. When the
+value needs types (below), a variant pattern may also bind its payload by name
+(`.Array(n, elem)`, `.Small { n, k: kk }`, `_` for a part not wanted). The
+names are constants, so they cannot be `mut`. A value no arm matches is a
+compile error. As with `comptime if`, the arms not chosen are never checked.
+
+Both forms are expressions: the value of the chosen branch is the value of the
+form, and its type is that branch's type.
+
+### What a `comptime` form can read
+
+Conditions, scrutinees and sequences are evaluated from: literals; constants
+(`::` bindings), including those of precompiled libraries and the variables of
+enclosing `comptime for` loops; arithmetic, bitwise, comparison and logical
+operators (`&&` and `||` short-circuit); array literals and indexing into them;
+`.len()` of a string or array; payload-less enum variants; and a `Member`'s or
+`Variant`'s `.name` and `.index`.
+
+The build is readable this way through `core`'s target constants: `OS`, `ARCH`
+and `PROFILE` (from `<core/target>`) are constants of the enums `Os`, `Arch` and
+`Profile`, so `comptime match OS { .Windows => …, _ => … }` compiles only the arm
+for the target being built.
+
+A `comptime if` condition and a `comptime match` value may also read what
+needs types: a `const` generic parameter, `size_of.<T>()`, `align_of.<T>()`,
+`type_id.<T>()`, `type_info.<T>()` and its fields (`.size`, `.align`, …), the
+layout half of a member's description (`m.offset`, `m.size`), and calls to
+`#const` functions (§5.1), all of which may name generic type parameters. Such
+a form is decided once the program is typed — inside a generic function, once
+per instantiation, with the arguments it was instantiated with:
+
+```nest
+{ size_of } :: import <core/mem>
+
+width :: func <T> () -> i32 {
+  return comptime if size_of.<T>() <= 4 { 32 } else { 64 }
+}
+
+name :: func <const N: usize> () -> str {
+  return comptime match N { 0 => "none", 1 => "one", _ => "many" }
+}
+```
+
+Each instantiation compiles only the branch it chooses, and its body is checked
+for that instantiation alone (see *Type-dependent bodies* below); a branch an
+instantiation does not choose is never checked for it. A `comptime match`
+decided this way need not be exhaustive; an instantiation whose value no arm
+matches is a compile error. So a form whose every branch (or arm) diverges
+diverges: a function may return from its arms alone. A run-time value anywhere
+in the condition is an error, and so is a call to a function that is not
+`#const`.
+
+In such a `comptime match`, a name in an arm — the whole pattern, or a part of a
+variant's payload — is a compile-time constant of the arm, bound in each
+instantiation to the value it matched, as a `comptime for` variable is (below):
+it may appear in a `comptime` form, an array length or a generic argument.
+`.Ptr(inner)` binds `inner` to a `*TypeInfo` (§12), which a nested `comptime`
+form may read through (`inner.size`, `inner.kind`).
+
+A `comptime for` sequence may read the same things: a range bounded by a
+`const` generic parameter, `size_of.<T>()`, `type_info.<T>().size`, a member's
+layout or a `#const` call, or an array a `#const` function returns. Such a loop
+is unrolled once the program is typed — inside a generic function, once per
+instantiation:
+
+```nest
+{ size_of } :: import <core/mem>
+
+sum_to :: func <const N: usize> () -> usize {
+  let mut total: usize := 0
+  comptime for i in 0..<N {
+    let row: [i]u8 := .{ 1; i }
+    total = total + row.len()
+  }
+  return total
+}
+
+zeroed_bytes :: func <T> () -> usize {
+  let mut n: usize := 0
+  comptime for _ in 0..<size_of.<T>() { n = n + 1 }
+  return n
+}
+```
+
+Its body is typed once, with the loop variable a `const` generic
+parameter of the sequence's element type (so it must be valid for every value),
+and each copy then has the variable bound to its value: it may appear in a
+`comptime` form, an array length or a generic argument (`f.<i>()`), and a
+nested `comptime if` or `comptime for` over it is decided per copy. The
+sequence's elements must be integers, `bool`s, `char`s, or `Member`s or
+`Variant`s (§12), and its type must be known where the loop is written (an
+array literal names its type: `[2]usize { A, B }`). A local `::` item in such a
+body cannot use the variable, as with any `const` generic parameter. `break`
+and `continue` refer to an enclosing run-time loop, as above.
+
+### Type-dependent bodies
+
+A `comptime if`, `comptime match` or `comptime for` whose condition, value or
+sequence needs types is **type-dependent**. Its body — the branches, the arms,
+the loop body — is typed once, where it is written, and checked in each
+instantiation that keeps it, against the concrete types of that instantiation;
+a part an instantiation removes is not checked for it.
+
+Inside such a body, a value whose type is a generic type parameter `T` (a
+parameter or local of type `T`, or an element reached through a `*T` or `[]T`)
+has an **opaque type**: a type of its own, distinct from every other type,
+about which nothing is assumed while typing — not even `T`'s bounds. What the
+body does with it is checked in each copy, against the type `T` stands for
+there:
+
+- an arithmetic, bitwise or comparison operator applies to it (§6.13). A copy
+  whose type is a number, `bool`, `char` or pointer (or a `distinct` of one)
+  uses the built-in operator, one whose type is any other the operator's trait
+  (`Add`, `Eq`, `Ord`, …), which it must implement;
+- a number literal may take its type — returned from a `-> T`, an operand
+  beside it, an argument — and the type must then be a number of the literal's
+  kind (an integer literal any number, a float literal a floating-point one);
+- `cast.<U>(v)` requires the type to be a number, `bool`, `char` or pointer;
+- a field access `v.x` (or `v.0`) reads the field of that name, through any
+  pointers, as `.name` does (§6.3); it has an opaque type of its own until
+  then, to which these rules apply in turn, and it may be assigned to where the
+  value could be;
+- a method call `v.name(…)` is looked up on the type as a method call on it
+  would be: an inherent method first, then the method `name` of the one trait
+  that declares it and that the type implements (several is an error — call it
+  as `Trait.name(v)`), then for a `distinct` type the methods of the type it is
+  distinct from, with `Self` in their parameters and result being the
+  `distinct` type (§2.4). The receiver is borrowed or dereferenced to what the method's
+  `self` takes, and each argument must have its parameter's type or widen to it
+  (§3.1); an untyped number literal takes the parameter's type. The result has
+  an opaque type of its own. The method may not be generic beyond its receiver,
+  and the call may not give generic or named arguments;
+- an associated type of the type's impl of a trait (other than an operator's
+  `Output`) is an opaque type of its own, and the type must implement the
+  trait;
+- passed to a generic function, it instantiates the parameter it is passed for
+  with the concrete type, which must satisfy that parameter's bounds;
+- where another type `U` is expected — an operand beside a `U`, an assignment,
+  an argument, a `return` — or a `U` is given where the opaque type is
+  expected, the concrete type must be `U` or an integer type that widens to it
+  (§3.1). Two different opaque types meeting as operands are checked the same
+  way, the right one against the left.
+
+Every other value whose type involves a generic type parameter is checked per
+copy as well. A tuple, pointer, slice or array over `T` keeps its shape, with
+opaque elements: `t.0` of a `(T, i32)` is opaque, `t.1` an `i32`. A value of a
+generic type built over `T` — a `W.<T>`, an `Option.<T>` — keeps its type for
+patterns and conversions, but its fields and methods are looked up in each
+copy, on the concrete type, by the rules above: a method only one
+instantiation has (an `impl W.<bool>`) may be called where that copy keeps the
+body, and the field or method result is opaque until then. A method call that
+passes a generic argument or an argument by name, leaves a defaulted parameter
+out, or calls a method generic beyond its receiver is resolved generically
+instead, as outside the body, when the method is found for every `T`.
+
+A check that fails is a compile error reported at the expression, naming the
+instantiation it fails for. Outside the body, generic code is typed as always,
+with `T`'s bounds as its contract: the condition is checked once, and a value
+leaving the body (the value of a branch or an arm) has its generic type again —
+a value of `T` is a `T`, a `W.<T>` a `W.<T>`, a field the field's generic type
+and a method result what the method returns generically. A value whose type has
+no generic form (an associated type reached in the body) cannot leave it.
+
+### Members of a generic parameter
+
+`comptime for m in type_info.<T>().members` (or `.variants`) where `T` is a
+generic parameter is a loop whose sequence needs types: each instantiation
+unrolls it over the members of the type `T` stands for, with `m` bound to that
+member's description — a constant, so `m.name`, `m.offset`, `m.size`,
+`m.kind` and `m.attrs` may be read in a `comptime` form and at run time.
+
+```nest
+{ type_info } :: import <core/reflect>
+
+equal :: func <T> (a: T, b: T) -> bool {
+  comptime for m in type_info.<T>().members {
+    if a.[m] != b.[m] { return false }
+  }
+  return true
+}
+```
+
+The body is typed once, before the members are known. There, `v.[m]` has an
+**opaque type** of its own — distinct from every other type and from the member
+type of another loop variable — to which the rules of *Type-dependent bodies*
+above apply; in each copy it is the concrete member type. Indexing a member
+(`v.[m][i]`) is an error even in a copy where it would be valid.
+
+### Typed member access: `v.[m]`
+
+Inside a `comptime for m in type_info.<T>().members`, `v.[m]` is the member `m`
+of `v`, exactly as if its name had been written: `p.[m]` is `p.x` in one copy and
+`p.visible` in another, with each one's own type. A tuple struct's members are
+reached the same way (`p.[m]` is `p.0`). `m` must be such a loop variable;
+anything else is an error. `v` may be a pointer to the value, which is
+dereferenced as for `.name` (§6.3). When `T` is a generic parameter, `v.[m]`
+has the opaque member type described above until each copy names the member;
+`v` must then be a struct or tuple with a member of `m`'s name.

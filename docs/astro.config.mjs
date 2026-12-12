@@ -62,6 +62,7 @@ export default defineConfig({
 						{ label: 'Traits and impls', slug: 'language/traits' },
 						{ label: 'Operators', slug: 'language/operators' },
 						{ label: 'Control flow', slug: 'language/control-flow' },
+						{ label: 'Compile-time code', slug: 'language/comptime' },
 						{ label: 'Errors', slug: 'language/errors' },
 						{ label: 'Namespaces and packages', slug: 'language/namespaces' },
 						{ label: 'Memory', slug: 'language/memory' },

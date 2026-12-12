@@ -197,6 +197,7 @@
   "break"
   "return"
   "defer"
+  "comptime"
 ] @keyword
 
 (continue_statement) @keyword

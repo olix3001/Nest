@@ -461,3 +461,51 @@ main :: func () {
                         (field_expression
                           (identifier)
                           (field_identifier))))))))))))))
+
+================================================================================
+Compile-time forms and member access
+================================================================================
+
+f :: func () {
+  comptime for m in xs { v.[m] }
+  comptime if a { 1 } else { 2 }
+  comptime match k { _ => {} }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (declaration
+    (const_binding
+      (identifier)
+      (func_expression
+        (parameters)
+        (block
+          (expression_statement
+            (comptime_expression
+              (for_statement
+                (identifier)
+                (identifier)
+                (block
+                  (expression_statement
+                    (member_select_expression
+                      (identifier)
+                      (identifier)))))))
+          (expression_statement
+            (comptime_expression
+              (if_expression
+                (identifier)
+                (block
+                  (expression_statement
+                    (integer)))
+                (block
+                  (expression_statement
+                    (integer))))))
+          (expression_statement
+            (comptime_expression
+              (match_expression
+                (identifier)
+                (match_block
+                  (match_arm
+                    (identifier)
+                    (block)))))))))))

@@ -125,7 +125,13 @@ impl Walk<'_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee);
                 let ty = self.cx.meta.ty_or_error(scrutinee.id);
-                self.check_match(e, &ty, arms);
+                // A `comptime match` decided per instantiation runs one arm,
+                // the one its value picks; a value no arm matches is reported
+                // there, and an arm the generic body cannot reach may be the
+                // one an instantiation takes.
+                if !self.cx.meta.has::<crate::ir::ComptimeBranch>(e.id) {
+                    self.check_match(e, &ty, arms);
+                }
                 for a in arms {
                     if let Some(g) = &a.guard {
                         self.expr(g);

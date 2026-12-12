@@ -14,7 +14,10 @@ Keep it current and short: what is done, what is next, what was decided.
 - One subagent at a time (never parallel). `opus` for hard steps (GC,
   comptime, runtime), `sonnet` for mechanical ones (docs sweeps, renames).
   Give it this file plus the exact paths it needs; scope it to one sub-step.
-  ~150k tokens is a soft target: keep context lean, but let it finish.
+  **Each subagent task must be finishable in under 200k tokens** (user,
+  2026-12-12): split steps up front into small sub-steps (one mechanism or
+  one feature slice each, with its tests); prefer more, smaller agents. If
+  one runs long, tell it to wrap up and hand the rest to a fresh agent.
 - Subagents may be blocked from editing HANDOFF.md; the orchestrator applies
   the update from the agent's report.
 - Commits: plain conventional-commits title (`feat: ...`, `fix: ...`,
@@ -63,8 +66,13 @@ Keep it current and short: what is done, what is next, what was decided.
 
 ## Resume here (2026-12-11)
 
-Steps 1 and 3 are done (3 merged 2026-12-11). Next: step 2, 4–8 per the
-table (step 8 last; otherwise ask the user which is next).
+Steps 1 and 3 are done (3 merged 2026-12-11). Now: **step 4 (comptime) on
+branch `step-4`** (pushed to origin as `step-4`; 4a–4c done) — user wants it fully finished, merged and **pushed to
+origin main**; then, usage permitting, the Windows gaps. Step 2a (f128
+builtins in Nest) is parked uncommitted-quality on `wip/2a-f128` (b9ba99f:
+`lir/soft_float.rs`, `core/rt/binary128.nest`, formatter in
+`core/fmt/float.nest`; was mid differential testing against the C version,
+C file and build plumbing not yet removed).
 
 Deferred by the user (future, not now): **1f moving nursery** — a first,
 untested cut is parked on branch `wip/1f-nursery` (5baef9c, 504047d); and
@@ -146,6 +154,220 @@ possibly inlining the barrier (`lir/safepoint.rs`, `codegen/llvm/roots.rs`).
 Measure against the current main, not Boehm. Statepoints per target remain a
 future option.
 
+## Step 4 progress
+
+- **4a done** (2eac910, 6cd8e30, 3f2c1b6): `comptime for/if/match` and
+  `v.[m]` replace `#comptime for`. Expanded during **name resolution**
+  (`sema/resolve/comptime.rs`, evaluator `CtValue`): a `comptime for` body is
+  re-parsed from its saved tokens per value; dead parts are emptied
+  (`discard`, inference scans the arena for funcs); surviving parts collected
+  via `collect::collect_fragment` (`{comptime#N}` namespaces). Iterates const
+  ranges, const arrays, `type_info.<Named>().members/.variants`. Editors +
+  LSP done; bump `rev` in `editors/zed/extension.toml` after push.
+  Gaps: generic `T`/const-generic dependence refused ("not supported yet");
+  member loop var is a runtime `let` (needs comptime heap); no `size_of`,
+  calls, `#const` fns, `.nlib` constants/types in the evaluator; `#when` and
+  local `import` inside re-parsed copies; local `::` func in an unrolled body
+  can't use the loop constant. Pre-existing bugs seen: item-level
+  `X :: [3]i32 {…}` needs parens; `i64 + tuple_struct.0` (i32) reaches LLVM
+  verifier; untyped `M :: Mode.slow` fails.
+- **4b done** (2ac2f15): `#when` goes after `::` (`f :: #when(c) func`,
+  `X: T :: #when(c) v`, `A :: #when(c) T`, extern members). Prefix `#when`
+  and `#when` on a body binding are parse errors; false removes the
+  declaration (`sema/when.rs`); exclusive same-named pairs work; std
+  migrated. Editors still accept the prefix form.
+- **4c done** (2a4392b): reflection data is compile-time.
+  `ir/reflect.rs::Describer` builds `TypeInfo` as a `ConstValue` for both
+  `ConstEval` (`type_info`/`type_id`) and lowering (old builders deleted).
+  Comptime heap = `ConstValue::TypeInfo(Ty)` / `Frozen{value, ty}`, rodata,
+  dereferenceable while compiling. The `comptime for` variable is always a
+  `#comptime` constant (`AT :: m.offset`, `m.attrs` work). Resolve-time
+  evaluator reads `.nlib` constants and `type_info` members/variants via
+  `session.decls`, and core's `OS`/`ARCH`/`PROFILE` (payload-less variant
+  constants now fold in `infer::const_operand`). Calls, `size_of`, member
+  layout are refused in `comptime` forms with a reason. Two evaluators on
+  purpose: `CtValue` (resolve, decides what code exists) and `ConstEval`
+  (typed/layout). Gaps: `[m.size]u8` (lengths folded in inference); no
+  member-type reflection (no `typeof`); std still uses a run-time
+  `OS.match`; no feature flags; `test` not a constant. Stale `.nlib`s need a
+  rebuild (no recorded `OS`). Full suite / nest-lsp / core+std suites not
+  run after 4c.
+- **4d design (user, 2026-12-11): staged generic typing, not re-analysis.**
+  Generics stay typed once (`infer`) and `.nlib` stays source-free. Type
+  dependent comptime bodies are typed generically and expanded/pruned on IR
+  in `ir/mono.rs` with `ConstEval` + `ty_frames`. Stages: **4d.1**
+  `comptime if`/`match` on const generics, `size_of.<T>()`,
+  `type_info.<T>().size`, `#const` calls; **4d.2** `comptime for` over ranges
+  bounded by const generics (loop var = fresh const generic, unrolled in
+  mono); **4d.3** members/variants loops over generic `T` with `v.[m]`: an
+  opaque member type (e.g. `Ty::MemberOf`) whose **operators, methods and
+  type are resolved per copy** (user requirement: `v.[m]` must work with
+  operators and be usable as a type, e.g. passed on to another
+  `type_info`), i.e. deferred checks re-run per instantiation in mono.
+- **4d.1 done** (4dd5bab): `comptime if`/`match` whose condition needs
+  types (const generics, `size_of`/`align_of`/`type_id`/`type_info.<T>()`
+  fields, `m.offset`, `#const` calls) is kept by resolution
+  (`classify`/`defer`, marker `ir::ComptimeBranch`, persisted, `.nlib`
+  FORMAT 26), typed generically, checked as a constant expression in
+  `check::constness`, skipped by exhaustiveness, decided in
+  `mono::decide_comptime` (`Decider`: `ConstEval` after `Cloner`, before
+  `rewrite`). Works across `.nlib`. Fixed: library const-generic params
+  (`ParamDecl.const_ty`). `TypeId.eq` is `#const`. Gaps: every deferred
+  branch is typed and the function must return on all paths; a name arm
+  binds a run-time `let`; trait associated consts via bounds refused;
+  generic args can't be const expressions (`f.<N - 1>` doesn't parse).
+  Notes for 4d.2: unroll in `Decider`, lower body once with the loop var as
+  a fresh `ConstParam`, re-clone per value with `Subst.consts`; resolve hook
+  is `unroll`/`sequence`; `[i]u8` needs `Const::Param` for the synthetic
+  param. 4d.3: `member_types()` in mono; `v.[m]` deferred node following the
+  `ComptimeBranch` pattern (bump FORMAT).
+- **4d.2 done** (3ae4604): `comptime for` whose sequence needs types
+  (const-generic bounds, `size_of`/`type_info.<T>().size`, `m.size`,
+  `#const` calls, arrays from `#const` fns) is kept by resolution
+  (`defer_loop`; loop var = synthetic `DefKind::ConstParam`), typed once
+  (infer `For` arm), lowered to `If{cond: seq, then: body}` marked
+  `ir::ComptimeLoop{param}` (persisted, FORMAT 27); `mono::Decider::unroll`
+  clones the body per value (`Subst.consts`), deciding nested forms per
+  copy. Var works in `comptime if/match`, `[i]u8`, `f.<i>()`, nested loops,
+  closures; cap 65,536 copies. Gaps: scalar elements only; sequence type must
+  be known; local `::` items can't use the var; members over generic `T`
+  refused (`GENERIC_MEMBERS`). 4d.3 needs a const-value IR expr for
+  non-scalar substitution (`Cloner::const_lit`), a deferred `v.[m]` node with
+  opaque `Ty::MemberOf`, and ops/methods re-solved per copy in mono (like
+  `Dispatch::Generic` in `rewrite`).
+- **4d.3 done** (05d514a): `comptime for m in type_info.<T>().members` /
+  `.variants` over a generic `T`. `v.[m]` is an index node marked
+  `MemberSelect`, inferred as opaque `Ty::MemberOf{base, param}`, lowered to
+  a nameless `Field` marked `ir::MemberPick`. Obligations on it are assumed
+  (operators `Output = Self`; bounds saved as `ir::DeferredBounds`; meetings
+  with known types get a cast + `ir::DeferredCoerce`); methods resolve to the
+  unique trait declaring the name. Mono `unroll` substitutes member types
+  (`Subst.members`), names fields (`Picker`), carries `m` as a `ConstValue`
+  on its `ConstParam`; `Rewriter` checks per copy (operators → trait calls on
+  non-primitives, bounds, coercions, casts, `per_copy`), errors name the
+  instantiation. Fixed: generic `<T: Add/Eq>` operators on user types
+  crashed codegen. FORMAT 28. Gaps: `v.[m].x`, inherent methods,
+  non-operator assoc types, `v.[m] + w.[n]`, `!v.[m]`, no `typeof`, `str ==`
+  not `#const`, `Kind` has no `Eq`. Notes for 4e: `ConstParam` with a
+  `ConstValue` in meta already flows to LIR; struct-const mangling/dedup
+  (`push_const`, instantiation key) still open.
+- **4d.3 follow-up done** (a3bc31e): `v.[m].x` (nested, writes through
+  pointers), inherent/trait/intrinsic methods on `v.[m]` (`ir::MemberCall`,
+  `.len()`), unary ops, `a.[m] * b.[n]`; `Ty::MemberOf.path`
+  (`MemberStep::{Field, Method, Param, Assoc}`; literal args take the
+  method's parameter type), FORMAT 29. Mono `Fixer` runs once after
+  `decider.visit_function` (dead arms not checked). Gaps: `v.[m][i]`
+  refused; generic methods / named args / default params on members;
+  `v.[m] + 1.5` doesn't check literal kind vs member type; no `typeof`,
+  `str ==` not `#const`, `Kind` has no `Eq`. Pre-existing warning: unused
+  `Decls` import in `sema/tests.rs`.
+- **4d.4a done** (453868c): type-dependent comptime bodies checked per
+  instantiation. `Ty::MemberOf` → `Ty::Deferred{base, member: Option<DefId>,
+  path}` (`None` = value of a generic param type); `Inferer.per_copy`,
+  `per_copy_ty`, `try_per_copy`, `leave_per_copy` in infer; mono
+  `member_of`/`walk_steps`, `Mono.fix`; dropped arms unchecked, return-only
+  from arms OK; match payloads (`.Array(n, elem)`, `.Ptr(inner)`, name arms)
+  are per-copy `ConstParam`s (`bind_constants`). FORMAT 30. Gaps (small,
+  one agent): (1) `Self`-returning methods inherited by a `distinct` don't
+  re-wrap the result (`PerCopy::method`/`Fixer::call`); (2)
+  `leave_per_copy` only reverts `T`/`*T`/`[]T`, so e.g. a `Vec.<T>` or a
+  field/method result leaving a body stays deferred; (3) only values of
+  param type (behind ptr/slice) are opaque, `Vec.<T>` values use normal
+  generic lookup (deliberate; user informed); (4) `v[i]`/`v.[m][i]` on
+  deferred values, generic methods/named/default args on opaque receivers;
+  (5) record payloads `.V { a }` and `mut` names refused in deferred arms,
+  deref of a field of a `ConstParam` not constant; (6)
+  `resolve/comptime.rs` not rustfmt-clean.
+- **4d.4a gaps done** (38e010e): all generic-typed values per copy in
+  bodies. Named generics over `T` (`W.<T>`, `Option.<T>`, `Vec.<T>`) keep
+  their structural type (patterns, coercions work) but fields/methods are
+  looked up per copy; tuples/ptrs/slices/arrays keep shape with opaque
+  elements; operators/`for` on a `Vec.<T>` value pick the impl generically.
+  `leave_per_copy` gives leaving values their generic form
+  (`generic_form`/`generic_step`/`generic_method_sig`); distinct `Self`
+  rebound (`rebind_ty` pub(crate)); record payloads in deferred arms; `mut`
+  payloads a clear error. Guard test
+  `generic_code_outside_comptime_bodies_is_typed_as_before`; nest-lsp
+  41/41. Regression fixed (f99010b): inside bodies, calls on a named
+  generic receiver that resolve generically and need generic args, named
+  or default args or own type params take the old generic path
+  (`call_wants_generic_lookup`); record payloads now bind by name in
+  every `match` (`PayloadOrder` meta, FORMAT 31; it was a pre-existing
+  run-time bug too). Gaps: per-copy-only methods and opaque `T`/`v.[m]`
+  receivers still refuse named/default/generic args; `v[i]`/`v.[m][i]` on
+  opaque values; mono doesn't re-check leaving values vs generic form;
+  unknown field names in record variant patterns not checked.
+- **Merge point (user, 2026-12-12):** once the per-copy regression fix
+  lands (basic comptime done), merge `step-4` into main and **push origin
+  main**, then **stop** (user: don't start 4d.4b until told); 4d.4b+ goes
+  on a new branch from main later. Done 2026-12-12 (pre-merge: core,
+  std 37/37 + 1/1, twig 23/23 pass on Windows).
+- **4d.4 (user, 2026-12-12), next after the follow-up, before 4e:**
+  - **Trait generic parameters** `<trait Tr>` (a new parameter kind like
+    `<const N: usize>`), functions first; structs/enums with 4e. Usable in
+    bounds (`<trait Tr, T: Tr>`) and `dyn Tr`; a bound on a parameter
+    trait is assumed generically and checked per instantiation
+    (`DeferredBounds`-style); mono substitutes it; mangling, `.nlib`,
+    editors. (User rejected `type_id.<dyn Tr>()`, trait names as values
+    and string names as alternatives.)
+  - Reflection queries as `#const` core fns with real signatures:
+    `TypeInfo.implements.<trait Tr>()`, `.has_member("x")`,
+    `.member("x") -> Member` used as `v.[type_info.<T>().member("x")]`,
+    `trait_info.<trait Tr>() -> *TraitInfo` (name, generic params,
+    supertraits, methods: name/receiver/param+return `TypeInfo`/has
+    default, assoc types and consts, object-safe; no implementor list).
+    Work on generic `T` and on `v.[m]` types (per copy).
+  - **Member types `T.[m]` (user, 2026-12-12, part of 4d.4d):** in type
+    position, the type of member `m` (a comptime `Member`) of `T`:
+    `Vec.<T.[m]>`, `let x: T.[m]`, `type_info.<T.[m]>()`,
+    `P.[type_info.<P>().member("x")]`. On a generic `T` it is the
+    `Ty::Deferred{base: T, member: m}` that `v.[m]` has (resolved per copy);
+    on a concrete type it folds to the field's type. A general
+    `typeof(expr)` is deferred (maybe later).
+  - **Uniform rule (user, 2026-12-12), no special cases:** everything
+    inside a type-dependent comptime body (`comptime if/match/for` kept for
+    mono) is **checked per instantiation**. Values whose types involve
+    generic params are opaque there (generalize the 4d.3 `MemberOf`
+    deferral to `Ty::Param` and anything derived: fields, methods,
+    operators, calls, coercions), typed without assumptions and checked in
+    each copy; dropped arms/branches are never checked; the "must return
+    on all paths across every arm" gap goes away. Nothing is assumed
+    while typing, not even after `….implements.<Tr>()`: `v.show()` is just
+    checked in the copies where that branch survived (user: no special
+    case for `implements` either).
+    Payload bindings of type-dependent matches (`.Ptr(inner)`,
+    `.Array(n, elem)`) are compile-time constants (nested comptime forms,
+    `[n]u8`). Stays IR-based (typed once, mono checks; `.nlib`
+    source-free). Errors name the instantiation.
+  - **Agent split (user-approved, 2026-12-12):** 4d.4a per-copy checking
+    (done; gaps listed under 4d.4a) → 4d.4b
+    `<trait Tr>` params end to end (parse, resolve, infer, mono, mangling,
+    `.nlib`, editors) → 4d.4c `str ==` `#const` + `ti :: type_info.<T>()`
+    local constant → 4d.4d `implements`/`has_member`/`member` on
+    `TypeInfo` + `trait_info.<Tr>()`. (4c may be merged into 4d.)
+  - **LSP later (user, 2026-12-12):** first make everything work and
+    compile; LSP support inside comptime bodies (and LSP-only special cases
+    like offering `Tr`'s methods after `implements.<Tr>()`) comes after.
+    It matters to the user, so don't design it out.
+  - `ti :: type_info.<T>()` usable as a local constant (also in generics).
+  - Needs `str ==` `#const`.
+- **4f (user, 2026-12-11):** `#const func` may return custom structs holding
+  comptime-heap data (slices/arrays built during evaluation, `TypeInfo`,
+  `Member`), frozen into rodata, so const-generated tables can be `::`
+  constants. Proposed to keep the `#const func` name (callable at run time
+  too, like Rust `const fn`) and maybe add a compile-time-only `comptime
+  func` later. User: keep `#const func` for now (may change later).
+- **4g (user, 2026-12-11):** after step 4, a **full docs section on comptime
+  and const** (`::` constants, `#const func`, `comptime for/if/match`,
+  `v.[m]`, reflection/`type_info`, const generics, `#when`), user-facing only.
+- **Next: 4d** per-instantiation expansion (old plan text, superseded above): expand type-dependent comptime
+  forms (generic `T`, `size_of`, `#const` calls, `m.offset`) in mono, using
+  `ConstEval` (substitutes `T` via `ty_frames`) + `Describer`, re-parsing
+  copies from saved tokens like `unroll`; keep the resolve-time path for
+  type-independent forms. Then 4e const generics over structs/enums
+  (spec §5), then std users (serialize, fmt, `OS.match`) to comptime. Then
+  merge `step-4` into main and push origin main.
+
 ## Plan and status
 
 | # | Step | Status |
@@ -153,7 +375,7 @@ future option.
 | 1 | Precise GC replacing Boehm (written in Nest), `Pin` for C, warn/error on unpinned managed pointers to C. | 1a–1e, 1g done. 1f (moving nursery), 1h (performance) and compaction deferred. |
 | 2 | Move `nestc/runtime/nest_builtins.c` into Nest; C runtime is a bare minimum. | pending |
 | 3 | Windows support: the whole language (nestc, std, twig, suites, examples). Gaps under "Environment". | done (2026-12-11); only `ld -r` missing. |
-| 4 | Comptime/reflection + `#when` placement. | designed (see Decisions) |
+| 4 | Comptime/reflection + `#when` placement. | 4a–4d.3 (+ follow-up) done; next 4d.4 (trait params, reflection queries, per-copy checking), 4e pending (see Step 4 progress) |
 | 5 | Spec ↔ implementation compliance audit. | pending |
 | 6 | Review `packages/core` and `packages/std` for reorganization (no new features except `Pin`). | pending |
 | 7 | twig: git dependencies + `nest.lock`, workspaces, package sources under `src/`, full `nest.toml` docs page. Needs step 3. | designed (see Decisions) |

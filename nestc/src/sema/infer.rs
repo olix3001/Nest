@@ -372,6 +372,14 @@ pub struct ArgOrder {
     pub args: Vec<Option<NodeId>>,
 }
 
+/// The fields a record variant pattern (`.V { k, n: p }`) names, in the
+/// variant's **declaration** order rather than the order written: one entry
+/// per payload field up to the last one named, `None` for a field the pattern
+/// leaves out. Lowering builds the positional sub-patterns from it, so every
+/// later stage matches a payload by position alone.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PayloadOrder(pub Vec<Option<NodeId>>);
+
 /// The generic parameters one declaration is generic over, in the **fixed
 /// order** every instantiation of it is written in.
 ///
@@ -567,6 +575,7 @@ pub fn resolve_impl_targets(
             float_values: HashMap::new(),
 
             assumed: HashMap::new(),
+            per_copy: 0,
         };
         let Some(sx) = imp.syntax.clone() else {
             out.push(ImplTarget {
@@ -665,9 +674,27 @@ pub fn resolve_param_decls(
         float_values: HashMap::new(),
 
         assumed: HashMap::new(),
+        per_copy: 0,
     };
     let mut out = Vec::new();
     for d in defs.iter() {
+        // A `const` parameter's type is read off its declaration, which a
+        // package calling a library's generic function does not have.
+        if d.kind == DefKind::ConstParam && d.file == Some(file) {
+            let ty = cx.const_param_ty(d.id);
+            if !ty.mentions_error() {
+                out.push((
+                    d.id,
+                    super::decl::ParamDecl {
+                        bounds: Vec::new(),
+                        pinned: None,
+                        revealed: None,
+                        const_ty: Some(ty),
+                    },
+                ));
+            }
+            continue;
+        }
         if d.kind != DefKind::TypeParam || d.file != Some(file) {
             continue;
         }
@@ -716,6 +743,7 @@ pub fn resolve_param_decls(
                 bounds,
                 pinned,
                 revealed,
+                const_ty: None,
             },
         ));
     }
@@ -775,6 +803,7 @@ pub fn fold_const_values(
         float_values: HashMap::new(),
 
         assumed: HashMap::new(),
+        per_copy: 0,
     };
     let mut out = Vec::new();
     for d in defs.iter() {
@@ -845,6 +874,7 @@ pub(crate) fn signature_from_tree(
         float_values: HashMap::new(),
 
         assumed: HashMap::new(),
+        per_copy: 0,
     };
     let ty = cx.func_def_ty(def);
     cx.cx.resolve(&ty)
@@ -969,6 +999,7 @@ pub fn infer_file(
                 float_values: HashMap::new(),
 
                 assumed: HashMap::new(),
+                per_copy: 0,
             }
         };
     }
@@ -1042,8 +1073,28 @@ pub fn infer_file(
         let mut cx = fresh!();
         cx.check_type_aliases();
     }
+    // A function written inside a type dependent `comptime` body is part of
+    // it: checked in each instantiation that keeps the body, like the rest
+    // (see `Inferer::per_copy`). That includes the function a closure there
+    // is lifted into, which shares the closure's body.
+    let mut in_per_copy: HashSet<NodeId> = HashSet::new();
+    for id in ast.ids() {
+        if !ast.has_meta::<crate::ir::ComptimeBranch>(id) {
+            continue;
+        }
+        let mut stack = ast.children(id);
+        while let Some(n) = stack.pop() {
+            if in_per_copy.insert(n) {
+                stack.extend(ast.children(n));
+            }
+        }
+    }
     for func in fns {
         let mut cx = fresh!();
+        let nested = in_per_copy.contains(&func)
+            || matches!(ast.node(func).kind, NodeKind::FuncExpr { body: Some(b), .. }
+                if in_per_copy.contains(&b));
+        cx.per_copy = u32::from(nested);
         cx.infer_func(func);
         cx.finish();
     }
@@ -1318,6 +1369,11 @@ fn rigid_self_in(ty: &Ty, trait_def: DefId, params: &[Ty]) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(go).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(go(inner))),
+        Ty::Deferred { base, member, path } => Ty::Deferred {
+            base: Box::new(go(base)),
+            member: *member,
+            path: path.clone(),
+        },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,
             assoc: assoc.iter().map(|(n, t)| (n.clone(), (go)(t))).collect(),
@@ -1478,6 +1534,13 @@ struct Inferer<'a> {
     /// `Self.Item` is inside the trait. Replaced at each function, not
     /// restored, so the solver's drain after a body still sees it.
     assumed: HashMap<DefId, Vec<DefId>>,
+    /// How many type dependent `comptime` bodies enclose the expression
+    /// being typed: forms monomorphization decides per instantiation (see
+    /// `ir::ComptimeBranch`, `ir::ComptimeLoop`). Inside one, a value whose
+    /// type involves a generic parameter is known only per copy
+    /// ([`Ty::Deferred`]): what the body does with it is checked in each copy
+    /// that keeps the body, and nothing about it is assumed here.
+    per_copy: u32,
 }
 
 impl Inferer<'_> {
@@ -1970,7 +2033,287 @@ impl Inferer<'_> {
     /// Infer the type of `node`, record it, and return it.
     fn infer_expr(&mut self, node: NodeId) -> Ty {
         let ty = self.infer_expr_uncached(node);
+        let ty = self.per_copy_ty(&ty);
         self.types.insert(node, ty.clone());
+        ty
+    }
+
+    /// `ty` as a value of it is seen inside a type dependent `comptime` body:
+    /// every generic type parameter in it known only per copy
+    /// ([`Ty::Deferred`]), so `v: T` is opaque there and `p: *T` points at
+    /// something opaque. Outside such a body, and for a type that mentions no
+    /// parameter, `ty` as it is.
+    fn per_copy_ty(&self, ty: &Ty) -> Ty {
+        if self.per_copy == 0 {
+            return ty.clone();
+        }
+        let resolved = self.cx.resolve(ty);
+        if !self.mentions_type_param(&resolved) {
+            return ty.clone();
+        }
+        self.defer_type_params(&resolved)
+    }
+
+    /// Whether a generic type parameter appears in `ty` outside a type already
+    /// known only per copy.
+    fn mentions_type_param(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Nominal { def, args } => {
+                (args.is_empty() && self.defs.get(*def).kind == DefKind::TypeParam)
+                    || args.iter().any(|a| self.mentions_type_param(a))
+            }
+            Ty::Ptr { inner, .. }
+            | Ty::Slice { inner, .. }
+            | Ty::Array { inner, .. }
+            | Ty::Spread(inner) => self.mentions_type_param(inner),
+            Ty::Tuple(elems) => elems.iter().any(|e| self.mentions_type_param(e)),
+            Ty::Struct(fields) => fields.iter().any(|(_, t)| self.mentions_type_param(t)),
+            Ty::Dyn { assoc, .. } => assoc.iter().any(|(_, t)| self.mentions_type_param(t)),
+            Ty::Func { params, ret, .. } => {
+                params.iter().any(|p| self.mentions_type_param(p)) || self.mentions_type_param(ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// `ty` with each generic type parameter in it replaced by the type a value
+    /// of it has inside a type dependent `comptime` body (see
+    /// [`Inferer::per_copy_ty`]).
+    fn defer_type_params(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::Nominal { def, args }
+                if args.is_empty() && self.defs.get(*def).kind == DefKind::TypeParam =>
+            {
+                Ty::Deferred {
+                    base: Box::new(ty.clone()),
+                    member: None,
+                    path: Vec::new(),
+                }
+            }
+            Ty::Nominal { def, args } => Ty::Nominal {
+                def: *def,
+                args: args.iter().map(|a| self.defer_type_params(a)).collect(),
+            },
+            Ty::Ptr { mutable, inner } => Ty::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.defer_type_params(inner)),
+            },
+            Ty::Slice { mutable, inner } => Ty::Slice {
+                mutable: *mutable,
+                inner: Box::new(self.defer_type_params(inner)),
+            },
+            Ty::Array {
+                len,
+                mutable,
+                inner,
+            } => Ty::Array {
+                len: len.clone(),
+                mutable: *mutable,
+                inner: Box::new(self.defer_type_params(inner)),
+            },
+            Ty::Spread(inner) => Ty::Spread(Box::new(self.defer_type_params(inner))),
+            Ty::Tuple(elems) => {
+                Ty::tuple(elems.iter().map(|e| self.defer_type_params(e)).collect())
+            }
+            Ty::Struct(fields) => Ty::Struct(
+                fields
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.defer_type_params(t)))
+                    .collect(),
+            ),
+            Ty::Dyn { def, assoc } => Ty::Dyn {
+                def: *def,
+                assoc: assoc
+                    .iter()
+                    .map(|(n, t)| (n.clone(), self.defer_type_params(t)))
+                    .collect(),
+            },
+            Ty::Func { params, ret, c } => Ty::Func {
+                c: *c,
+                params: params.iter().map(|p| self.defer_type_params(p)).collect(),
+                ret: Box::new(self.defer_type_params(ret)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// The type a value leaving a type dependent `comptime` body (the value of
+    /// a branch or an arm, when `deferred` says the form is one) has outside
+    /// it: its generic form, so the code around the form is typed as generic
+    /// code always is. A value of a generic parameter's own type is of that
+    /// type again, a `Vec.<T>` a `Vec.<T>`, and a field or a method result
+    /// reached from one (known only per copy inside) is what the field or the
+    /// method gives generically. A body nested in another one keeps its value
+    /// as the outer body sees it.
+    fn leave_per_copy(&mut self, deferred: u32, node: NodeId, ty: &Ty) -> Ty {
+        if deferred == 0 || self.per_copy > deferred {
+            return ty.clone();
+        }
+        let resolved = self.cx.resolve(ty);
+        match self.generic_form(node, &resolved) {
+            Some(t) => t,
+            None => {
+                self.report(
+                    node,
+                    format!(
+                        "this value is a `{}` only in each copy of the type dependent                          `comptime` form, and it has no generic type to leave it as",
+                        resolved.display(self.defs)
+                    ),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// `ty`, a type a value has inside a type dependent `comptime` body, as
+    /// generic code sees it (see [`Inferer::leave_per_copy`]): `None` when a
+    /// step taken per copy has no generic answer.
+    fn generic_form(&mut self, at: NodeId, ty: &Ty) -> Option<Ty> {
+        if let Some(t) = undefer_params(ty) {
+            return Some(t);
+        }
+        match ty {
+            Ty::Deferred {
+                base,
+                member: None,
+                path,
+            } => {
+                let mut cur = undefer_params(base)?;
+                for step in path {
+                    cur = self.generic_step(at, &cur, step)?;
+                }
+                Some(cur)
+            }
+            Ty::Ptr { mutable, inner } => Some(Ty::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Slice { mutable, inner } => Some(Ty::Slice {
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Array {
+                len,
+                mutable,
+                inner,
+            } => Some(Ty::Array {
+                len: len.clone(),
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Tuple(elems) => {
+                let mut out = Vec::new();
+                for e in elems {
+                    out.push(self.generic_form(at, e)?);
+                }
+                Some(Ty::tuple(out))
+            }
+            Ty::Nominal { def, args } => {
+                let mut out = Vec::new();
+                for a in args {
+                    out.push(self.generic_form(at, a)?);
+                }
+                Some(Ty::Nominal {
+                    def: *def,
+                    args: out,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The generic type of one step a body took per copy from a value of the
+    /// generic type `recv`: the field's type, or what the method takes or
+    /// returns, found the way a generic call finds it.
+    fn generic_step(&mut self, at: NodeId, recv: &Ty, step: &super::ty::MemberStep) -> Option<Ty> {
+        use super::ty::MemberStep;
+        match step {
+            MemberStep::Field(name) => {
+                if let Ty::Tuple(elems) = self.autoderef(recv) {
+                    return elems.get(name.as_str().parse::<usize>().ok()?).cloned();
+                }
+                self.field_ty(recv, name.as_str())
+            }
+            MemberStep::Method(name) => {
+                let (_, ret) = self.generic_method_sig(at, recv, name)?;
+                Some(ret)
+            }
+            MemberStep::Param { method, index } => {
+                let (params, _) = self.generic_method_sig(at, recv, method)?;
+                params.get(index + 1).cloned()
+            }
+            MemberStep::Assoc { .. } => None,
+        }
+    }
+
+    /// The signature of the method `name` on a value of the generic type
+    /// `recv`, instantiated at it: its parameters (the receiver first) and
+    /// what it returns, `Self` rebound for one a `distinct` type inherits.
+    fn generic_method_sig(
+        &mut self,
+        at: NodeId,
+        recv: &Ty,
+        name: &Symbol,
+    ) -> Option<(Vec<Ty>, Ty)> {
+        let (method, rebind) = if let Some(m) = self.impl_method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some((m, _)) = self.bound_method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some(m) = self.method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some((m, repr)) = self.distinct_method_def(recv, name.as_str()) {
+            let distinct = self.autoderef(recv);
+            (m, Some((repr, distinct)))
+        } else {
+            return None;
+        };
+        let sig = self.func_def_ty(method);
+        let self_ty = match &rebind {
+            Some((repr, _)) => repr.clone(),
+            None => recv.clone(),
+        };
+        let mut map = self
+            .trait_self_subst(at, method, &self_ty)
+            .unwrap_or_default();
+        let mut generics = self.func_generic_param_defs(method);
+        let mut consts = Vec::new();
+        self.collect_generic_params(&sig, &mut generics, &mut consts);
+        generics.extend(consts);
+        for g in generics {
+            if map.tys.contains_key(&g) || map.consts.contains_key(&g) {
+                continue;
+            }
+            if self.defs.get(g).kind == DefKind::ConstParam {
+                let k = self.cx.fresh_const();
+                map.consts.insert(g, k);
+            } else {
+                let t = self.cx.fresh();
+                map.tys.insert(g, t);
+            }
+        }
+        let Ty::Func { params, ret, .. } = self.subst_type_params(&sig, &map) else {
+            return None;
+        };
+        if let Some(first) = params.first() {
+            self.unify_self_param(first, &self_ty);
+        }
+        let mut params: Vec<Ty> = params.iter().map(|p| self.cx.resolve(p)).collect();
+        let mut ret = self.cx.resolve(&ret);
+        if let Some((from, to)) = &rebind {
+            for p in params.iter_mut().skip(1) {
+                *p = rebind_ty(p, from, to);
+            }
+            ret = rebind_ty(&ret, from, to);
+        }
+        Some((params, ret))
+    }
+
+    /// Type `node`, a part of a type dependent `comptime` body (see
+    /// [`Inferer::per_copy`]).
+    fn infer_per_copy(&mut self, node: NodeId) -> Ty {
+        self.per_copy += 1;
+        let ty = self.infer_expr(node);
+        self.per_copy -= 1;
         ty
     }
 
@@ -2082,6 +2425,9 @@ impl Inferer<'_> {
                 let bty = self.infer_expr(base);
                 let bty = self.pin_str(&bty);
                 let bty = self.settle(&bty);
+                if let Some(t) = self.member_field(node, &bty, name.as_str()) {
+                    return t;
+                }
                 if let Some(ft) = self.field_ty_at(Some(node), &bty, name.as_str()) {
                     return ft;
                 }
@@ -2106,6 +2452,9 @@ impl Inferer<'_> {
             }
             NodeKind::TupleIndex { base, index } => {
                 let bty = self.infer_expr(base);
+                if let Some(t) = self.member_field(node, &bty, &index.to_string()) {
+                    return t;
+                }
                 if let Ty::Tuple(elems) = self.autoderef(&bty) {
                     if let Some(t) = elems.get(index as usize) {
                         return t.clone();
@@ -2148,6 +2497,14 @@ impl Inferer<'_> {
                     self.record_generic_arg(a);
                 }
                 self.infer_expr(base)
+            }
+            NodeKind::Index { base, index }
+                if self
+                    .ast
+                    .meta::<crate::parser::ast::MemberSelect>(node)
+                    .is_some() =>
+            {
+                self.infer_member_select(base, index)
             }
             NodeKind::Index { base, index } => {
                 let bty = self.infer_expr(base);
@@ -2222,6 +2579,10 @@ impl Inferer<'_> {
             NodeKind::MatchExpr { scrutinee, arms } => {
                 let sty = self.infer_expr(scrutinee);
                 let result = self.cx.fresh();
+                // The arms of a match decided per instantiation are checked in
+                // each copy that keeps them (see `Inferer::per_copy`).
+                let deferred = u32::from(self.ast.has_meta::<crate::ir::ComptimeBranch>(node));
+                self.per_copy += deferred;
                 for arm in arms {
                     if let NodeKind::MatchArm {
                         pattern,
@@ -2235,37 +2596,119 @@ impl Inferer<'_> {
                             self.expect(g, &gty, &Ty::Bool);
                         }
                         let bty = self.infer_expr(body);
+                        let bty = self.leave_per_copy(deferred, body, &bty);
                         self.expect(body, &bty, &result);
                     }
                 }
+                self.per_copy -= deferred;
                 result
+            }
+            // A `comptime for` whose sequence needs types (only those survive
+            // desugaring): the body is typed once, its variable a `const`
+            // parameter of the sequence's element type, and monomorphization
+            // unrolls it (see `ir::ComptimeLoop`).
+            NodeKind::For {
+                pattern,
+                iter,
+                body,
+            } => {
+                let ity = self.infer_expr(iter);
+                let ity = self.cx.resolve(&ity);
+                let elem = match &ity {
+                    Ty::Nominal { def, args }
+                        if args.len() == 1
+                            && self.lang.get("range").map(|r| self.defs.resolve_alias(r))
+                                == Some(*def) =>
+                    {
+                        Some(args[0].clone())
+                    }
+                    Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some((**inner).clone()),
+                    Ty::Error => Some(Ty::Error),
+                    _ => None,
+                };
+                let elem = match elem {
+                    Some(t) => {
+                        let t = self.cx.resolve(&t);
+                        let repr = self.numeric_repr(&self.cx.shallow(&t));
+                        // A member's or a variant's description — what
+                        // `type_info.<T>().members` / `.variants` holds — is
+                        // carried into each copy as its value.
+                        let described = matches!(&t, Ty::Nominal { def, .. }
+                        if ["reflect_member", "reflect_variant"].iter().any(|tag| {
+                            self.lang.get(tag).map(|d| self.defs.resolve_alias(d))
+                                == Some(*def)
+                        }));
+                        if !repr.is_primitive() && !described && !t.mentions_error() {
+                            let msg = format!(
+                                "a `comptime for` whose sequence needs types iterates numbers, \
+                                 `bool`s, `char`s, members or variants, but this sequence \
+                                 holds `{}`",
+                                t.display(self.defs)
+                            );
+                            self.report(iter, msg);
+                            Ty::Error
+                        } else {
+                            t
+                        }
+                    }
+                    None => {
+                        let msg = match ity {
+                            Ty::Var(_) => "the type of this `comptime for` sequence must be \
+                                           known here: write the array's type, `[N]T { … }`"
+                                .to_string(),
+                            _ => format!(
+                                "a `comptime for` iterates a range or an array, found `{}`",
+                                ity.display(self.defs)
+                            ),
+                        };
+                        self.report(iter, msg);
+                        Ty::Error
+                    }
+                };
+                if let Some(DefMeta(param)) = self.ast.meta::<DefMeta>(pattern) {
+                    self.env.insert(param, elem.clone());
+                }
+                self.types.insert(pattern, elem);
+                let bty = self.infer_per_copy(body);
+                self.expect(body, &bty, &Ty::Void);
+                Ty::Void
             }
             NodeKind::If { cond, then, els } => {
                 let cty = self.infer_expr(cond);
                 self.expect(cond, &cty, &Ty::Bool);
-                let then_ty = self.infer_expr(then);
-                match els {
-                    Some(e) => {
-                        // Both branches contribute to one result, through a
-                        // fresh variable rather than by making the `then`
-                        // branch's type the answer. That is what lets `never` be
-                        // the identity of the join: a diverging branch absorbs
-                        // into the variable and leaves the other to decide it.
-                        // Checking the `else` against the `then` instead gave
-                        // `if c { panic() } else { 1 }` the type `never`, which
-                        // is plainly wrong — it yields `1` half the time.
-                        let result = self.cx.fresh();
-                        self.expect(then, &then_ty, &result);
-                        let else_ty = self.infer_expr(e);
-                        self.expect(e, &else_ty, &result);
-                        result
+                // The branches of an `if` decided per instantiation are checked in
+                // each copy that keeps them (see `Inferer::per_copy`).
+                let deferred = u32::from(self.ast.has_meta::<crate::ir::ComptimeBranch>(node));
+                self.per_copy += deferred;
+                let ty = {
+                    let then_ty = self.infer_expr(then);
+                    match els {
+                        Some(e) => {
+                            // Both branches contribute to one result, through a
+                            // fresh variable rather than by making the `then`
+                            // branch's type the answer. That is what lets `never` be
+                            // the identity of the join: a diverging branch absorbs
+                            // into the variable and leaves the other to decide it.
+                            // Checking the `else` against the `then` instead gave
+                            // `if c { panic() } else { 1 }` the type `never`, which
+                            // is plainly wrong — it yields `1` half the time.
+                            let result = self.cx.fresh();
+                            let then_ty = self.leave_per_copy(deferred, then, &then_ty);
+                            self.expect(then, &then_ty, &result);
+                            let else_ty = self.infer_expr(e);
+                            let else_ty = self.leave_per_copy(deferred, e, &else_ty);
+                            self.expect(e, &else_ty, &result);
+                            result
+                        }
+                        // An `if` without `else` yields `void`; the `then` block must too.
+                        None => {
+                            self.expect(then, &then_ty, &Ty::Void);
+                            Ty::Void
+                        }
                     }
-                    // An `if` without `else` yields `void`; the `then` block must too.
-                    None => {
-                        self.expect(then, &then_ty, &Ty::Void);
-                        Ty::Void
-                    }
-                }
+                };
+                self.per_copy -= deferred;
+                ty
             }
             NodeKind::IfMatch {
                 pattern,
@@ -2599,6 +3042,182 @@ impl Inferer<'_> {
         out
     }
 
+    /// Type `v.[m]` left for each copy of a `comptime for` over the members of
+    /// a generic parameter: the member `m` selects is not known until then, so
+    /// its type is opaque — [`Ty::Deferred`] — and what the body does with it
+    /// is checked per copy (see `ir::mono`).
+    fn infer_member_select(&mut self, base: NodeId, member: NodeId) -> Ty {
+        let bty = self.infer_expr(base);
+        let mty = self.infer_expr(member);
+        let bty = self.settle(&bty);
+        let param = self
+            .resolved_def(member)
+            .map(|d| self.defs.resolve_alias(d))
+            .filter(|&d| self.defs.get(d).kind == DefKind::ConstParam);
+        let mty = self.cx.resolve(&mty);
+        let is_member = matches!(&mty, Ty::Nominal { def, .. }
+            if self.lang.get("reflect_member").map(|d| self.defs.resolve_alias(d)) == Some(*def));
+        let Some(param) = param.filter(|_| is_member) else {
+            if !mty.mentions_error() {
+                self.report(
+                    member,
+                    "`v.[m]` selects a member: `m` is a variable of \
+                     `comptime for m in type_info.<T>().members`",
+                );
+            }
+            return Ty::Error;
+        };
+        let head = self.cx.resolve(&self.autoderef(&bty));
+        if head.mentions_var() {
+            self.report(
+                base,
+                "the type of `v` in `v.[m]` must be known here: give it a type",
+            );
+            return Ty::Error;
+        }
+        if head.mentions_error() {
+            return Ty::Error;
+        }
+        // A value known only per copy itself (`v: T` read in the body)
+        // selects from its type: the parameter, substituted per copy.
+        let head = match head {
+            Ty::Deferred {
+                base,
+                member: None,
+                path,
+            } if path.is_empty() => *base,
+            other => other,
+        };
+        Ty::Deferred {
+            base: Box::new(head),
+            member: Some(param),
+            path: Vec::new(),
+        }
+    }
+
+    /// The receiver `recv` with one more step from a `v.[m]` whose member is
+    /// known only per copy, or `None` when `recv` is not reached from one.
+    ///
+    /// What the step yields is not known until then either: it is the same
+    /// opaque [`Ty::Deferred`], one step longer, and each copy resolves the
+    /// step on the concrete type (see `ir::mono`).
+    fn member_step(&self, recv: &Ty, step: super::ty::MemberStep) -> Option<Ty> {
+        let recv = self.cx.resolve(recv);
+        let (base, member, mut path) = match self.autoderef(&recv) {
+            Ty::Deferred { base, member, path } => (base, member, path),
+            // Inside a type dependent `comptime` body a value of a generic
+            // type built over a parameter — a `Vec.<T>`, a `Pair.<T>` — is
+            // known only per copy too: its fields and methods are looked up in
+            // each copy, on the concrete type, rather than once generically.
+            head @ Ty::Nominal { .. } if self.per_copy > 0 => {
+                let generic = undefer_params(&head)?;
+                if !matches!(&generic, Ty::Nominal { args, .. } if !args.is_empty())
+                    || !self.mentions_type_param(&generic)
+                {
+                    return None;
+                }
+                (Box::new(generic), None, Vec::new())
+            }
+            _ => return None,
+        };
+        path.push(step);
+        Some(Ty::Deferred { base, member, path })
+    }
+
+    /// `v.[m].x` (or `v.[m].0`) where the member is known only per copy: the
+    /// field is looked up in each copy, on the member's concrete type, and
+    /// typed as an opaque step from the member until then.
+    fn member_field(&mut self, node: NodeId, recv: &Ty, name: &str) -> Option<Ty> {
+        let ty = self.member_step(recv, super::ty::MemberStep::Field(Symbol::new(name)))?;
+        self.ast.set_meta(node, crate::ir::MemberField);
+        Some(ty)
+    }
+
+    /// `v.[m].name(args)` where the member is known only per copy: which method
+    /// it calls — an inherent one, or a trait's — is looked up in each copy on
+    /// the member's concrete type, and what it returns is an opaque step from
+    /// the member until then. The arguments are typed on their own; each copy
+    /// checks them against the method it found.
+    fn member_call(
+        &mut self,
+        callee: NodeId,
+        recv: &Ty,
+        name: &Symbol,
+        args: &[NodeId],
+        targs: &[NodeId],
+    ) -> Option<Ty> {
+        if self.call_wants_generic_lookup(recv, name, args, targs) {
+            return None;
+        }
+        let ty = self.member_step(recv, super::ty::MemberStep::Method(name.clone()))?;
+        if !targs.is_empty() {
+            self.report(
+                callee,
+                format!(
+                    "`{name}` is looked up on each copy's member, so it cannot take generic \
+                     arguments here"
+                ),
+            );
+        }
+        self.reject_named_args(args, "a method on a member is looked up in each copy");
+        for (index, &a) in args.iter().enumerate() {
+            let aty = self.infer_expr(a);
+            // An untyped number stays one until each copy knows the
+            // parameter it is passed to: it is typed as that parameter, the
+            // way a literal meeting a `v.[m]` in an operator is typed as it.
+            if matches!(
+                self.cx.var_kind(&aty),
+                Some(TyVarKind::Int | TyVarKind::Float)
+            ) && let Some(param) = self.member_step(
+                recv,
+                super::ty::MemberStep::Param {
+                    method: name.clone(),
+                    index,
+                },
+            ) {
+                let _ = self.cx.unify(&aty, &param);
+            }
+        }
+        self.ast
+            .set_meta(callee, crate::ir::MemberCall { name: name.clone() });
+        Some(ty)
+    }
+
+    /// Whether a method call on a value of a named generic type over a
+    /// parameter (a `Vec.<T>`, not an opaque `T` or `v.[m]`) inside a type
+    /// dependent `comptime` body is resolved generically, as outside one,
+    /// rather than in each copy: when the method is found generically and the
+    /// call needs what a per-copy lookup cannot do yet — a method generic
+    /// beyond its receiver, generic arguments, an argument passed by name, or
+    /// a defaulted parameter left out. A method only some instantiations have
+    /// (`impl W.<bool> { flag }`) is not found generically, and stays per
+    /// copy.
+    fn call_wants_generic_lookup(
+        &mut self,
+        recv: &Ty,
+        name: &Symbol,
+        args: &[NodeId],
+        targs: &[NodeId],
+    ) -> bool {
+        if self.per_copy == 0 {
+            return false;
+        }
+        let resolved = self.cx.resolve(recv);
+        if !matches!(self.autoderef(&resolved), Ty::Nominal { .. }) {
+            return false;
+        }
+        let Some(method) = self.impl_method_def(&resolved, name.as_str()) else {
+            return false;
+        };
+        if !targs.is_empty() || args.iter().any(|&a| self.arg_name(a).is_some()) {
+            return true;
+        }
+        if !self.func_generic_param_defs(method).is_empty() {
+            return true;
+        }
+        matches!(self.func_def_ty(method), Ty::Func { params, .. } if params.len() > args.len() + 1)
+    }
+
     /// Type an assignment's place, routing `a[i]` through `IndexMut` instead of
     /// `Index`. Every other place types as an ordinary expression.
     ///
@@ -2608,6 +3227,15 @@ impl Inferer<'_> {
         let NodeKind::Index { base, index } = self.ast.node(place).kind.clone() else {
             return self.infer_expr(place);
         };
+        if self
+            .ast
+            .meta::<crate::parser::ast::MemberSelect>(place)
+            .is_some()
+        {
+            let ty = self.infer_member_select(base, index);
+            self.types.insert(place, ty.clone());
+            return ty;
+        }
         let bty = self.infer_expr(base);
         let ity = self.infer_expr(index);
         // **Settle the base before asking what it is.** When the base is itself
@@ -2700,6 +3328,7 @@ impl Inferer<'_> {
                 Ty::Bool
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let (lty, rty) = self.member_operands(lhs, rhs, lty, rty);
                 self.expect(rhs, &rty, &lty);
                 // Comparing a *user* type requires it to implement `Eq` (`==`
                 // `!=`) or `Ord` (`<` `<=` `>` `>=`): register a trait bound the
@@ -2721,8 +3350,33 @@ impl Inferer<'_> {
             | BinOp::BitOr
             | BinOp::BitXor
             | BinOp::Shl
-            | BinOp::Shr => self.infer_arith_op(node, op, lty, rty),
+            | BinOp::Shr => {
+                let (lty, rty) = self.member_operands(lhs, rhs, lty, rty);
+                self.infer_arith_op(node, op, lty, rty)
+            }
         }
+    }
+
+    /// The operands of a binary operator one of which is a `v.[m]` whose
+    /// member is known only per copy ([`Ty::Deferred`]) and the other a known
+    /// type: the member converts to the other's type — `t + v.[m]` with
+    /// `t: i64` adds two `i64`s — which each copy checks it can (see
+    /// [`Inferer::try_member_coerce`]). Anything else is returned as it was.
+    fn member_operands(&mut self, lhs: NodeId, rhs: NodeId, lty: Ty, rty: Ty) -> (Ty, Ty) {
+        let l = self.cx.resolve(&lty);
+        let r = self.cx.resolve(&rty);
+        let member = |t: &Ty| matches!(t, Ty::Deferred { .. });
+        let known = |t: &Ty| !t.mentions_var() && !t.mentions_error() && !member(t);
+        let (node, from, to) = match (member(&l), member(&r)) {
+            (true, false) if known(&r) => (lhs, l, r),
+            (false, true) if known(&l) => (rhs, r, l),
+            // Two members, of two loops or two bases: the right one converts
+            // to the left one's type, which each copy checks.
+            (true, true) if l != r && !l.mentions_var() && !r.mentions_var() => (rhs, r, l),
+            _ => return (lty, rty),
+        };
+        self.try_member_coerce(node, &from, &to);
+        (to.clone(), to)
     }
 
     /// For a comparison whose operands are a concrete nominal type, require the
@@ -3020,12 +3674,122 @@ impl Inferer<'_> {
         changed
     }
 
+    /// An obligation on the type of a `v.[m]` whose member is known only per
+    /// copy ([`Ty::Deferred`]): assumed here, the way a bound is, and checked
+    /// in each copy once the member's type is substituted (see `ir::mono`).
+    ///
+    /// An operator needs nothing recorded — it stays the primitive node, and
+    /// monomorphization turns it into the impl's call where the member is not
+    /// a primitive — and neither does a method, which is a call through the
+    /// trait monomorphization selects an impl of. Any other bound (a generic
+    /// the member is passed to) is recorded on its node as a
+    /// [`DeferredBounds`](crate::ir::DeferredBounds). An associated type other
+    /// than an operator's `Output` has no answer before the copy exists.
+    fn try_solve_member(&mut self, ob: &Obligation) -> Option<Outcome> {
+        match ob {
+            Obligation::Trait {
+                self_ty,
+                trait_def,
+                args,
+                origin,
+                stamp,
+            } => {
+                let head = self.cx.shallow(self_ty);
+                if !matches!(head, Ty::Deferred { .. }) {
+                    return None;
+                }
+                let args: Vec<Ty> = args.iter().map(|a| self.cx.resolve(a)).collect();
+                if stamp.is_some() {
+                    self.ast.set_meta(
+                        *origin,
+                        StaticTraitSelf {
+                            trait_def: *trait_def,
+                            self_ty: head.clone(),
+                            trait_args: args.clone(),
+                        },
+                    );
+                }
+                let mut bounds = self
+                    .ast
+                    .meta::<crate::ir::DeferredBounds>(*origin)
+                    .unwrap_or_default();
+                bounds.0.push(crate::ir::DeferredBound {
+                    self_ty: head,
+                    trait_def: *trait_def,
+                    args,
+                });
+                self.ast.set_meta(*origin, bounds);
+                Some(Outcome::Solved)
+            }
+            Obligation::Projection {
+                self_ty,
+                trait_def,
+                args,
+                assoc,
+                out,
+                origin,
+                method,
+            } => {
+                let head = self.cx.shallow(self_ty);
+                if !matches!(head, Ty::Deferred { .. }) {
+                    return None;
+                }
+                let operator = self.builtin_row_for_trait(*trait_def).is_some();
+                if operator {
+                    // `Output` is the member's own type, as it is for every
+                    // operator of the numeric core; each copy checks it.
+                    let _ = self.cx.unify(out, &head);
+                    return Some(Outcome::Solved);
+                }
+                // Indexing, the one other projection that calls a method of
+                // the impl it selects, has no per-copy lowering yet.
+                if method.is_some() {
+                    let msg = format!(
+                        "`{}` cannot be indexed yet: its type is known only in each copy                          of the `comptime for`",
+                        head.display(self.defs)
+                    );
+                    self.report(*origin, msg);
+                    let _ = self.cx.unify(out, &Ty::Error);
+                    return Some(Outcome::Failed);
+                }
+                // Any other associated type is one more step from the member,
+                // resolved in each copy through the impl it names there; the
+                // impl itself is a bound each copy checks.
+                let Some(projected) = self.member_step(
+                    &head,
+                    super::ty::MemberStep::Assoc {
+                        trait_def: *trait_def,
+                        name: assoc.clone(),
+                    },
+                ) else {
+                    return None;
+                };
+                let _ = self.cx.unify(out, &projected);
+                let mut bounds = self
+                    .ast
+                    .meta::<crate::ir::DeferredBounds>(*origin)
+                    .unwrap_or_default();
+                bounds.0.push(crate::ir::DeferredBound {
+                    self_ty: head,
+                    trait_def: *trait_def,
+                    args: args.iter().map(|a| self.cx.resolve(a)).collect(),
+                });
+                self.ast.set_meta(*origin, bounds);
+                Some(Outcome::Solved)
+            }
+            _ => None,
+        }
+    }
+
     /// Attempt to discharge one obligation: select its impl, and for a
     /// projection also compute and unify the associated type. Returns whether it
     /// was solved, is still blocked on an unsolved variable, or failed (a
     /// diagnostic was reported).
     fn try_solve(&mut self, ob: &Obligation) -> Outcome {
         if let Some(outcome) = self.try_solve_func(ob) {
+            return outcome;
+        }
+        if let Some(outcome) = self.try_solve_member(ob) {
             return outcome;
         }
         match ob {
@@ -4644,6 +5408,11 @@ impl Inferer<'_> {
                         _ => MethodDispatch::Static,
                     };
                     return self.infer_method_call(callee, &recv, m, d, args, &targs);
+                }
+                // A method on a `v.[m]` whose member is known only per copy,
+                // looked up in each copy on the member's concrete type.
+                if let Some(ty) = self.member_call(callee, &recv, &name, args, &targs) {
+                    return ty;
                 }
                 // A method on a trait object resolves in the trait itself; which
                 // impl runs is a vtable lookup a later stage performs.
@@ -6849,12 +7618,19 @@ impl Inferer<'_> {
     }
 
     fn const_param_ty(&mut self, param: DefId) -> Ty {
+        // The variable of a `comptime for` unrolled per instantiation, whose
+        // type is its sequence's element type.
+        if let Some(t) = self.env.get(&param) {
+            return t.clone();
+        }
         let d = self.defs.get(param);
         let (Some(file), Some(node)) = (d.file, d.node) else {
             return Ty::Error;
         };
-        let NodeKind::GenericConstParam { ty, .. } = self.asts[&file].node(node).kind.clone()
-        else {
+        let Some(ast) = self.asts.get(&file) else {
+            return self.decls().const_param_ty(param).unwrap_or(Ty::Error);
+        };
+        let NodeKind::GenericConstParam { ty, .. } = ast.node(node).kind.clone() else {
             return Ty::Error;
         };
         self.ty_from_node_in(file, ty)
@@ -6972,6 +7748,11 @@ impl Inferer<'_> {
                     .collect(),
             ),
             Ty::Spread(inner) => Ty::Spread(Box::new(self.subst_type_params(inner, map))),
+            Ty::Deferred { base, member, path } => Ty::Deferred {
+                base: Box::new(self.subst_type_params(base, map)),
+                member: *member,
+                path: path.clone(),
+            },
             Ty::Func { params, ret, c } => Ty::Func {
                 c: *c,
                 params: params
@@ -8199,8 +8980,25 @@ impl Inferer<'_> {
                 }
                 VariantPatArgs::Record { fields, .. } => {
                     let payload = self.variant_payload(ty, name.as_str());
-                    for f in fields {
+                    for &f in &fields {
                         self.bind_record_field(f, payload.as_deref());
+                    }
+                    // Which payload position each named field is, for
+                    // lowering: the pattern may name them in any order.
+                    if let Some(payload) = &payload {
+                        let mut order: Vec<Option<NodeId>> = vec![None; payload.len()];
+                        for &f in &fields {
+                            if let NodeKind::FieldPat { name, .. } = &self.ast.node(f).kind
+                                && let Some(i) =
+                                    payload.iter().position(|(n, _)| n.as_ref() == Some(name))
+                            {
+                                order[i] = Some(f);
+                            }
+                        }
+                        while order.last().is_some_and(Option::is_none) {
+                            order.pop();
+                        }
+                        self.ast.set_meta(pat, PayloadOrder(order));
                     }
                 }
             },
@@ -9427,6 +10225,16 @@ impl Inferer<'_> {
             NodeKind::AssocConst {
                 default: Some(v), ..
             } => self.const_operand(file, v, what, depth + 1),
+            // A variant with no payload — `OS: Os :: .Linux`. It folds so that
+            // a library records it, and a `comptime` form in another package
+            // can choose by it.
+            NodeKind::VariantLit {
+                name,
+                args: crate::parser::ast::VariantArgs::None,
+            } => Some(ConstValue::Variant {
+                name,
+                payload: Vec::new(),
+            }),
             NodeKind::Unary { op, operand } => {
                 let v = self.const_operand(file, operand, what, depth + 1)?;
                 match crate::ir::const_eval::unary_op(op, &v) {
@@ -9818,11 +10626,15 @@ impl Inferer<'_> {
         let snapshot = self.cx.snapshot();
         if let Err((a, b)) = self.cx.unify(actual, expected) {
             self.cx.rollback(snapshot);
+            if self.try_per_copy(node, actual, expected) {
+                return;
+            }
             if self.try_int_widen(node, actual, expected)
                 || self.try_array_to_slice(node, actual, expected)
                 || self.try_dyn_coerce(node, actual, expected)
                 || self.try_anon_to_named(node, actual, expected)
                 || self.try_upcast(node, actual, expected)
+                || self.try_member_coerce(node, actual, expected)
             {
                 return;
             }
@@ -9880,6 +10692,54 @@ impl Inferer<'_> {
             return false;
         }
         self.ast.set_meta(node, Coercion { to: want });
+        true
+    }
+
+    /// Accept a `v.[m]` whose member is known only per copy
+    /// ([`Ty::Deferred`]) where another type is wanted, or another type where
+    /// the member is: the conversion is assumed here and checked in each copy
+    /// — the member's type has to be the other one, or an integer that widens
+    /// to it (see `ir::mono`). It lowers to the implicit `$cast` a widening
+    /// does, which is no conversion at all where the two are the same.
+    fn try_per_copy(&mut self, node: NodeId, actual: &Ty, expected: &Ty) -> bool {
+        if self.per_copy == 0 {
+            return false;
+        }
+        let got = self.cx.resolve(actual);
+        let want = self.cx.resolve(expected);
+        if !self.mentions_type_param(&got) && !self.mentions_type_param(&want) {
+            return false;
+        }
+        // Inside a type dependent `comptime` body a generic parameter is
+        // known only per copy wherever it is met — a literal returned as a
+        // `T`, an `i32` stored in a `T` — so the two sides are compared as
+        // the body sees them, and what does not unify is a conversion each
+        // copy checks.
+        let got = self.defer_type_params(&got);
+        let want = self.defer_type_params(&want);
+        let snapshot = self.cx.snapshot();
+        if self.cx.unify(&got, &want).is_ok() {
+            return true;
+        }
+        self.cx.rollback(snapshot);
+        self.try_member_coerce(node, &got, &want)
+    }
+
+    fn try_member_coerce(&mut self, node: NodeId, actual: &Ty, expected: &Ty) -> bool {
+        let got = self.cx.resolve(actual);
+        let want = self.cx.resolve(expected);
+        let member = |t: &Ty| matches!(t, Ty::Deferred { .. });
+        if !(member(&got) || member(&want)) || got.mentions_var() || want.mentions_var() {
+            return false;
+        }
+        self.ast.set_meta(node, Coercion { to: want.clone() });
+        self.ast.set_meta(
+            node,
+            crate::ir::DeferredCoerce {
+                from: got,
+                to: want,
+            },
+        );
         true
     }
 
@@ -10335,11 +11195,71 @@ fn is_ptr_sized(lang: &LangItems, defs: &DefTable, ty: &Ty) -> bool {
         .any(|d| defs.resolve_alias(d) == def)
 }
 
+/// `ty` with every value of a generic parameter's own type known only per
+/// copy (`Ty::Deferred` with no member and no steps) turned back into that
+/// parameter: the type as generic code outside a type dependent `comptime`
+/// body sees it. `None` when `ty` holds anything else known only per copy (a
+/// `v.[m]`, or a step taken from a value).
+fn undefer_params(ty: &Ty) -> Option<Ty> {
+    let all = |tys: &[Ty]| tys.iter().map(undefer_params).collect::<Option<Vec<_>>>();
+    Some(match ty {
+        Ty::Deferred { base, member, path } => {
+            if member.is_some() || !path.is_empty() {
+                return None;
+            }
+            (**base).clone()
+        }
+        Ty::Nominal { def, args } => Ty::Nominal {
+            def: *def,
+            args: all(args)?,
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Slice { mutable, inner } => Ty::Slice {
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Array {
+            len,
+            mutable,
+            inner,
+        } => Ty::Array {
+            len: len.clone(),
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Tuple(elems) => Ty::tuple(all(elems)?),
+        Ty::Spread(inner) => Ty::Spread(Box::new(undefer_params(inner)?)),
+        Ty::Struct(fields) => Ty::Struct(
+            fields
+                .iter()
+                .map(|(n, t)| Some((n.clone(), undefer_params(t)?)))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        Ty::Dyn { def, assoc } => Ty::Dyn {
+            def: *def,
+            assoc: assoc
+                .iter()
+                .map(|(n, t)| Some((n.clone(), undefer_params(t)?)))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        Ty::Func { params, ret, c } => Ty::Func {
+            c: *c,
+            params: all(params)?,
+            ret: Box::new(undefer_params(ret)?),
+        },
+        other => other.clone(),
+    })
+}
+
 /// Replace every occurrence of `from` with `to` inside `ty`.
 ///
 /// Used to rebind `Self` when a method is reached through a `distinct` type's
-/// representation — see [`Inferer::infer_method_call_rebound`].
-fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
+/// representation — see [`Inferer::infer_method_call_rebound`], and the same
+/// for a method a copy of a type dependent `comptime` body finds (`ir::mono`).
+pub(crate) fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
     if ty == from {
         return to.clone();
     }
@@ -10363,6 +11283,11 @@ fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
         },
         Ty::Tuple(elems) => Ty::tuple(elems.iter().map(|e| rebind_ty(e, from, to)).collect()),
         Ty::Spread(inner) => Ty::Spread(Box::new(rebind_ty(inner, from, to))),
+        Ty::Deferred { base, member, path } => Ty::Deferred {
+            base: Box::new(rebind_ty(base, from, to)),
+            member: *member,
+            path: path.clone(),
+        },
         Ty::Dyn { def, assoc } => Ty::Dyn {
             def: *def,
             assoc: assoc

@@ -961,23 +961,50 @@ fn a_program_links_and_runs() {
             "E :: struct { op: str, code: i32 }\n             inner :: func () -> Result.<i32, E> { return .err(E { op: \"open\", code: 7 }) }\n             outer :: func () -> Result.<[]u8, E> {\n            \x20 let v: i32 := inner().?\n            \x20 return .ok(\"x\".as_bytes())\n             }\n             main :: func () -> i32 {\n            \x20 return outer().match {\n            \x20   .ok(_) => 0,\n            \x20   .err(e) => { if e.op != \"open\" { return 1 }; return e.code },\n            \x20 }\n             }\n",
             7,
         ),
-        // `#comptime for`, unrolled: four copies of the body, each typed on its
+        // `comptime for`, unrolled: four copies of the body, each typed on its
         // own, and the loop variable a compile-time constant — which is what
         // lets `[i]u8` be a different type in each. 0+1+2+3, then 1+1+2+2+3+3.
         (
             "{ size_of } :: import <core/mem>\n\
              main :: func () -> i32 {\n\
             \x20 let mut total: i32 := 0\n\
-            \x20 #comptime for i in 0..<4 { total = total + i }\n\
+            \x20 comptime for i in 0..<4 { total = total + i }\n\
             \x20 let mut n: usize := 0\n\
-            \x20 #comptime for k in 1..=3 {\n\
+            \x20 comptime for k in 1..=3 {\n\
             \x20   let a: [k]u8 := .{ 0; k }\n\
             \x20   n = n + a.len() + size_of.<[k]u8>()\n\
             \x20 }\n\
-            \x20 #comptime for z in 5..<5 { n = n + 1000 }\n\
+            \x20 comptime for z in 5..<5 { n = n + 1000 }\n\
             \x20 return total + cast.<i32>(n)\n\
              }\n",
             18,
+        ),
+        // The other `comptime` forms, and typed member access: each copy of
+        // the loop reads its own member at its own type, the dead branch and
+        // the dead arm are never compiled, and an array and a constant-bounded
+        // range unroll like a literal one. 7 + 1 + 100 (members), 3 (names),
+        // 60 (array), 3 (range), 10 (match), 2 (if).
+        (
+            "{ type_info } :: import <core/reflect>
+             S :: struct { a: u8, b: i64, c: bool }
+             Mode :: enum { fast, slow }
+             N :: 1 + 2
+             VALS :: ([3]i64 { 10, 20, 30 })
+             main :: func () -> i32 {
+              let s := S { a: 7, b: 100, c: true }
+              let mut t: i64 := 0
+              comptime for m in type_info.<S>().members {
+                comptime if m.name == \"c\" { if s.[m] { t = t + 1 } } else { t = t + cast.<i64>(s.[m]) }
+                t = t + cast.<i64>(m.name.len())
+              }
+              comptime for v in VALS { t = t + v }
+              comptime for i in 0..<N { t = t + 1 }
+              comptime match Mode.slow { .fast => { t = t + nothing }, .slow => { t = t + 10 } }
+              let w: i64 := comptime if N > 2 { 2 } else { 0 }
+              return cast.<i32>(t + w)
+             }
+",
+            186,
         ),
         // A call through a bound on a method taking `self: *Self` reaches the
         // concrete impl rather than a blanket one at `T = *bool`, and the
@@ -1152,6 +1179,13 @@ fn a_program_links_and_runs() {
             8,
         ),
     ] {
+        links_and_runs(src, status);
+    }
+}
+
+/// Compile `src` as `main` with `std`, link it and run it, expecting `status`.
+fn links_and_runs(src: &str, status: i32) {
+    {
         let mut session = Session::with_loader(Box::new(MemLoader::new().with("main", src)));
         // The host's target, which the program is linked and run on: `std`
         // declares what it calls per target (`std/os/libc.nest`).
@@ -1200,6 +1234,780 @@ fn a_program_links_and_runs() {
         let ran = std::process::Command::new(&exe).status().expect("it runs");
         assert_eq!(ran.code(), Some(status), "{src:?} exited {ran}");
     }
+}
+
+/// **Reflection data is compile-time data.** The variable of a `comptime for`
+/// over members is a constant, so its offset and size are numbers in a `::`
+/// constant, and the description it reads at run time — attributes included,
+/// whose values live in the comptime heap — is the one the evaluator built.
+#[test]
+fn reflection_data_is_known_while_compiling() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    for (src, status) in [
+        // Offset plus size, per member: `a` 0 + 1, `b` 8 + 8, `c` 16 + 1 = 34;
+        // and the same description read by two top-level constants.
+        (
+            "{ type_info } :: import <core/reflect>
+             S :: struct { a: u8, b: i64, c: bool }
+             OFF :: type_info.<S>().members[1].offset
+             SIZE :: type_info.<S>().size
+             main :: func () -> i32 {
+              let mut t: usize := 0
+              comptime for m in type_info.<S>().members {
+                AT :: m.offset
+                t = t + AT + m.size
+              }
+              if OFF != 8 { return 1 }
+              if SIZE != 24 { return 2 }
+              return cast.<i32>(t)
+             }
+",
+            34,
+        ),
+        // A member's attributes, read at run time out of the constant the loop
+        // variable is: the value behind `data` is frozen read-only data. The
+        // kind of a pointer member points at its target's description.
+        (
+            "r :: import <core/reflect>
+             @attribute Json :: struct { rename: str, skip: bool }
+             Node :: struct {
+              @Json(rename: \"value\", skip: false) v: i32,
+              next: *Node,
+             }
+             main :: func () -> i32 {
+              let mut t: i32 := 0
+              comptime for m in r.type_info.<Node>().members {
+                comptime if m.name == \"v\" {
+                  let j: Json := r.attr_of.<Json>(m.attrs).!
+                  if j.rename != \"value\" { return 1 }
+                  t = t + 1
+                } else {
+                  m.kind.match {
+                    .Ptr(p) => { if p.name != \"Node\" { return 2 }; t = t + 10 },
+                    _ => { return 3 },
+                  }
+                }
+              }
+              return t
+             }
+",
+            11,
+        ),
+        // The target is a constant too: only this host's arm is compiled, and
+        // the others name functions that exist nowhere.
+        (
+            "{ OS } :: import <core/target>
+             main :: func () -> i32 {
+              return comptime match OS {
+                .Linux => 1,
+                .Macos => 2,
+                .Windows => 3,
+                _ => nowhere(),
+              }
+             }
+",
+            if cfg!(windows) {
+                3
+            } else if cfg!(target_os = "macos") {
+                2
+            } else {
+                1
+            },
+        ),
+    ] {
+        links_and_runs(src, status);
+    }
+}
+
+/// A `comptime if` / `comptime match` whose condition depends on a generic
+/// parameter is decided per instantiation: each copy runs only the branch its
+/// arguments choose.
+#[test]
+fn comptime_branches_are_decided_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // width: 1 + 4 + 9; pick: 100 + 20 + 7; big: 30; dbl: 16; the member
+    // offsets of `S`: 1 + 2; a concrete `size_of`: 3. Total 193.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         { type_info } :: import <core/reflect>
+         S :: struct { a: u8, b: i64 }
+         twice :: #const func (n: usize) -> usize { return n * 2 }
+         width :: func <T> () -> i32 {
+          comptime if size_of.<T>() == 1 {
+            return 1
+          } else if size_of.<T>() == 4 {
+            return 4
+          } else {
+            return 9
+          }
+         }
+         pick :: func <const N: usize> () -> i32 {
+          return comptime match N {
+            0 => 100,
+            1 | 2 => 20,
+            n => cast.<i32>(n),
+          }
+         }
+         big :: func <T> () -> bool {
+          return comptime if type_info.<T>().size > 8 { true } else { false }
+         }
+         dbl :: func <T> () -> i32 {
+          let mut r: i32 := 0
+          comptime if twice(size_of.<T>()) == 16 { r = 16 }
+          return r
+         }
+         main :: func () -> i32 {
+          let mut t: i32 := 0
+          t = t + width.<u8>() + width.<i32>() + width.<i64>()
+          t = t + pick.<0>() + pick.<2>() + pick.<7>()
+          if big.<S>() { t = t + 30 }
+          if big.<u8>() { t = t + 50 }
+          t = t + dbl.<i64>() + dbl.<u8>()
+          comptime for m in type_info.<S>().members {
+            comptime if m.offset == 0 { t = t + 1 } else { t = t + 2 }
+          }
+          comptime if size_of.<S>() == 16 { t = t + 3 }
+          return t
+         }
+",
+        193,
+    );
+    // `align_of` and `type_id`, compared with `==`: 8 + 1 + 100 + 0.
+    links_and_runs(
+        "{ align_of } :: import <core/mem>
+         { type_id } :: import <core/reflect>
+         al :: func <T> () -> i32 {
+          return comptime if align_of.<T>() == 8 { 8 } else { 1 }
+         }
+         is_int :: func <T> () -> i32 {
+          return comptime if type_id.<T>() == type_id.<i32>() { 100 } else { 0 }
+         }
+         main :: func () -> i32 {
+          return al.<i64>() + al.<u8>() + is_int.<i32>() + is_int.<u8>()
+         }
+",
+        109,
+    );
+}
+
+/// A `comptime for` whose sequence needs types is unrolled per instantiation:
+/// each copy of the body sees the loop variable as a constant.
+#[test]
+fn comptime_loops_are_unrolled_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // sum: 0 + 1 + 2 + 3; lens: 100 + 1 + 2 + 3; bytes: 4 + 1; nested:
+    // 0 + 1 + 2 + 3; gen: 0 + 10 + 20. Total 153.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         sum :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { t = t + i }
+          return t
+         }
+         lens :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 1..=N {
+            comptime if i == 1 { t = t + 100 }
+            let buf: [i]u8 := .{ 0; i }
+            t = t + buf.len()
+          }
+          return t
+         }
+         bytes :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for _ in 0..<size_of.<T>() { t = t + 1 }
+          return t
+         }
+         nested :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { comptime for j in 0..<i { t = t + 1 } }
+          return t
+         }
+         get :: func <const K: usize> () -> usize { return K * 10 }
+         gen :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<N { t = t + get.<i>() }
+          return t
+         }
+         main :: func () -> i32 {
+          let t := sum.<4>() + lens.<3>() + bytes.<i32>() + bytes.<u8>() + nested.<4>() + gen.<3>()
+          return cast.<i32>(t)
+         }
+",
+        153,
+    );
+    // info: 16; dbl: 2 * 2; brk: one per pass of the `while`, whose
+    // `continue` the copies share; the loop in `main`: 16; table: 1 + 2 + 3.
+    // Total 45.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         { type_info } :: import <core/reflect>
+         S :: struct { a: u8, b: i64 }
+         twice :: #const func (n: usize) -> usize { return n * 2 }
+         table :: #const func () -> [3]usize { return .{ 1, 2, 3 } }
+         info :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<type_info.<T>().size { t = t + 1 }
+          return t
+         }
+         dbl :: func <T> () -> usize {
+          let mut t: usize := 0
+          comptime for i in 0..<twice(size_of.<T>()) { t = t + 1 }
+          return t
+         }
+         brk :: func <const N: usize> () -> usize {
+          let mut t: usize := 0
+          let mut k: usize := 0
+          while k < 3 {
+            k = k + 1
+            comptime for i in 0..<N {
+              if i == 1 { continue }
+              t = t + 1
+            }
+          }
+          return t
+         }
+         main :: func () -> i32 {
+          let mut t: usize := info.<S>() + dbl.<u16>() + brk.<3>()
+          comptime for i in 0..<size_of.<S>() { t = t + 1 }
+          comptime for x in table() { t = t + x }
+          return cast.<i32>(t)
+         }
+",
+        45,
+    );
+}
+
+/// A `comptime for` over the members of a generic parameter reads, in each
+/// copy, the member it names: `v.[m]` is that member for operators, casts,
+/// comparisons, trait methods, generics it is passed to and writes.
+#[test]
+fn comptime_member_loops_read_each_member() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // p after bump: a 1 * 2 + 1 = 3, v.x 2 + 2 = 4, b 3 + 1 = 4.
+    // sum_ints(p): 3 + 4 = 7; sum_ints(q): 10 + 20 = 30.
+    // eq: p == p, q != q2: 100. weights(p): 1 + 10 + 1 = 12, sizes 4 + 4 + 1:
+    // 9 * 2 = 18. plus.<V>: 5 + 6 = 11. Total 178.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         { Add } :: import <core/ops>
+         { Eq } :: import <core/cmp>
+         V :: struct { x: i32 }
+         impl Add.<V> for V {
+          Output :: V
+          add :: func (self: Self, rhs: V) -> V { return V { x: self.x + rhs.x } }
+         }
+         impl Eq for V { eq :: func (self: Self, rhs: Self) -> bool { return self.x == rhs.x } }
+         Weigh :: trait { weight :: func (self: Self) -> i64 }
+         impl Weigh for i32 { weight :: func (self: Self) -> i64 { return 1 } }
+         impl Weigh for u8 { weight :: func (self: Self) -> i64 { return 1 } }
+         impl Weigh for V { weight :: func (self: Self) -> i64 { return 10 } }
+         P :: struct { a: i32, v: V, b: u8 }
+         Q :: struct(i64, u16)
+         size :: func <U> (x: U) -> i64 { return cast.<i64>(type_info.<U>().size) }
+         plus :: func <T: Add.<T, Output = T>> (a: T, b: T) -> T { return a + b }
+         sum_ints :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime match m.kind {
+              .Int | .Uint => { t = t + v.[m] },
+              _ => {},
+            }
+          }
+          return t
+         }
+         eq :: func <T> (a: T, b: T) -> bool {
+          comptime for m in type_info.<T>().members {
+            if a.[m] != b.[m] { return false }
+          }
+          return true
+         }
+         weights :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            t = t + v.[m].weight() + size(v.[m]) * 2
+          }
+          return t
+         }
+         bump :: func <T> (p: *mut T) {
+          comptime for m in type_info.<T>().members {
+            comptime if m.offset == 0 {
+              p.[m] = p.[m] * 2 + 1
+            } else {
+              p.[m] = p.[m] + p.[m]
+            }
+          }
+         }
+         main :: func () -> i32 {
+          let mut p := P { a: 1, v: V { x: 2 }, b: 2 }
+          bump(&mut p)
+          let q := Q(10, 20)
+          let mut t := sum_ints(p) + sum_ints(q)
+          if eq(p, p) && !eq(q, Q(10, 21)) { t = t + 100 }
+          t = t + weights(p) + cast.<i64>(plus(V { x: 5 }, V { x: 6 }).x)
+          return cast.<i32>(t)
+         }
+",
+        178,
+    );
+}
+
+/// What a copy reaches from its member is the concrete member's too: fields
+/// (nested, and written through a pointer), inherent methods (borrowing the
+/// receiver, taking a literal as their parameter's type, and `core`'s
+/// intrinsic `.len()`), unary operators, and two members of two loops in one
+/// operator.
+#[test]
+fn comptime_member_loops_reach_through_each_member() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // fields(p): a 1 + 5 + 2 = 8, b 10 + 6 + 20 = 36: 44. writes: a.x 5,
+    // b.x 14, both w.y 2. fields(p): a 5 + 2 + 10 = 17, b 14 + 2 + 28 = 44:
+    // 61. unary: -7 + ~250u8 (5) + 100 = 98. dot: 2 * 4 + 3 * 5 = 23.
+    // lens: 3 + 2 = 5. 44 + 61 + 98 + 23 + 5 - 205 = 26.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         W :: struct { y: i64 }
+         V :: struct { x: i32, w: W }
+         impl V {
+          twice :: func (self: *Self) -> i32 { return self.x * 2 }
+          bump :: func (self: *mut Self, by: i32) { self.x = self.x + by }
+         }
+         P :: struct { a: V, b: V }
+         N :: struct { i: i32, k: u8, ok: bool }
+         A :: struct { x: i32, y: i32 }
+         B :: struct(i32, i32)
+         fields :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            t = t + cast.<i64>(v.[m].x) + v.[m].w.y + cast.<i64>(v.[m].twice())
+          }
+          return t
+         }
+         writes :: func <T> (p: *mut T) {
+          comptime for m in type_info.<T>().members {
+            p.[m].x = p.[m].x + 1
+            p.[m].w.y = 2
+            p.[m].bump(3)
+          }
+         }
+         unary :: func <T> (v: T) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime match m.kind {
+              .Int => { t = t + cast.<i64>(-v.[m]) },
+              .Uint => { t = t + cast.<i64>(~v.[m]) },
+              .Bool => { if !v.[m] { t = t + 100 } },
+              _ => {},
+            }
+          }
+          return t
+         }
+         L :: struct { xs: [3]i32, ys: []i32 }
+         lens :: func <T> (v: T) -> usize {
+          let mut t: usize := 0
+          comptime for m in type_info.<T>().members { t = t + v.[m].len() }
+          return t
+         }
+         dot :: func <T, U> (a: T, b: U) -> i64 {
+          let mut t: i64 := 0
+          comptime for m in type_info.<T>().members {
+            comptime for n in type_info.<U>().members {
+              comptime if m.index == n.index { t = t + cast.<i64>(a.[m] * b.[n]) }
+            }
+          }
+          return t
+         }
+         main :: func () -> i32 {
+          let mut p := P { a: V { x: 1, w: W { y: 5 } }, b: V { x: 10, w: W { y: 6 } } }
+          let f0 := fields(p)
+          writes(&mut p)
+          let f1 := fields(p)
+          let u := unary(N { i: 7, k: 250, ok: false })
+          let d := dot(A { x: 2, y: 3 }, B(4, 5))
+          let l := lens(L { xs: [_]i32 { 1, 2, 3 }, ys: [_]i32 { 4, 5 }[..] })
+          return cast.<i32>(f0 + f1 + u + d + cast.<i64>(l) - 205)
+         }
+",
+        26,
+    );
+}
+
+/// Inside a type dependent `comptime` body a value of a generic parameter's
+/// type is checked per instantiation: operators, literals, fields and methods
+/// on a plain `T` work in the copies that keep them, a function may return
+/// only from its arms, and an arm a copy drops is never checked.
+#[test]
+fn comptime_bodies_are_checked_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // bump: 41 + 1 = 42, 1.5 * 2 = 3; len_of: 5 + 0; xof: 5 + 7;
+    // zero: 0 + 1.5 * 2 = 3. Total 65.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         P :: struct { x: i32, y: i32 }
+         bump :: func <T> (v: T) -> T {
+          comptime match type_info.<T>().kind {
+            .Int => { return v + 1 },
+            .Float => { return v * 2.0 },
+            _ => { return v },
+          }
+         }
+         len_of :: func <T> (v: T) -> usize {
+          comptime if type_id.<T>() == type_id.<str>() {
+            return v.len()
+          } else {
+            return 0
+          }
+         }
+         xof :: func <T> (v: T) -> i32 {
+          comptime if type_id.<T>() == type_id.<P>() {
+            return v.x
+          }
+          return 7
+         }
+         zero :: func <T> () -> T {
+          comptime match type_info.<T>().kind {
+            .Int => { return 0 },
+            _ => { return 1.5 },
+          }
+         }
+         main :: func () -> i32 {
+          let a := bump(cast.<i32>(41))
+          let b := bump(1.5)
+          let c := len_of(\"hello\")
+          let d := len_of(3)
+          let e := xof(P { x: 5, y: 6 }) + xof(true)
+          let z := zero.<i32>() + cast.<i32>(zero.<f64>() * 2.0)
+          return a + cast.<i32>(b) + cast.<i32>(c + d) + e + z
+         }
+",
+        65,
+    );
+    // Nested forms (a member loop and a `comptime if` inside a kind match),
+    // a value handed to a bounded generic and to a function taking `i64`,
+    // fields written through a `*mut T`, and a method through it.
+    // sum(p): 1 + 2 + 20 = 23; sum(5): 5; sum(true): 0; ptr: x 101,
+    // y 1010. 23 + 5 + 101 + 1010 - 1100 = 39.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         P :: struct { x: i32, y: i32 }
+         Show :: trait { show :: func (self: Self) -> i32 }
+         impl Show for P { show :: func (self: Self) -> i32 { return self.x * 10 } }
+         twice :: func <U: Show> (u: U) -> i32 { return u.show() * 2 }
+         takes :: func (n: i64) -> i64 { return n }
+         sum :: func <T> (v: T) -> i64 {
+          comptime match type_info.<T>().kind {
+            .Struct => {
+              let mut t: i64 := 0
+              comptime for m in type_info.<T>().members {
+                comptime if size_of.<T>() == 8 { t = t + cast.<i64>(v.[m]) }
+              }
+              return t + cast.<i64>(twice(v))
+            },
+            .Int => { return takes(v) },
+            _ => { return 0 },
+          }
+         }
+         ptr :: func <T> (p: *mut T) {
+          comptime if type_id.<T>() == type_id.<P>() {
+            p.x = p.x + 100
+            p.y = p.show()
+          }
+         }
+         main :: func () -> i32 {
+          let mut p := P { x: 1, y: 2 }
+          let a := sum(p)
+          let b := sum(cast.<i64>(5)) + sum(true)
+          ptr(&mut p)
+          let mut n: i64 := 3
+          ptr(&mut n)
+          return cast.<i32>(a + b) + p.x + p.y - 1100
+         }
+",
+        39,
+    );
+    // A closure, an array of `T`, local copies and an `else if` chain inside
+    // the body: f(true) 1; f(P) 6 + 3 + 4; f(9) 10. Total 24.
+    links_and_runs(
+        "{ type_info, type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         P :: struct { x: i32 }
+         f :: func <T> (v: T) -> i32 {
+          let mut r: i32 := 0
+          comptime if size_of.<T>() == 1 {
+            r = 1
+          } else if type_id.<T>() == type_id.<P>() {
+            let g := func (p: T) -> i32 { return p.x * 2 }
+            r = g(v)
+            let arr: [2]T := .{ v, v }
+            r = r + arr[1].x
+            let mut w := v
+            w.x = w.x + 1
+            r = r + w.x
+          } else {
+            let mut u := v
+            u = u + 1
+            r = cast.<i32>(u)
+          }
+          return r
+         }
+         main :: func () -> i32 {
+          return f(true) + f(P { x: 3 }) + f(cast.<i64>(9))
+         }
+",
+        24,
+    );
+}
+
+/// Every value whose type involves a generic parameter is checked per copy
+/// inside a type dependent body — a `W.<T>`, a `(T, i32)`, an `Option.<T>` —
+/// so a method only one instantiation has is callable where that copy keeps
+/// it; what leaves a body is typed generically again; a `Self` result of a
+/// method a `distinct` type inherits is the distinct type.
+#[test]
+fn comptime_bodies_check_generic_values_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // f(W.<bool>): 2 + 3 + 100 + 1 + 1 = 107; f(W.<i32>): 4 + 5 + 6 + 6 + 6 +
+    // 7 = 34; g(W.<i32>): 6 + 6 + 4 = 16; g(W.<bool>): 0 + 1 = 1. Total 158.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         W :: struct <T> { a: T, n: i32 }
+         impl <T> W.<T> { get :: func (self: Self) -> T { return self.a } }
+         impl W.<bool> { flag :: func (self: Self) -> i32 { return 100 } }
+         f :: func <T> (w: W.<T>, t: (T, i32), o: Option.<T>) -> i32 {
+          let mut r: i32 := w.n + t.1
+          comptime if type_id.<T>() == type_id.<bool>() {
+            r = r + w.flag()
+            if w.get() { r = r + 1 }
+            if t.0 { r = r + 1 }
+          } else if type_id.<T>() == type_id.<i32>() {
+            r = r + w.get() + t.0 + w.a
+            r = r + o.match { .some(x) => x + 1, .none => 0 }
+          }
+          return r
+         }
+         g :: func <T> (w: W.<T>) -> i32 {
+          let leaving := comptime if type_id.<T>() == type_id.<i32>() { w.get() } else { w.a }
+          let n := comptime if type_id.<T>() == type_id.<i32>() { w.n } else { 0 }
+          let same := comptime if type_id.<T>() == type_id.<i32>() { w } else { w }
+          let mut r: i32 := n + same.n
+          comptime if type_id.<T>() == type_id.<i32>() { r = r + leaving }
+          return r
+         }
+         main :: func () -> i32 {
+          let a := f(W.<bool> { a: true, n: 2 }, .{ true, 3 }, .none)
+          let b := f(W.<i32> { a: 6, n: 4 }, .{ 6, 5 }, .some(6))
+          let c := g(W.<i32> { a: 4, n: 6 })
+          let d := g(W.<bool> { a: false, n: 1 })
+          return a + b + c + d
+         }
+",
+        158,
+    );
+    // An inherited `Self` method on a `distinct` type: its result is the
+    // distinct type in the copy, so it passes where a `Q` is wanted.
+    // h(Q{3}): 6; h(5): 5. Total 11.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         P :: struct { x: i32 }
+         impl P { dup :: func (self: Self) -> Self { return P { x: self.x * 2 } } }
+         Q :: distinct P
+         unq :: func (q: Q) -> i32 { return cast.<P>(q).x }
+         h :: func <T> (v: T) -> i32 {
+          comptime if type_id.<T>() == type_id.<Q>() {
+            return unq(v.dup())
+          } else {
+            return 5
+          }
+         }
+         main :: func () -> i32 {
+          return h(cast.<Q>(P { x: 3 })) + h(true)
+         }
+",
+        11,
+    );
+    // A record payload, bound by name in an arm decided per instantiation:
+    // constants of the copy. cnt(true): 3 + 4 = 7; cnt(i64): 0.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         S :: enum { Small { n: usize, k: usize }, Big }
+         shape :: #const func (size: usize) -> S {
+          if size == 1 { return .Small { n: 3, k: 4 } }
+          return .Big
+         }
+         cnt :: func <T> (v: T) -> usize {
+          comptime match shape(size_of.<T>()) {
+            .Small { n, k: kk } => {
+              let buf: [n]u8 := .{ 0; n }
+              return buf.len() + kk
+            },
+            .Big => { return 0 },
+          }
+         }
+         main :: func () -> i32 {
+          return cast.<i32>(cnt(true) + cnt(cast.<i64>(1)))
+         }
+",
+        7,
+    );
+}
+
+/// A method generic beyond its receiver, and named and defaulted arguments,
+/// on a value of a named generic type over `T` inside a type dependent body
+/// (resolved generically, as outside one); a method only one instantiation
+/// has still resolves per copy beside them. And a record payload binds by
+/// field name, in a deferred arm and a runtime one alike.
+#[test]
+fn comptime_bodies_call_generic_methods_on_generic_values() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // f(W.<bool>{n: 2}): 2 + 8 (pick, size of i64) + (2 + 10) (add) + (2 +
+    // 5) (add, by name) + 100 (flag) = 129; f(W.<i32>{n: 3}): 3 + 8 + 13 + 8
+    // + (3 + 1) (tw.<i32>) = 36. Total 165.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         { size_of } :: import <core/mem>
+         W :: struct <T> { a: T, n: i32 }
+         impl <T> W.<T> {
+          pick :: func <U> (self: Self, u: U) -> i32 { return cast.<i32>(size_of.<U>()) }
+          add :: func (self: Self, k: i32 := 10, m: i32 := 0) -> i32 { return self.n + k + m }
+          tw :: func <U> (self: Self, u: U) -> W.<U> { return W.<U> { a: u, n: self.n + 1 } }
+         }
+         impl W.<bool> { flag :: func (self: Self) -> i32 { return 100 } }
+         f :: func <T> (w: W.<T>) -> i32 {
+          let mut r: i32 := w.n
+          comptime if type_id.<T>() == type_id.<bool>() {
+            r = r + w.pick(cast.<i64>(7)) + w.add() + w.add(m: 5, k: 0)
+            r = r + w.flag()
+          } else {
+            r = r + w.pick.<i64>(7) + w.add() + w.add(5)
+            r = r + w.tw(1).n
+          }
+          return r
+         }
+         main :: func () -> i32 {
+          return f(W.<bool> { a: true, n: 2 }) + f(W.<i32> { a: 6, n: 3 })
+         }
+",
+        165,
+    );
+    // A record payload bound out of the variant's declaration order, by
+    // name, and with a renamed and a skipped field. one(true): 4 * 10 + 3
+    // + 4 = 47; one(i64): 0; the runtime `match`: 43. Total 90.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         S :: enum { Small { n: usize, k: usize }, Big }
+         shape :: #const func (size: usize) -> S {
+          if size == 1 { return .Small { n: 3, k: 4 } }
+          return .Big
+         }
+         one :: func <T> (v: T) -> usize {
+          let x := comptime match shape(size_of.<T>()) {
+            .Small { k, n } => k * 10 + n,
+            .Big => 0,
+          }
+          let y := comptime match shape(size_of.<T>()) {
+            .Small { k: a, n: _ } => {
+              let buf: [a]u8 := .{ 0; a }
+              buf.len()
+            },
+            .Big => 0,
+          }
+          return x + y
+         }
+         main :: func () -> i32 {
+          let s: S := .Small { n: 3, k: 4 }
+          let z := s.match { .Small { k, n } => k * 10 + n, .Big => 0 }
+          return cast.<i32>(one(true) + one(cast.<i64>(1)) + z)
+         }
+",
+        90,
+    );
+    // The same through a trait implemented for a type of another package
+    // (`Option`), whose methods its namespace does not hold, beside a trait
+    // method only `Option.<bool>` has. g(.some(10)) on i32: 1 + 1 + 3 + 2 +
+    // 10 = 17; g(.none) on bool: 50. Total 67.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         Tr :: trait {
+          gm :: func <U> (self: Self, u: U) -> i32
+          dm :: func (self: Self, k: i32 := 3) -> i32
+         }
+         impl <T> Tr for Option.<T> {
+          gm :: func <U> (self: Self, u: U) -> i32 { return 1 }
+          dm :: func (self: Self, k: i32 := 3) -> i32 { return k }
+         }
+         Only :: trait { only :: func (self: Self) -> i32 }
+         impl Only for Option.<bool> { only :: func (self: Self) -> i32 { return 50 } }
+         g :: func <T> (o: Option.<T>, p: *Option.<T>) -> i32 {
+          comptime if type_id.<T>() == type_id.<i32>() {
+            return o.gm(true) + p.gm.<u8>(1) + o.dm() + o.dm(k: 2) + o.unwrap()
+          } else {
+            return o.only()
+          }
+         }
+         main :: func () -> i32 {
+          let a: Option.<i32> := .some(10)
+          let b: Option.<bool> := .none
+          return g(a, &a) + g(b, &b)
+         }
+",
+        67,
+    );
+}
+
+/// What an arm of a type dependent `comptime match` binds of a variant's
+/// payload is a compile-time constant of each copy: an array length, a
+/// generic argument, the scrutinee of a nested `comptime` form.
+#[test]
+fn comptime_match_payloads_are_constants() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // [3]i32: 3 + 3 + 100; [2]bool: 2; *i64: 8; *u8: 1; bool: 0. Total 117.
+    links_and_runs(
+        "{ type_info } :: import <core/reflect>
+         get :: func <const K: usize> () -> usize { return K }
+         info :: func <T> (v: T) -> usize {
+          comptime match type_info.<T>().kind {
+            .Array(n, elem) => {
+              let buf: [n]u8 := .{ 0; n }
+              comptime match elem.kind {
+                .Int => { return buf.len() + get.<n>() + 100 },
+                _ => { return buf.len() },
+              }
+            },
+            .Ptr(inner) => {
+              comptime if inner.size == 8 { return 8 } else { return 1 }
+            },
+            _ => { return 0 },
+          }
+         }
+         main :: func () -> i32 {
+          let a: [3]i32 := .{ 1, 2, 3 }
+          let b: [2]bool := .{ true, false }
+          let x: i64 := 1
+          let y: u8 := 1
+          return cast.<i32>(info(a) + info(b) + info(&x) + info(&y) + info(true))
+         }
+",
+        117,
+    );
 }
 
 /// **However many codegen units, one object.**
