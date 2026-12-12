@@ -9156,6 +9156,13 @@ impl Inferer<'_> {
                     let payload = self.variant_payload(ty, name.as_str());
                     for &f in &fields {
                         self.bind_record_field(f, payload.as_deref());
+                        if let Some(payload) = &payload
+                            && let NodeKind::FieldPat { name: field, .. } = &self.ast.node(f).kind
+                            && !payload.iter().any(|(n, _)| n.as_ref() == Some(field))
+                        {
+                            let msg = format!("variant `.{name}` has no field `{field}`");
+                            self.report(f, msg);
+                        }
                     }
                     // Which payload position each named field is, for
                     // lowering: the pattern may name them in any order.

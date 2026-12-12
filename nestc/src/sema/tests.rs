@@ -12404,3 +12404,30 @@ impl <trait Tr, T: Tr> Held.<Tr, T> {
     crate::ir::check::residue::check(&session.defs, &session.ir_meta, &session.linked, &mut residue);
     assert!(residue.is_empty(), "{residue:#?}");
 }
+
+/// A record variant pattern may only name the variant's fields, inside
+/// comptime bodies and out.
+#[test]
+fn record_variant_patterns_report_unknown_fields() {
+    let src = "E :: enum { V { a: i32, b: i32 }, W(i32) }
+f :: func (e: E) -> i32 {
+  return e.match {
+    .V { a, c } => a,
+    .W { z } => 0,
+  }
+}
+g :: func <T> (e: E) -> i32 {
+  let mut n: i32 := 0
+  comptime for m in type_info.<T>().members {
+    n = n + e.match { .V { b, q } => b, _ => 0 }
+  }
+  return n
+}
+P :: struct { x: i32 }
+main :: func () -> i32 { return f(E.V { a: 1, b: 2 }) + g.<P>(E.W(1)) }
+";
+    let s = analyze1(src);
+    assert!(diag_contains(&s, "variant `.V` has no field `c`"), "{:#?}", s.diagnostics);
+    assert!(diag_contains(&s, "variant `.W` has no field `z`"), "{:#?}", s.diagnostics);
+    assert!(diag_contains(&s, "variant `.V` has no field `q`"), "{:#?}", s.diagnostics);
+}
