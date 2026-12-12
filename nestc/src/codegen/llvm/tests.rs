@@ -1771,6 +1771,101 @@ fn comptime_bodies_are_checked_per_instantiation() {
     );
 }
 
+/// Every value whose type involves a generic parameter is checked per copy
+/// inside a type dependent body — a `W.<T>`, a `(T, i32)`, an `Option.<T>` —
+/// so a method only one instantiation has is callable where that copy keeps
+/// it; what leaves a body is typed generically again; a `Self` result of a
+/// method a `distinct` type inherits is the distinct type.
+#[test]
+fn comptime_bodies_check_generic_values_per_instantiation() {
+    let Some(_) = crate::codegen::link::built_runtime() else {
+        return;
+    };
+    // f(W.<bool>): 2 + 3 + 100 + 1 + 1 = 107; f(W.<i32>): 4 + 5 + 6 + 6 + 6 +
+    // 7 = 34; g(W.<i32>): 6 + 6 + 4 = 16; g(W.<bool>): 0 + 1 = 1. Total 158.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         W :: struct <T> { a: T, n: i32 }
+         impl <T> W.<T> { get :: func (self: Self) -> T { return self.a } }
+         impl W.<bool> { flag :: func (self: Self) -> i32 { return 100 } }
+         f :: func <T> (w: W.<T>, t: (T, i32), o: Option.<T>) -> i32 {
+          let mut r: i32 := w.n + t.1
+          comptime if type_id.<T>() == type_id.<bool>() {
+            r = r + w.flag()
+            if w.get() { r = r + 1 }
+            if t.0 { r = r + 1 }
+          } else if type_id.<T>() == type_id.<i32>() {
+            r = r + w.get() + t.0 + w.a
+            r = r + o.match { .some(x) => x + 1, .none => 0 }
+          }
+          return r
+         }
+         g :: func <T> (w: W.<T>) -> i32 {
+          let leaving := comptime if type_id.<T>() == type_id.<i32>() { w.get() } else { w.a }
+          let n := comptime if type_id.<T>() == type_id.<i32>() { w.n } else { 0 }
+          let same := comptime if type_id.<T>() == type_id.<i32>() { w } else { w }
+          let mut r: i32 := n + same.n
+          comptime if type_id.<T>() == type_id.<i32>() { r = r + leaving }
+          return r
+         }
+         main :: func () -> i32 {
+          let a := f(W.<bool> { a: true, n: 2 }, .{ true, 3 }, .none)
+          let b := f(W.<i32> { a: 6, n: 4 }, .{ 6, 5 }, .some(6))
+          let c := g(W.<i32> { a: 4, n: 6 })
+          let d := g(W.<bool> { a: false, n: 1 })
+          return a + b + c + d
+         }
+",
+        158,
+    );
+    // An inherited `Self` method on a `distinct` type: its result is the
+    // distinct type in the copy, so it passes where a `Q` is wanted.
+    // h(Q{3}): 6; h(5): 5. Total 11.
+    links_and_runs(
+        "{ type_id } :: import <core/reflect>
+         P :: struct { x: i32 }
+         impl P { dup :: func (self: Self) -> Self { return P { x: self.x * 2 } } }
+         Q :: distinct P
+         unq :: func (q: Q) -> i32 { return cast.<P>(q).x }
+         h :: func <T> (v: T) -> i32 {
+          comptime if type_id.<T>() == type_id.<Q>() {
+            return unq(v.dup())
+          } else {
+            return 5
+          }
+         }
+         main :: func () -> i32 {
+          return h(cast.<Q>(P { x: 3 })) + h(true)
+         }
+",
+        11,
+    );
+    // A record payload, bound by name in an arm decided per instantiation:
+    // constants of the copy. cnt(true): 3 + 4 = 7; cnt(i64): 0.
+    links_and_runs(
+        "{ size_of } :: import <core/mem>
+         S :: enum { Small { n: usize, k: usize }, Big }
+         shape :: #const func (size: usize) -> S {
+          if size == 1 { return .Small { n: 3, k: 4 } }
+          return .Big
+         }
+         cnt :: func <T> (v: T) -> usize {
+          comptime match shape(size_of.<T>()) {
+            .Small { n, k: kk } => {
+              let buf: [n]u8 := .{ 0; n }
+              return buf.len() + kk
+            },
+            .Big => { return 0 },
+          }
+         }
+         main :: func () -> i32 {
+          return cast.<i32>(cnt(true) + cnt(cast.<i64>(1)))
+         }
+",
+        7,
+    );
+}
+
 /// What an arm of a type dependent `comptime match` binds of a variant's
 /// payload is a compile-time constant of each copy: an array length, a
 /// generic argument, the scrutinee of a nested `comptime` form.

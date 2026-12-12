@@ -1122,7 +1122,79 @@ run :: func () {
     let d = format!("{:#?}", s.diagnostics);
     // Only the second function is wrong: a constant is not `mut`.
     assert_eq!(s.diagnostics.len(), 1, "{d}");
-    assert!(d.contains("a `comptime match` arm is a literal, a variant"), "{d}");
+    assert!(d.contains("`n` is a compile-time constant of each copy"), "{d}");
+}
+
+#[test]
+fn generic_code_outside_comptime_bodies_is_typed_as_before() {
+    // Per-copy typing is confined to type dependent `comptime` bodies: a
+    // generic function without one, and the code around one, has no type
+    // known only per copy, and its errors are the generic ones, at the
+    // definition.
+    let src = "{ type_id } :: import <core/reflect>
+W :: struct <T> { a: T, n: i32 }
+impl <T> W.<T> { get :: func (self: Self) -> T { return self.a } }
+plain :: func <T> (w: W.<T>, t: (T, i32), v: T) -> T {
+  let x := w.get()
+  let k := w.n + t.1
+  return x
+}
+bad :: func <T> (v: T) -> T { return v + 1 }
+around :: func <T> (w: W.<T>, v: T) -> T {
+  comptime if type_id.<T>() == type_id.<i32>() { let _ := v + 1 }
+  let leaving := comptime if type_id.<T>() == type_id.<i32>() { w.get() } else { w.a }
+  let n := comptime if type_id.<T>() == type_id.<i32>() { w.n } else { 0 }
+  let again := w.get()
+  let _: T := v + 1
+  return leaving
+}
+";
+    let s = analyze1(src);
+    let d = format!("{:#?}", s.diagnostics);
+    // `v + 1` on an unbounded `T`: once in `bad`, once after the body in
+    // `around`; the one inside the body is checked per copy.
+    assert_eq!(
+        d.matches("`T` does not implement `core.ops.Add").count(),
+        2,
+        "{d}"
+    );
+    assert_eq!(s.diagnostics.len(), 2, "{d}");
+    fn deferred(t: &crate::sema::ty::Ty) -> bool {
+        use crate::sema::ty::Ty;
+        match t {
+            Ty::Deferred { .. } => true,
+            Ty::Nominal { args, .. } | Ty::Tuple(args) => args.iter().any(deferred),
+            Ty::Ptr { inner, .. } | Ty::Slice { inner, .. } | Ty::Array { inner, .. } => {
+                deferred(inner)
+            }
+            Ty::Func { params, ret, .. } => params.iter().any(deferred) || deferred(ret),
+            _ => false,
+        }
+    }
+    // Every expression outside a `comptime` form, and each form's own value,
+    // is typed generically.
+    struct Opaque<'a>(&'a crate::ir::Meta, Vec<String>);
+    impl crate::ir::Visitor for Opaque<'_> {
+        fn visit_expr(&mut self, e: &crate::ir::Expr) {
+            if self.0.ty(e.id).is_some_and(|t| deferred(&t)) {
+                self.1.push(format!("{:?}", e.kind).chars().take(120).collect());
+            }
+            if !self.0.has::<crate::ir::ComptimeBranch>(e.id) {
+                crate::ir::walk_expr(self, e);
+            }
+        }
+    }
+    let mut seen = 0;
+    for f in s.linked.funcs() {
+        if !matches!(f.name.as_str(), "plain" | "around") {
+            continue;
+        }
+        seen += 1;
+        let mut o = Opaque(&s.ir_meta, Vec::new());
+        crate::ir::Visitor::visit_function(&mut o, f);
+        assert!(o.1.is_empty(), "`{}` has types known only per copy: {:#?}", f.name, o.1);
+    }
+    assert!(seen >= 2, "both generic functions are in the IR");
 }
 
 #[test]

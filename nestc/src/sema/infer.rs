@@ -2131,31 +2131,173 @@ impl Inferer<'_> {
 
     /// The type a value leaving a type dependent `comptime` body (the value of
     /// a branch or an arm, when `deferred` says the form is one) has outside
-    /// it: a value of a generic parameter's own type is of that type again,
-    /// so the code around the form is typed as generic code always is.
-    fn leave_per_copy(&self, deferred: u32, ty: &Ty) -> Ty {
-        fn undefer(ty: &Ty) -> Option<Ty> {
-            Some(match ty {
-                Ty::Deferred {
-                    base,
-                    member: None,
-                    path,
-                } if path.is_empty() => (**base).clone(),
-                Ty::Ptr { mutable, inner } => Ty::Ptr {
-                    mutable: *mutable,
-                    inner: Box::new(undefer(inner)?),
-                },
-                Ty::Slice { mutable, inner } => Ty::Slice {
-                    mutable: *mutable,
-                    inner: Box::new(undefer(inner)?),
-                },
-                _ => return None,
-            })
-        }
-        if deferred == 0 {
+    /// it: its generic form, so the code around the form is typed as generic
+    /// code always is. A value of a generic parameter's own type is of that
+    /// type again, a `Vec.<T>` a `Vec.<T>`, and a field or a method result
+    /// reached from one (known only per copy inside) is what the field or the
+    /// method gives generically. A body nested in another one keeps its value
+    /// as the outer body sees it.
+    fn leave_per_copy(&mut self, deferred: u32, node: NodeId, ty: &Ty) -> Ty {
+        if deferred == 0 || self.per_copy > deferred {
             return ty.clone();
         }
-        undefer(&self.cx.resolve(ty)).unwrap_or_else(|| ty.clone())
+        let resolved = self.cx.resolve(ty);
+        match self.generic_form(node, &resolved) {
+            Some(t) => t,
+            None => {
+                self.report(
+                    node,
+                    format!(
+                        "this value is a `{}` only in each copy of the type dependent                          `comptime` form, and it has no generic type to leave it as",
+                        resolved.display(self.defs)
+                    ),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// `ty`, a type a value has inside a type dependent `comptime` body, as
+    /// generic code sees it (see [`Inferer::leave_per_copy`]): `None` when a
+    /// step taken per copy has no generic answer.
+    fn generic_form(&mut self, at: NodeId, ty: &Ty) -> Option<Ty> {
+        if let Some(t) = undefer_params(ty) {
+            return Some(t);
+        }
+        match ty {
+            Ty::Deferred {
+                base,
+                member: None,
+                path,
+            } => {
+                let mut cur = undefer_params(base)?;
+                for step in path {
+                    cur = self.generic_step(at, &cur, step)?;
+                }
+                Some(cur)
+            }
+            Ty::Ptr { mutable, inner } => Some(Ty::Ptr {
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Slice { mutable, inner } => Some(Ty::Slice {
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Array {
+                len,
+                mutable,
+                inner,
+            } => Some(Ty::Array {
+                len: len.clone(),
+                mutable: *mutable,
+                inner: Box::new(self.generic_form(at, inner)?),
+            }),
+            Ty::Tuple(elems) => {
+                let mut out = Vec::new();
+                for e in elems {
+                    out.push(self.generic_form(at, e)?);
+                }
+                Some(Ty::tuple(out))
+            }
+            Ty::Nominal { def, args } => {
+                let mut out = Vec::new();
+                for a in args {
+                    out.push(self.generic_form(at, a)?);
+                }
+                Some(Ty::Nominal {
+                    def: *def,
+                    args: out,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The generic type of one step a body took per copy from a value of the
+    /// generic type `recv`: the field's type, or what the method takes or
+    /// returns, found the way a generic call finds it.
+    fn generic_step(&mut self, at: NodeId, recv: &Ty, step: &super::ty::MemberStep) -> Option<Ty> {
+        use super::ty::MemberStep;
+        match step {
+            MemberStep::Field(name) => {
+                if let Ty::Tuple(elems) = self.autoderef(recv) {
+                    return elems.get(name.as_str().parse::<usize>().ok()?).cloned();
+                }
+                self.field_ty(recv, name.as_str())
+            }
+            MemberStep::Method(name) => {
+                let (_, ret) = self.generic_method_sig(at, recv, name)?;
+                Some(ret)
+            }
+            MemberStep::Param { method, index } => {
+                let (params, _) = self.generic_method_sig(at, recv, method)?;
+                params.get(index + 1).cloned()
+            }
+            MemberStep::Assoc { .. } => None,
+        }
+    }
+
+    /// The signature of the method `name` on a value of the generic type
+    /// `recv`, instantiated at it: its parameters (the receiver first) and
+    /// what it returns, `Self` rebound for one a `distinct` type inherits.
+    fn generic_method_sig(
+        &mut self,
+        at: NodeId,
+        recv: &Ty,
+        name: &Symbol,
+    ) -> Option<(Vec<Ty>, Ty)> {
+        let (method, rebind) = if let Some(m) = self.impl_method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some((m, _)) = self.bound_method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some(m) = self.method_def(recv, name.as_str()) {
+            (m, None)
+        } else if let Some((m, repr)) = self.distinct_method_def(recv, name.as_str()) {
+            let distinct = self.autoderef(recv);
+            (m, Some((repr, distinct)))
+        } else {
+            return None;
+        };
+        let sig = self.func_def_ty(method);
+        let self_ty = match &rebind {
+            Some((repr, _)) => repr.clone(),
+            None => recv.clone(),
+        };
+        let mut map = self
+            .trait_self_subst(at, method, &self_ty)
+            .unwrap_or_default();
+        let mut generics = self.func_generic_param_defs(method);
+        let mut consts = Vec::new();
+        self.collect_generic_params(&sig, &mut generics, &mut consts);
+        generics.extend(consts);
+        for g in generics {
+            if map.tys.contains_key(&g) || map.consts.contains_key(&g) {
+                continue;
+            }
+            if self.defs.get(g).kind == DefKind::ConstParam {
+                let k = self.cx.fresh_const();
+                map.consts.insert(g, k);
+            } else {
+                let t = self.cx.fresh();
+                map.tys.insert(g, t);
+            }
+        }
+        let Ty::Func { params, ret, .. } = self.subst_type_params(&sig, &map) else {
+            return None;
+        };
+        if let Some(first) = params.first() {
+            self.unify_self_param(first, &self_ty);
+        }
+        let mut params: Vec<Ty> = params.iter().map(|p| self.cx.resolve(p)).collect();
+        let mut ret = self.cx.resolve(&ret);
+        if let Some((from, to)) = &rebind {
+            for p in params.iter_mut().skip(1) {
+                *p = rebind_ty(p, from, to);
+            }
+            ret = rebind_ty(&ret, from, to);
+        }
+        Some((params, ret))
     }
 
     /// Type `node`, a part of a type dependent `comptime` body (see
@@ -2446,7 +2588,7 @@ impl Inferer<'_> {
                             self.expect(g, &gty, &Ty::Bool);
                         }
                         let bty = self.infer_expr(body);
-                        let bty = self.leave_per_copy(deferred, &bty);
+                        let bty = self.leave_per_copy(deferred, body, &bty);
                         self.expect(body, &bty, &result);
                     }
                 }
@@ -2543,10 +2685,10 @@ impl Inferer<'_> {
                             // `if c { panic() } else { 1 }` the type `never`, which
                             // is plainly wrong — it yields `1` half the time.
                             let result = self.cx.fresh();
-                            let then_ty = self.leave_per_copy(deferred, &then_ty);
+                            let then_ty = self.leave_per_copy(deferred, then, &then_ty);
                             self.expect(then, &then_ty, &result);
                             let else_ty = self.infer_expr(e);
-                            let else_ty = self.leave_per_copy(deferred, &else_ty);
+                            let else_ty = self.leave_per_copy(deferred, e, &else_ty);
                             self.expect(e, &else_ty, &result);
                             result
                         }
@@ -2953,13 +3095,22 @@ impl Inferer<'_> {
     /// step on the concrete type (see `ir::mono`).
     fn member_step(&self, recv: &Ty, step: super::ty::MemberStep) -> Option<Ty> {
         let recv = self.cx.resolve(recv);
-        let Ty::Deferred {
-            base,
-            member,
-            mut path,
-        } = self.autoderef(&recv)
-        else {
-            return None;
+        let (base, member, mut path) = match self.autoderef(&recv) {
+            Ty::Deferred { base, member, path } => (base, member, path),
+            // Inside a type dependent `comptime` body a value of a generic
+            // type built over a parameter — a `Vec.<T>`, a `Pair.<T>` — is
+            // known only per copy too: its fields and methods are looked up in
+            // each copy, on the concrete type, rather than once generically.
+            head @ Ty::Nominal { .. } if self.per_copy > 0 => {
+                let generic = undefer_params(&head)?;
+                if !matches!(&generic, Ty::Nominal { args, .. } if !args.is_empty())
+                    || !self.mentions_type_param(&generic)
+                {
+                    return None;
+                }
+                (Box::new(generic), None, Vec::new())
+            }
+            _ => return None,
         };
         path.push(step);
         Some(Ty::Deferred { base, member, path })
@@ -10981,11 +11132,71 @@ fn is_ptr_sized(lang: &LangItems, defs: &DefTable, ty: &Ty) -> bool {
         .any(|d| defs.resolve_alias(d) == def)
 }
 
+/// `ty` with every value of a generic parameter's own type known only per
+/// copy (`Ty::Deferred` with no member and no steps) turned back into that
+/// parameter: the type as generic code outside a type dependent `comptime`
+/// body sees it. `None` when `ty` holds anything else known only per copy (a
+/// `v.[m]`, or a step taken from a value).
+fn undefer_params(ty: &Ty) -> Option<Ty> {
+    let all = |tys: &[Ty]| tys.iter().map(undefer_params).collect::<Option<Vec<_>>>();
+    Some(match ty {
+        Ty::Deferred { base, member, path } => {
+            if member.is_some() || !path.is_empty() {
+                return None;
+            }
+            (**base).clone()
+        }
+        Ty::Nominal { def, args } => Ty::Nominal {
+            def: *def,
+            args: all(args)?,
+        },
+        Ty::Ptr { mutable, inner } => Ty::Ptr {
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Slice { mutable, inner } => Ty::Slice {
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Array {
+            len,
+            mutable,
+            inner,
+        } => Ty::Array {
+            len: len.clone(),
+            mutable: *mutable,
+            inner: Box::new(undefer_params(inner)?),
+        },
+        Ty::Tuple(elems) => Ty::tuple(all(elems)?),
+        Ty::Spread(inner) => Ty::Spread(Box::new(undefer_params(inner)?)),
+        Ty::Struct(fields) => Ty::Struct(
+            fields
+                .iter()
+                .map(|(n, t)| Some((n.clone(), undefer_params(t)?)))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        Ty::Dyn { def, assoc } => Ty::Dyn {
+            def: *def,
+            assoc: assoc
+                .iter()
+                .map(|(n, t)| Some((n.clone(), undefer_params(t)?)))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        Ty::Func { params, ret, c } => Ty::Func {
+            c: *c,
+            params: all(params)?,
+            ret: Box::new(undefer_params(ret)?),
+        },
+        other => other.clone(),
+    })
+}
+
 /// Replace every occurrence of `from` with `to` inside `ty`.
 ///
 /// Used to rebind `Self` when a method is reached through a `distinct` type's
-/// representation — see [`Inferer::infer_method_call_rebound`].
-fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
+/// representation — see [`Inferer::infer_method_call_rebound`], and the same
+/// for a method a copy of a type dependent `comptime` body finds (`ir::mono`).
+pub(crate) fn rebind_ty(ty: &Ty, from: &Ty, to: &Ty) -> Ty {
     if ty == from {
         return to.clone();
     }

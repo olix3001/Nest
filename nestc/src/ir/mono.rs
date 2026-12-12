@@ -2588,6 +2588,24 @@ impl PerCopy for Mono<'_> {
                     let mut found = self
                         .method(linked, &repr, name)
                         .map_err(|_| format!("`{shown}` has no method `{name}`"))?;
+                    // An inherited method's `Self` is the distinct type
+                    // (§2.4): what it takes besides the receiver, and what it
+                    // returns, are the caller's view, as a call outside a
+                    // copy has them (`Inferer::infer_method_call_rebound`).
+                    // The receiver stays the representation it is cast to.
+                    if let Ty::Func { params, ret, c } = &found.sig {
+                        let rebind = |t: &Ty| crate::sema::infer::rebind_ty(t, &repr, &ty);
+                        let params = params
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| if i == 0 { p.clone() } else { rebind(p) })
+                            .collect();
+                        found.sig = Ty::Func {
+                            params,
+                            ret: Box::new(rebind(ret)),
+                            c: *c,
+                        };
+                    }
                     found.repr.get_or_insert(repr);
                     return Ok(found);
                 }

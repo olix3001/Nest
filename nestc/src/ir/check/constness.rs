@@ -309,9 +309,10 @@ impl Cx<'_> {
             ExprKind::Ref { place, .. } => self
                 .non_const(place)
                 .or(Some((e.id, "taking an address is not constant".into()))),
-            // A compile-time pointer — a `comptime match` arm's `.Ptr(inner)` —
-            // points into the comptime heap, which is readable while compiling.
-            ExprKind::Deref { base } if matches!(base.kind, ExprKind::ConstParam(_)) => None,
+            // A compile-time pointer — a `comptime match` arm's `.Ptr(inner)`,
+            // or one held in a field of such a constant (`m.info.*`) — points
+            // into the comptime heap, which is readable while compiling.
+            ExprKind::Deref { base } if rooted_in_const_param(base) => None,
             ExprKind::Deref { base } => self.non_const(base).or(Some((
                 e.id,
                 "reading through a pointer is not constant".into(),
@@ -385,5 +386,17 @@ impl Cx<'_> {
     fn visit(&self, e: &Expr, f: &mut impl FnMut(&Expr)) {
         f(e);
         super::children_of(e, &mut |c| self.visit(c, f));
+    }
+}
+
+/// Whether `e` is a `const` parameter, or a field (or tuple position) of one,
+/// read through any pointers in between: a value of the comptime heap.
+fn rooted_in_const_param(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ConstParam(_) => true,
+        ExprKind::Field { base, .. }
+        | ExprKind::TupleIndex { base, .. }
+        | ExprKind::Deref { base } => rooted_in_const_param(base),
+        _ => false,
     }
 }

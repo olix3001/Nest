@@ -881,7 +881,8 @@ configuration — except when the condition needs types, which is decided later
 arm pattern is a literal, a payload-less variant (`.fast`), `_`, a name — bound
 to the value as a constant — or an `|` of those; arms have no guards. When the
 value needs types (below), a variant pattern may also bind its payload by name
-(`.Array(n, elem)`, `_` for a part not wanted). A value no arm matches is a
+(`.Array(n, elem)`, `.Small { n, k: kk }`, `_` for a part not wanted). The
+names are constants, so they cannot be `mut`. A value no arm matches is a
 compile error. As with `comptime if`, the arms not chosen are never checked.
 
 Both forms are expressions: the value of the chosen branch is the value of the
@@ -1004,7 +1005,8 @@ there:
   would be: an inherent method first, then the method `name` of the one trait
   that declares it and that the type implements (several is an error — call it
   as `Trait.name(v)`), then for a `distinct` type the methods of the type it is
-  distinct from. The receiver is borrowed or dereferenced to what the method's
+  distinct from, with `Self` in their parameters and result being the
+  `distinct` type (§2.4). The receiver is borrowed or dereferenced to what the method's
   `self` takes, and each argument must have its parameter's type or widen to it
   (§3.1); an untyped number literal takes the parameter's type. The result has
   an opaque type of its own. The method may not be generic beyond its receiver,
@@ -1020,10 +1022,22 @@ there:
   (§3.1). Two different opaque types meeting as operands are checked the same
   way, the right one against the left.
 
+Every other value whose type involves a generic type parameter is checked per
+copy as well. A tuple, pointer, slice or array over `T` keeps its shape, with
+opaque elements: `t.0` of a `(T, i32)` is opaque, `t.1` an `i32`. A value of a
+generic type built over `T` — a `W.<T>`, an `Option.<T>` — keeps its type for
+patterns and conversions, but its fields and methods are looked up in each
+copy, on the concrete type, by the rules above: a method only one
+instantiation has (an `impl W.<bool>`) may be called where that copy keeps the
+body, and the field or method result is opaque until then.
+
 A check that fails is a compile error reported at the expression, naming the
-instantiation it fails for. Outside the body, generic code is typed as always:
-the condition is checked once, and a value leaving the body (the value of a
-branch) has its generic type again.
+instantiation it fails for. Outside the body, generic code is typed as always,
+with `T`'s bounds as its contract: the condition is checked once, and a value
+leaving the body (the value of a branch or an arm) has its generic type again —
+a value of `T` is a `T`, a `W.<T>` a `W.<T>`, a field the field's generic type
+and a method result what the method returns generically. A value whose type has
+no generic form (an associated type reached in the body) cannot leave it.
 
 ### Members of a generic parameter
 

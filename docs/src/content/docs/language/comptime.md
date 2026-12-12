@@ -248,18 +248,45 @@ wanted. Nothing is assumed from `T`'s bounds there: `v.show()` is checked in
 each copy, whatever `T` promises. What does not fit is reported for the
 instantiation it does not fit, pointing at the line in the body.
 
+The same goes for every value whose type is built from `T`. The parts of a
+`(T, i32)`, `*T` or `[]T` that are a `T` are checked per copy. On a `W.<T>` or
+an `Option.<T>`, fields and methods are looked up in each copy, so a method
+only one instantiation has can be called where that copy keeps the body:
+
+```nest
+{ type_id } :: import <core/reflect>
+
+W :: struct <T> { a: T, n: i32 }
+impl W.<bool> { flag :: func (self: Self) -> i32 { return 100 } }
+
+score :: func <T> (w: W.<T>) -> i32 {
+  comptime if type_id.<T>() == type_id.<bool>() {
+    return w.flag()
+  } else {
+    return w.n
+  }
+}
+```
+
+A method that a `distinct` type inherits and that returns `Self` gives back
+the `distinct` type there, as it does anywhere else.
+
 A function may return only from inside such a body: when every branch or arm
 returns, nothing has to follow it. A `comptime match` does not need a `_` arm,
 but using it with a value that no arm matches is an error.
 
 Only the body is checked per instantiation. The condition, and the code around
-the form, are checked once for any `T`, as in any generic function: a value
-that leaves the body is a `T` again there.
+the form, are checked once for any `T`, as in any generic function, with `T`'s
+bounds as the contract. A value that leaves the body has its generic type again
+there: a value of `T` is a `T`, a `W.<T>` a `W.<T>`, `w.n` an `i32`, and
+`w.get()` whatever `get` returns for any `T`.
 
 In a `comptime match` that asks about types, an arm may bind a variant's
-payload by name. The names are constants in that arm, like the variable of a
-`comptime for`: an array length, a generic argument or the value of another
-`comptime` form.
+payload by name, positionally (`.Array(n, elem)`) or by field
+(`.Small { n, k: size }`). The names are constants in that arm, like the
+variable of a `comptime for`: an array length, a generic argument or the value
+of another `comptime` form. Being constants, they cannot be `mut`; copy one into
+a `let mut` in the arm to change it.
 
 ```nest
 { type_info } :: import <core/reflect>

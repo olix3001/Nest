@@ -69,12 +69,14 @@
 use num_bigint::BigInt;
 
 use super::super::collect::{CollectScope, collect_fragment};
+use super::super::def::DirectiveArg;
 use super::*;
 use crate::common::span::Span;
-use super::super::def::DirectiveArg;
-use crate::parser::ast::{BinOp, CompositeBody, Comptime, Lit, MemberSelect, RangeKind, StructKind, UnOp};
-use crate::parser::parse::Parser;
 use crate::ir::const_eval::ConstValue;
+use crate::parser::ast::{
+    BinOp, CompositeBody, Comptime, Lit, MemberSelect, RangeKind, StructKind, UnOp,
+};
+use crate::parser::parse::Parser;
 use crate::sema::decl::{ConstTy, Decl};
 use crate::sema::ty::Ty;
 
@@ -89,9 +91,15 @@ pub(super) enum CtValue {
     Variant(Symbol),
     /// One element of `type_info.<T>().members`: the member's name and its
     /// position in declaration order.
-    Member { name: Symbol, index: usize },
+    Member {
+        name: Symbol,
+        index: usize,
+    },
     /// One element of `type_info.<T>().variants`.
-    VariantInfo { name: Symbol, index: usize },
+    VariantInfo {
+        name: Symbol,
+        index: usize,
+    },
     Array(Vec<CtValue>),
 }
 
@@ -145,7 +153,8 @@ impl Resolver<'_> {
                         let value = match self.eval(cond) {
                             Err(e) => match self.classify(cond, e) {
                                 Ok(()) => {
-                                    let parts: Vec<NodeId> = Some(then).into_iter().chain(els).collect();
+                                    let parts: Vec<NodeId> =
+                                        Some(then).into_iter().chain(els).collect();
                                     self.defer(id, &parts, scope);
                                     return true;
                                 }
@@ -314,7 +323,15 @@ impl Resolver<'_> {
     fn bind_constants(&mut self, pattern: NodeId) {
         let kind = self.ast.node(pattern).kind.clone();
         match kind {
-            NodeKind::BindingPat { name, .. } => {
+            NodeKind::BindingPat { name, mutable } => {
+                if mutable {
+                    self.report(
+                        pattern,
+                        format!(
+                            "`{name}` is a compile-time constant of each copy of this                              `comptime match`, so it cannot be `mut`: copy it into a                              `let mut` in the arm"
+                        ),
+                    );
+                }
                 self.introduce(name, DefKind::ConstParam, pattern)
             }
             NodeKind::VariantPat {
@@ -323,6 +340,37 @@ impl Resolver<'_> {
             } => {
                 for e in elems {
                     self.bind_constants(e);
+                }
+            }
+            // `.V { a, b: p }`: each field, shorthand or with a pattern of its
+            // own, binds a constant like a positional payload does.
+            NodeKind::VariantPat {
+                args: crate::parser::ast::VariantPatArgs::Record { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    let kind = self.ast.node(f).kind.clone();
+                    if let NodeKind::FieldPat {
+                        name,
+                        pattern,
+                        mutable,
+                    } = kind
+                    {
+                        match pattern {
+                            Some(p) => self.bind_constants(p),
+                            None => {
+                                if mutable {
+                                    self.report(
+                                        f,
+                                        format!(
+                                            "`{name}` is a compile-time constant of each copy                                              of this `comptime match`, so it cannot be `mut`:                                              copy it into a `let mut` in the arm"
+                                        ),
+                                    );
+                                }
+                                self.introduce(name, DefKind::ConstParam, f)
+                            }
+                        }
+                    }
                 }
             }
             NodeKind::OrPat { alternatives } => {
@@ -450,12 +498,8 @@ impl Resolver<'_> {
         self.push_scope();
         let kind = self.ast.node(pattern).kind.clone();
         match kind {
-            NodeKind::BindingPat { name, .. } => {
-                self.introduce(name, DefKind::ConstParam, pattern)
-            }
-            NodeKind::WildcardPat => {
-                self.introduce(Symbol::new("_"), DefKind::ConstParam, pattern)
-            }
+            NodeKind::BindingPat { name, .. } => self.introduce(name, DefKind::ConstParam, pattern),
+            NodeKind::WildcardPat => self.introduce(Symbol::new("_"), DefKind::ConstParam, pattern),
             _ => self.report(
                 pattern,
                 "a `comptime for` whose sequence needs types binds a name or `_`",
@@ -498,13 +542,7 @@ impl Resolver<'_> {
 
     // ===< comptime match >===
 
-    fn choose_arm(
-        &mut self,
-        id: NodeId,
-        scrutinee: NodeId,
-        arms: &[NodeId],
-        scope: Option<DefId>,
-    ) {
+    fn choose_arm(&mut self, id: NodeId, scrutinee: NodeId, arms: &[NodeId], scope: Option<DefId>) {
         self.resolve_node(scrutinee);
         let value = match self.eval(scrutinee) {
             Err(e) => self.classify(scrutinee, e).map_err(Err),
@@ -573,17 +611,16 @@ impl Resolver<'_> {
                 Err(e) => {
                     self.report(pattern, e);
                     {
-                    arms.iter().for_each(|&a| self.discard(a));
-                    return self.replace_with(id, Vec::new(), None, None);
-                }
+                        arms.iter().for_each(|&a| self.discard(a));
+                        return self.replace_with(id, Vec::new(), None, None);
+                    }
                 }
             }
             // An arm that binds the value gets it as a constant, the way a
             // `comptime for` variable is bound.
             let mut stmts = Vec::new();
             let binds = matches!(self.ast.node(pattern).kind, NodeKind::BindingPat { .. });
-            if binds && let Some(lit) = value.literal()
-            {
+            if binds && let Some(lit) = value.literal() {
                 let span = self.ast.node(pattern).span;
                 let rhs = self.alloc(span, NodeKind::Lit(lit));
                 let bind = self.alloc(span, NodeKind::ConstBind { pattern, rhs });
@@ -616,7 +653,10 @@ impl Resolver<'_> {
         }
         self.report(
             scrutinee,
-            format!("no arm of this `comptime match` matches {}", value.describe()),
+            format!(
+                "no arm of this `comptime match` matches {}",
+                value.describe()
+            ),
         );
         arms.iter().for_each(|&a| self.discard(a));
         self.replace_with(id, Vec::new(), None, None);
@@ -642,8 +682,24 @@ impl Resolver<'_> {
                 top && elems.iter().all(|&e| {
                     matches!(
                         self.ast.node(e).kind,
-                        NodeKind::BindingPat { mutable: false, .. } | NodeKind::WildcardPat
+                        NodeKind::BindingPat { .. } | NodeKind::WildcardPat
                     )
+                })
+            }
+            // `.V { a, b: c, d: _ }`, the record form of the same.
+            NodeKind::VariantPat {
+                args: crate::parser::ast::VariantPatArgs::Record { fields, .. },
+                ..
+            } => {
+                top && fields.iter().all(|&f| match &self.ast.node(f).kind {
+                    NodeKind::FieldPat { pattern: None, .. } => true,
+                    NodeKind::FieldPat {
+                        pattern: Some(p), ..
+                    } => matches!(
+                        self.ast.node(*p).kind,
+                        NodeKind::BindingPat { .. } | NodeKind::WildcardPat
+                    ),
+                    _ => false,
                 })
             }
             NodeKind::OrPat { alternatives } => {
@@ -779,12 +835,9 @@ impl Resolver<'_> {
             }
             NodeKind::VariantLit { name, .. } => CtValue::Variant(name),
             NodeKind::CompositeLit { body, .. } => match body {
-                CompositeBody::Positional(items) => CtValue::Array(
-                    items
-                        .into_iter()
-                        .map(here)
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
+                CompositeBody::Positional(items) => {
+                    CtValue::Array(items.into_iter().map(here).collect::<Result<Vec<_>, _>>()?)
+                }
                 CompositeBody::Repeat { value, count } => {
                     let v = here(value)?;
                     let CtValue::Int(n) = here(count)? else {
@@ -809,10 +862,9 @@ impl Resolver<'_> {
                     return Ok(list);
                 }
                 match (here(base)?, name.as_str()) {
-                    (
-                        CtValue::Member { name, .. } | CtValue::VariantInfo { name, .. },
-                        "name",
-                    ) => CtValue::Str(name.as_str().to_string()),
+                    (CtValue::Member { name, .. } | CtValue::VariantInfo { name, .. }, "name") => {
+                        CtValue::Str(name.as_str().to_string())
+                    }
                     (
                         CtValue::Member { index, .. } | CtValue::VariantInfo { index, .. },
                         "index",
@@ -900,7 +952,10 @@ impl Resolver<'_> {
             }
             from_const(value)
         };
-        let tree = def.file.zip(def.node).and_then(|(f, n)| Some((f, n, self.tree(f)?)));
+        let tree = def
+            .file
+            .zip(def.node)
+            .and_then(|(f, n)| Some((f, n, self.tree(f)?)));
         let Some((file, node, ast)) = tree else {
             return library().ok_or_else(|| NOT_COMPTIME.to_string());
         };
@@ -920,11 +975,20 @@ impl Resolver<'_> {
 
     /// `type_info.<T>().members` or `.variants`, when `base` is the call: the
     /// list, read off `T`'s declaration. `None` when `base` is not that call.
-    fn type_info_list(&self, ast: &Ast, base: NodeId, field: &Symbol) -> Result<Option<CtValue>, String> {
+    fn type_info_list(
+        &self,
+        ast: &Ast,
+        base: NodeId,
+        field: &Symbol,
+    ) -> Result<Option<CtValue>, String> {
         let NodeKind::Call { callee, args } = ast.node(base).kind.clone() else {
             return Ok(None);
         };
-        let NodeKind::GenericApply { base: f, args: targs } = ast.node(callee).kind.clone() else {
+        let NodeKind::GenericApply {
+            base: f,
+            args: targs,
+        } = ast.node(callee).kind.clone()
+        else {
             return Ok(None);
         };
         if !args.is_empty() || targs.len() != 1 || !self.is_type_info(ast, f) {
@@ -1025,7 +1089,9 @@ impl Resolver<'_> {
                     .filter(|&v| self.defs.get(v).kind == DefKind::Variant)
                     .collect();
                 vs.sort();
-                vs.into_iter().map(|v| self.defs.get(v).name.clone()).collect()
+                vs.into_iter()
+                    .map(|v| self.defs.get(v).name.clone())
+                    .collect()
             }
             _ => Vec::new(),
         };
