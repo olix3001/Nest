@@ -2873,6 +2873,29 @@ impl Decider<'_, '_> {
             },
             other => other,
         };
+        // The value the copy keeps left the form as its generic type (see
+        // `Inferer::leave_per_copy`), which the code around it was typed
+        // against: in this copy it has to be that type.
+        if let ExprKind::Block(b) = &expr.kind
+            && let (Some(want), Some(got)) = (self.meta.ty(marked), self.meta.ty(b.id))
+            // A branch that returns from the function has no value to leave.
+            && !matches!(got, Ty::Never | Ty::Error | Ty::Void)
+            && !matches!(want, Ty::Void)
+            && !want.mentions_error()
+            && !got.mentions_error()
+            && !mentions_member(&want)
+            && !mentions_member(&got)
+            && !same_or_weaker(&got, &want)
+        {
+            let at = b.tail.as_ref().map_or(b.id, |t| t.id);
+            let message = format!(
+                "this value is a `{}` in this copy, but it leaves the `comptime` form as a `{}`",
+                got.display(self.defs),
+                want.display(self.defs)
+            );
+            self.copy_error(at, message);
+            expr.kind = ExprKind::Error;
+        }
     }
 
     /// Replace a [`ComptimeLoop`] with one copy of its body per value of its

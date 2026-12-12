@@ -1039,8 +1039,10 @@ instantiation it fails for. Outside the body, generic code is typed as always,
 with `T`'s bounds as its contract: the condition is checked once, and a value
 leaving the body (the value of a branch or an arm) has its generic type again —
 a value of `T` is a `T`, a `W.<T>` a `W.<T>`, a field the field's generic type
-and a method result what the method returns generically. A value whose type has
-no generic form (an associated type reached in the body) cannot leave it.
+and a method result what the method returns generically. Each copy checks that
+the value it keeps is of that type there (a method found per copy may return
+something else), naming the instantiation if not. A value whose type has no
+generic form (an associated type reached in the body) cannot leave it.
 
 ### Members of a generic parameter
 

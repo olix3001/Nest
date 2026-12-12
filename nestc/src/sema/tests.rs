@@ -12479,3 +12479,29 @@ main :: func () -> i32 {
     assert!(diag_contains(&s, "an index into a `[3]i64` is a `usize`, found `i32` in this copy"), "{:#?}", s.diagnostics);
     assert!(diag_contains(&s, "`bool` has no method `index`"), "{:#?}", s.diagnostics);
 }
+
+/// A value leaving a type dependent `comptime` form leaves as its generic
+/// type; a copy where it is something else is an error naming the copy.
+#[test]
+fn a_value_leaving_a_comptime_form_must_match_its_generic_type_per_copy() {
+    let src = "{ type_info } :: import <core/reflect>
+Getter :: trait { get :: func (self: Self) -> i64 }
+P :: struct { x: i64 }
+impl Getter for P { get :: func (self: Self) -> i64 { return self.x } }
+impl P { get :: func (self: Self) -> bool { return true } }
+Q :: struct { x: i64 }
+impl Getter for Q { get :: func (self: Self) -> i64 { return self.x } }
+read :: func <T: Getter> (v: T) -> i64 {
+  let r: i64 := comptime if type_info.<T>().size == 8 { v.get() } else { 0 }
+  return r
+}
+main :: func () -> i32 {
+  return cast.<i32>(read(P { x: 1 }) + read(Q { x: 2 }))
+}
+";
+    let s = analyze1(src);
+    let errs: Vec<_> = s.diagnostics.iter().filter(|d| d.message.contains("leaves the `comptime` form")).collect();
+    assert_eq!(errs.len(), 1, "{:#?}", s.diagnostics);
+    assert!(errs[0].message.contains("is a `bool` in this copy, but it leaves the `comptime` form as a `i64`"), "{:#?}", errs);
+    assert!(format!("{:?}", errs[0].notes).contains("read"), "{:#?}", errs);
+}
