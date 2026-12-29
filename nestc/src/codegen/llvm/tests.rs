@@ -5252,9 +5252,9 @@ fn indexing_values_known_per_copy() {
         return;
     };
     // L: xs[0] + xs[2] = 1 + 3, ys[0] + ys[2] = 10 + 30, p[0] + p[2] = 1 + 3;
-    // M: G's index is always its base, 100 + 100; + 2 -> 250. bump writes
+    // M: G's index is always its base, 10 + 10; + 2 -> 70. bump writes
     // xs[1] = 9: 1 + 9 + 3 = 13. w[1] = 20, first(a) = a[1] = 2.
-    // 250 + 13 + 20 + 2 = 285.
+    // 70 + 13 + 20 + 2 = 105. Below 256: unix truncates exit statuses.
     links_and_runs(
         "{ type_info } :: import <core/reflect>
          { Index } :: import <core/ops>
@@ -5284,12 +5284,12 @@ fn indexing_values_known_per_copy() {
           let a := [3]i64 { 1, 2, 3 }
           let w := [3]i64 { 10, 20, 30 }
           let mut l := L { xs: a, ys: w[..], p: &a }
-          let g := ends(l) + ends(M { g: G { base: 100 } }) + 2
+          let g := ends(l) + ends(M { g: G { base: 10 } }) + 2
           bump(&mut l)
           return cast.<i32>(g + l.xs[0] + l.xs[1] + l.xs[2] + w[1] + first(a))
          }
 ",
-        285,
+        105,
     );
 }
 

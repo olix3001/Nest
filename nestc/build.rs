@@ -25,7 +25,7 @@
 //! (`nest_gc_*` in `runtime/nest_runtime.c`).
 //!
 //! The C compiler is `CC`, else the first of `cc` and `clang` that runs; the
-//! archiver is `AR`, else the first of `ar` and `llvm-ar`.
+//! archiver is `AR`, else `ar` if there is one, else `llvm-ar`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -152,9 +152,12 @@ fn link_llvm_dll(out: &Path) {
 
 /// `ar crs archive object`, and whether it worked.
 fn archive_of(archive: &Path, object: &Path) -> bool {
-    let Some(ar) = first_that_runs("AR", &["ar", "llvm-ar"]) else {
-        return false;
-    };
+    // Not `first_that_runs`: macOS's `ar` has no `--version` and fails on it, so
+    // being there to spawn is all that can be asked of it.
+    let ar = std::env::var("AR").unwrap_or_else(|_| {
+        let found = Command::new("ar").output().is_ok();
+        if found { "ar" } else { "llvm-ar" }.to_string()
+    });
     // A stale archive would keep the members an earlier build put there.
     let _ = std::fs::remove_file(archive);
     Command::new(&ar)
