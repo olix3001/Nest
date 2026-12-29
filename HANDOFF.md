@@ -20,6 +20,10 @@ Keep it current and short: what is done, what is next, what was decided.
   one runs long, tell it to wrap up and hand the rest to a fresh agent.
 - Subagents may be blocked from editing HANDOFF.md; the orchestrator applies
   the update from the agent's report.
+- **Version control is jj (colocated with git), not plain git** (user,
+  2026-12-29). Use `jj st` / `jj log` / `jj diff`, `jj commit -m`, `jj new`;
+  a "branch" below means a jj bookmark (`jj bookmark set <name> -r @-`), and
+  pushing is `jj git push --bookmark <name>`.
 - Commits: plain conventional-commits title (`feat: ...`, `fix: ...`,
   `docs: ...`), **no body, no co-author trailer**. Small, as you go. One branch
   per step, merged into main when done. Don't push without asking (main is
