@@ -404,7 +404,8 @@ impl Collector<'_> {
                 let scope = match items.is_empty() {
                     true => scope,
                     false => {
-                        let name = Symbol::new(&format!("{{{}#{}}}", self.block_label, self.blocks));
+                        let name =
+                            Symbol::new(&format!("{{{}#{}}}", self.block_label, self.blocks));
                         self.blocks += 1;
                         let mut canonical = self.defs.get(scope).canonical.clone();
                         canonical.push(name.clone());

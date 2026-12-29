@@ -598,10 +598,16 @@ fn comptime_forms_are_marked_and_keep_their_tokens() {
     // The `for` carries its tokens, to be parsed again per value; the `if`,
     // its `else if` and the `match` are marked without them.
     let fors = marked(|k| matches!(k, NodeKind::For { .. }));
-    assert!(matches!(fors.as_slice(), [Some(Comptime { tokens: Some(_) })]));
+    assert!(matches!(
+        fors.as_slice(),
+        [Some(Comptime { tokens: Some(_) })]
+    ));
     let ifs = marked(|k| matches!(k, NodeKind::If { .. }));
     assert_eq!(ifs.len(), 2);
-    assert!(ifs.iter().all(|c| matches!(c, Some(Comptime { tokens: None }))));
+    assert!(
+        ifs.iter()
+            .all(|c| matches!(c, Some(Comptime { tokens: None })))
+    );
     let matches = marked(|k| matches!(k, NodeKind::MatchExpr { .. }));
     assert!(matches!(matches.as_slice(), [Some(_)]));
     let selects = ast

@@ -135,7 +135,10 @@ pub enum ConstValue {
     /// The address of a read-only copy of `value`, at `ty`: the **comptime
     /// heap**. It is frozen into the binary when the program refers to it and
     /// is never written — an attribute's `data` is one.
-    Frozen { value: Box<ConstValue>, ty: Ty },
+    Frozen {
+        value: Box<ConstValue>,
+        ty: Ty,
+    },
 }
 
 impl ConstValue {

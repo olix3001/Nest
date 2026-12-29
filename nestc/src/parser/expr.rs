@@ -10,11 +10,11 @@
 
 use crate::common::span::Span;
 
-use super::ast::{
-    BinOp, CompositeBody, Comptime, Lit, MemberSelect, NodeId, NodeKind, RangeKind, TryKind,
-    UnOp, VariantArgs,
-};
 use super::ast::{Ast, FileId};
+use super::ast::{
+    BinOp, CompositeBody, Comptime, Lit, MemberSelect, NodeId, NodeKind, RangeKind, TryKind, UnOp,
+    VariantArgs,
+};
 use super::lexer::{Token, TokenKind};
 use super::parse::Parser;
 

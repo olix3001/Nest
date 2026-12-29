@@ -234,7 +234,12 @@ impl Codegen for LlvmBackend {
 /// weak extern definition").
 fn coff_comdats(module: &inkwell::module::Module<'_>) {
     use inkwell::module::Linkage;
-    let shared = |l: Linkage| matches!(l, Linkage::WeakODR | Linkage::LinkOnceODR | Linkage::WeakAny | Linkage::LinkOnceAny);
+    let shared = |l: Linkage| {
+        matches!(
+            l,
+            Linkage::WeakODR | Linkage::LinkOnceODR | Linkage::WeakAny | Linkage::LinkOnceAny
+        )
+    };
     for f in module.get_functions() {
         let g = f.as_global_value();
         if f.count_basic_blocks() > 0 && shared(g.get_linkage()) && g.get_comdat().is_none() {

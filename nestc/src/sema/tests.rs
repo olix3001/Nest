@@ -12393,7 +12393,12 @@ impl <trait Tr, T: Tr> Held.<Tr, T> {
 ";
     let session = analyze_clean(src);
     let mut residue = Vec::new();
-    crate::ir::check::residue::check(&session.defs, &session.ir_meta, &session.linked, &mut residue);
+    crate::ir::check::residue::check(
+        &session.defs,
+        &session.ir_meta,
+        &session.linked,
+        &mut residue,
+    );
     assert!(residue.is_empty(), "{residue:#?}");
 }
 
@@ -12419,9 +12424,21 @@ P :: struct { x: i32 }
 main :: func () -> i32 { return f(E.V { a: 1, b: 2 }) + g.<P>(E.W(1)) }
 ";
     let s = analyze1(src);
-    assert!(diag_contains(&s, "variant `.V` has no field `c`"), "{:#?}", s.diagnostics);
-    assert!(diag_contains(&s, "variant `.W` has no field `z`"), "{:#?}", s.diagnostics);
-    assert!(diag_contains(&s, "variant `.V` has no field `q`"), "{:#?}", s.diagnostics);
+    assert!(
+        diag_contains(&s, "variant `.V` has no field `c`"),
+        "{:#?}",
+        s.diagnostics
+    );
+    assert!(
+        diag_contains(&s, "variant `.W` has no field `z`"),
+        "{:#?}",
+        s.diagnostics
+    );
+    assert!(
+        diag_contains(&s, "variant `.V` has no field `q`"),
+        "{:#?}",
+        s.diagnostics
+    );
 }
 
 /// A literal meeting `v.[m]` in an operator is checked against the member's
@@ -12453,8 +12470,20 @@ main :: func () -> i32 {
 }
 ";
     let s = analyze1(src);
-    assert!(diag_contains(&s, "a float literal cannot be a `i32` in this copy"), "{:#?}", s.diagnostics);
-    assert_eq!(s.diagnostics.iter().filter(|d| d.message.contains("float literal")).count(), 5, "{:#?}", s.diagnostics);
+    assert!(
+        diag_contains(&s, "a float literal cannot be a `i32` in this copy"),
+        "{:#?}",
+        s.diagnostics
+    );
+    assert_eq!(
+        s.diagnostics
+            .iter()
+            .filter(|d| d.message.contains("float literal"))
+            .count(),
+        5,
+        "{:#?}",
+        s.diagnostics
+    );
 }
 
 /// `v[i]` on a value whose type is known only per copy is checked in each:
@@ -12475,8 +12504,19 @@ main :: func () -> i32 {
 }
 ";
     let s = analyze1(src);
-    assert!(diag_contains(&s, "an index into a `[3]i64` is a `usize`, found `i32` in this copy"), "{:#?}", s.diagnostics);
-    assert!(diag_contains(&s, "`bool` has no method `index`"), "{:#?}", s.diagnostics);
+    assert!(
+        diag_contains(
+            &s,
+            "an index into a `[3]i64` is a `usize`, found `i32` in this copy"
+        ),
+        "{:#?}",
+        s.diagnostics
+    );
+    assert!(
+        diag_contains(&s, "`bool` has no method `index`"),
+        "{:#?}",
+        s.diagnostics
+    );
 }
 
 /// A value leaving a type dependent `comptime` form leaves as its generic
@@ -12499,10 +12539,24 @@ main :: func () -> i32 {
 }
 ";
     let s = analyze1(src);
-    let errs: Vec<_> = s.diagnostics.iter().filter(|d| d.message.contains("leaves the `comptime` form")).collect();
+    let errs: Vec<_> = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("leaves the `comptime` form"))
+        .collect();
     assert_eq!(errs.len(), 1, "{:#?}", s.diagnostics);
-    assert!(errs[0].message.contains("is a `bool` in this copy, but it leaves the `comptime` form as a `i64`"), "{:#?}", errs);
-    assert!(format!("{:?}", errs[0].notes).contains("read"), "{:#?}", errs);
+    assert!(
+        errs[0]
+            .message
+            .contains("is a `bool` in this copy, but it leaves the `comptime` form as a `i64`"),
+        "{:#?}",
+        errs
+    );
+    assert!(
+        format!("{:?}", errs[0].notes).contains("read"),
+        "{:#?}",
+        errs
+    );
 }
 
 /// A call found only per copy that names a parameter the method does not
@@ -12539,5 +12593,9 @@ main :: func () -> i32 {
     ] {
         assert!(diag_contains(&s, want), "{want}: {:#?}", s.diagnostics);
     }
-    assert!(format!("{:#?}", s.diagnostics).contains("in `h.<S>`"), "{:#?}", s.diagnostics);
+    assert!(
+        format!("{:#?}", s.diagnostics).contains("in `h.<S>`"),
+        "{:#?}",
+        s.diagnostics
+    );
 }

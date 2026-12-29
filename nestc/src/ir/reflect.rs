@@ -106,7 +106,14 @@ impl Describer<'_> {
     }
 
     /// One `Member`: `name, offset, size, kind, id, attrs, index`.
-    fn member(&self, name: &Symbol, ty: &Ty, offset: u64, def: Option<DefId>, index: usize) -> ConstValue {
+    fn member(
+        &self,
+        name: &Symbol,
+        ty: &Ty,
+        offset: u64,
+        def: Option<DefId>,
+        index: usize,
+    ) -> ConstValue {
         let size = self.layouts.of(ty).map(|l| l.size).unwrap_or(0);
         ConstValue::Aggregate(vec![
             ConstValue::Str(name.as_str().to_string()),
